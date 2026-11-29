@@ -213,7 +213,11 @@ sticky or jumpy, and the picture stutter. Odin's Mirror is built for that.
 - **The host doesn't slow its own mouse down to watch it.** On Windows it tells its user's mouse apart from
   viewers' with Raw Input rather than a low-level hook, which every mouse event on the host would otherwise
   pass through. With the system helper, the agent no longer looks up the active desktop for every event.
-- **Smoothing, if you want it** (Settings › Input, off by default). The network delivers updates in bunches when  it's uneven, so a game sees the aim jump and pause. With **Smooth viewers' mouse movement** the host replays  each update at the time it was sent plus a small, fixed delay (the quickest delivery lately, plus about twice  the jitter, between 1 and 12 ms), so movement comes out as evenly as you made it. Clicks still go at once, after  the movement before them.
+- **Smoothing, if you want it** (Settings › Input, off by default). The network delivers updates in bunches when
+  it's uneven, so a game sees the aim jump and pause. With **Smooth viewers' mouse movement** the host replays
+  each update at the time it was sent plus a small, fixed delay (the quickest delivery lately, plus about twice
+  the jitter, between 1 and 12 ms), so movement comes out as evenly as you made it. Clicks still go at once, after
+  the movement before them.
 
 ### Video
 
