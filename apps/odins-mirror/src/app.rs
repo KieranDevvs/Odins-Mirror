@@ -56,6 +56,11 @@ enum SettingsPage {
 }
 
 pub fn run(opts: Options) -> Result<()> {
+    // Already running (perhaps only in the tray): open that window instead.
+    if crate::tray::open_running_copy() {
+        tracing::info!("already running; opened its window");
+        return Ok(());
+    }
     let rt = tokio::runtime::Runtime::new()?;
     let config_path = crate::config_dir().join("host.toml");
     let cfg = opts.initial_config.clone().unwrap_or_else(|| HostConfig::load(&config_path));
@@ -129,6 +134,9 @@ pub fn run(opts: Options) -> Result<()> {
                 popup: Default::default(),
                 automation: crate::automation::Automation::start_if_enabled(&cc.egui_ctx, &crate::config_dir()),
                 updater: crate::update::Updater::start(&cc.egui_ctx, auto_update),
+                tray: crate::tray::Tray::start(&cc.egui_ctx),
+                in_tray: false,
+                quitting: false,
             };
             if let Some(r) = app.client.recent.first() {
                 app.address = r.address.clone();
@@ -201,6 +209,12 @@ struct App {
     automation: Option<crate::automation::Automation>,
     /// New versions from GitHub Releases (installed copies only).
     updater: crate::update::Updater,
+    /// The notification-area icon (Windows), shown while the window is closed.
+    tray: Option<crate::tray::Tray>,
+    /// The window is closed and the app carries on in the tray.
+    in_tray: bool,
+    /// Closing for good (Quit, or restarting after an update).
+    quitting: bool,
 }
 
 impl eframe::App for App {
@@ -219,6 +233,18 @@ impl eframe::App for App {
         }
     }
 
+    /// Runs every frame, also while the window is closed to the tray (when
+    /// `ui` doesn't): sharing, viewers and the tray keep working.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        ctx.request_repaint_after(Duration::from_millis(500));
+        self.poll_busy();
+        self.poll_sessions();
+        self.poll_account();
+        self.poll_approvals(ctx);
+        self.apply_settings_when_idle(ctx);
+        self.poll_tray(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         #[cfg(windows)]
         self.shape.update(frame, ui.ctx());
@@ -228,13 +254,7 @@ impl eframe::App for App {
         }
         #[cfg(not(windows))]
         let _ = frame;
-        ui.ctx().request_repaint_after(Duration::from_millis(500));
-        self.poll_busy();
-        self.poll_sessions();
-        self.poll_account();
-        self.poll_approvals(ui.ctx());
         self.popup.show(ui.ctx(), self.service.as_ref(), self.logo.as_ref().map(|t| t.id()), &self.hwnd);
-        self.apply_settings_when_idle(ui.ctx());
 
         let mut cfg = self.config.borrow().clone();
         let before = cfg.clone();
@@ -278,6 +298,38 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// Closing the window: carry on in the tray when that's turned on (and
+    /// there is a tray), else quit. The tray's Open and Quit.
+    fn poll_tray(&mut self, ctx: &egui::Context) {
+        let Some(tray) = &self.tray else { return };
+        let mut open = false;
+        while let Ok(e) = tray.events.try_recv() {
+            match e {
+                crate::tray::Event::Open => open = true,
+                crate::tray::Event::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && !self.client.no_tray {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            tray.set_visible(true);
+            self.in_tray = true;
+            tracing::info!("window closed; still running in the tray");
+        }
+        if open && !self.quitting {
+            if self.in_tray {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                tray.set_visible(false);
+                self.in_tray = false;
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+
     fn sharing(&self) -> Sharing {
         self.service.as_ref().map(|s| s.sharing.lock().unwrap().clone()).unwrap_or(Sharing::Stopped)
     }
@@ -1299,6 +1351,7 @@ impl App {
                 card(ui, "Updating", |ui| {
                     ui.label("Restarting...");
                 });
+                self.quitting = true;
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 ui.add_space(8.0);
             }
@@ -1338,6 +1391,25 @@ impl App {
             });
         });
         ui.add_space(8.0);
+        if self.tray.is_some() {
+            card(ui, "Closing the window", |ui| {
+                let mut tray = !self.client.no_tray;
+                if t::checkbox(ui, &mut tray, "Keep running in the notification area").changed() {
+                    self.client.no_tray = !tray;
+                    self.save_client();
+                }
+                ui.label(
+                    RichText::new(if tray {
+                        "Closing the window keeps this PC shared. Click the tray icon to open it again, or right-click it and choose Quit."
+                    } else {
+                        "Closing the window quits Odin's Mirror and stops sharing."
+                    })
+                    .small()
+                    .color(MUTED),
+                );
+            });
+            ui.add_space(8.0);
+        }
         let installed = crate::setup::is_installed_copy();
         card(ui, "Updates", |ui| {
             let mut auto = !self.client.no_update_check;

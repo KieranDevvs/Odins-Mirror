@@ -35,6 +35,8 @@ pub struct ClientConfig {
     pub keep_system_keys: bool,
     /// Don't look for new versions automatically.
     pub no_update_check: bool,
+    /// Closing the window quits, instead of carrying on in the tray.
+    pub no_tray: bool,
 }
 
 impl ClientConfig {
