@@ -1018,6 +1018,14 @@ impl App {
                     self.client.allow_tearing = tearing;
                     self.save_client();
                 }
+                let mut smooth = self.client.smooth_video;
+                if t::checkbox(ui, &mut smooth, "Smooth video (evenly spaced frames)")
+                    .on_hover_text("Show frames evenly spaced instead of the moment each arrives, so an uneven internet connection doesn't make motion judder. Adds about one frame of delay. Also in the viewer's Ctrl+Alt+O overlay.")
+                    .changed()
+                {
+                    self.client.smooth_video = smooth;
+                    self.save_client();
+                }
             }),
             SettingsPage::Access => self.access_settings(ui, cfg),
             SettingsPage::Network => self.network_settings(ui, cfg),

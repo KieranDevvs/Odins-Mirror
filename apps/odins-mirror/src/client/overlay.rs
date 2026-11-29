@@ -25,6 +25,8 @@ pub struct View<'a> {
     pub game_mode: bool,
     /// None: this display can't tear (no Immediate presentation).
     pub tearing: Option<bool>,
+    /// Smooth frame pacing is on.
+    pub smooth: bool,
     pub host_locked: bool,
     /// The host takes Ctrl+Alt+Del from this viewer.
     pub ctrl_alt_del: bool,
@@ -50,6 +52,7 @@ pub enum Action {
     SetMuted(bool),
     ToggleGameMode,
     ToggleTearing,
+    ToggleSmooth,
     CtrlAltDel,
     Close,
     Disconnect,
@@ -157,7 +160,7 @@ pub fn show(ctx: &egui::Context, v: &View) -> Vec<Action> {
                 }
                 t::separator(ui);
 
-                // Two rows: the four buttons don't fit side by side.
+                // Two rows: the buttons don't fit side by side.
                 ui.horizontal(|ui| {
                     if t::toggle(ui, v.game_mode, "Game mode").on_hover_text("Capture the mouse for games (Ctrl+Alt+G)").clicked() {
                         actions.push(Action::ToggleGameMode);
@@ -172,6 +175,12 @@ pub fn show(ctx: &egui::Context, v: &View) -> Vec<Action> {
                     }
                 });
                 ui.horizontal(|ui| {
+                    if t::toggle(ui, v.smooth, "Smooth video")
+                        .on_hover_text("Show frames evenly spaced instead of the moment each arrives, so an uneven connection doesn't make motion judder. Adds about one frame of delay.")
+                        .clicked()
+                    {
+                        actions.push(Action::ToggleSmooth);
+                    }
                     if v.ctrl_alt_del && t::button(ui, "Ctrl+Alt+Del").on_hover_text("Press Ctrl+Alt+Del on the host (Ctrl+Alt+End)").clicked() {
                         actions.push(Action::CtrlAltDel);
                     }

@@ -167,6 +167,10 @@ pub struct ConnectArgs {
     /// them to the host.
     #[arg(long)]
     pub keep_system_keys: bool,
+    /// Show frames evenly spaced instead of the moment each arrives (smoother
+    /// motion on an uneven connection, about one frame more delay).
+    #[arg(long)]
+    pub smooth_video: bool,
     /// Name shown to the host.
     #[arg(long, default_value = "client")]
     pub name: String,

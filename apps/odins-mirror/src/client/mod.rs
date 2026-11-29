@@ -59,7 +59,65 @@ enum DecodeMsg {
 }
 
 /// Latest decoded frame; the UI always shows the newest and drops the rest.
-type FrameSlot = Arc<Mutex<Option<(DecodedFrame, u64)>>>;
+type FrameSlot = Arc<Mutex<FrameQueue>>;
+
+/// Decoded frames waiting to be shown, with their capture time.
+#[derive(Default)]
+struct FrameQueue {
+    frames: std::collections::VecDeque<(DecodedFrame, u64)>,
+    /// Smooth pacing (see `Pacer`): keep a couple of frames instead of only
+    /// the newest.
+    pacing: bool,
+}
+
+impl FrameQueue {
+    /// Frames kept while pacing: the one due next plus one in hand.
+    const PACED: usize = 3;
+
+    /// Add a decoded frame; returns frames that will never be shown.
+    fn push(&mut self, f: DecodedFrame, capture_us: u64) -> Vec<DecodedFrame> {
+        self.frames.push_back((f, capture_us));
+        let keep = if self.pacing { Self::PACED } else { 1 };
+        let mut dropped = Vec::new();
+        while self.frames.len() > keep {
+            dropped.push(self.frames.pop_front().unwrap().0);
+        }
+        dropped
+    }
+}
+
+/// Smooth frame pacing: show frames one stream interval apart, instead of the
+/// moment each arrives. Network jitter then no longer shows as uneven motion,
+/// for about one frame of extra delay (never more than two: frames pile up
+/// only that far before the oldest are skipped).
+#[derive(Default)]
+struct Pacer {
+    next: Option<Instant>,
+}
+
+impl Pacer {
+    /// Whether to show the oldest waiting frame now (`waiting` frames queued,
+    /// one every `interval`); updates the schedule if so.
+    fn due(&mut self, now: Instant, waiting: usize, interval: Duration) -> bool {
+        if waiting == 0 {
+            return false;
+        }
+        // A little early is fine: the display only shows it at its next refresh.
+        let slack = interval / 8;
+        match self.next {
+            Some(next) if now + slack < next => false,
+            // On schedule: keep the cadence. Fallen behind: start again from now.
+            Some(next) if now < next + interval => {
+                self.next = Some(next + interval);
+                true
+            }
+            _ => {
+                self.next = Some(now + interval);
+                true
+            }
+        }
+    }
+}
 /// Displayed frames going back to the decoder for their buffers to be reused.
 type Recycled = Arc<Mutex<Vec<DecodedFrame>>>;
 
@@ -104,7 +162,7 @@ pub fn run(args: ConnectArgs) -> Result<()> {
     let status_pipe = args.status_pipe;
     let event_loop = EventLoop::<UiEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
-    let slot: FrameSlot = Arc::new(Mutex::new(None));
+    let slot: FrameSlot = Arc::new(Mutex::new(FrameQueue { pacing: args.smooth_video, ..Default::default() }));
     let recycled: Recycled = Arc::default();
     // Set once the renderer can show frames straight from the decoder's GPU
     // textures; cleared if that ever fails.
@@ -188,6 +246,8 @@ pub fn run(args: ConnectArgs) -> Result<()> {
         input_stats: None,
         cursor: CursorState::default(),
         focused: true,
+        pacer: Pacer::default(),
+        frame_interval: Duration::from_secs_f64(1.0 / 60.0),
         inside: false,
     };
     event_loop.run_app(&mut app)?;
@@ -733,7 +793,8 @@ fn spawn_decoder(
                             f.matrix = color.matrix;
                             f.full_range = color.full_range;
                             // A frame the window never got to show is reused too.
-                            if let Some((old, _)) = slot.lock().unwrap().replace((f, capture_us)) {
+                            let dropped = slot.lock().unwrap().push(f, capture_us);
+                            for old in dropped {
                                 dec.recycle(old);
                             }
                             let _ = proxy.send_event(UiEvent::Frame);
@@ -874,6 +935,10 @@ struct App {
     /// The window has focus / the mouse is over it.
     focused: bool,
     inside: bool,
+    /// Smooth frame pacing (when the frame queue says so), one frame every
+    /// `frame_interval` (the stream's frame rate).
+    pacer: Pacer,
+    frame_interval: Duration,
 }
 
 /// The host's pointer on this side: hosts that send it leave it out of the
@@ -1108,6 +1173,7 @@ impl App {
             audio,
             game_mode: self.game_mode,
             tearing: self.renderer.as_ref().filter(|r| r.tearing_supported()).map(|r| r.tearing()),
+            smooth: self.slot.lock().unwrap().pacing,
             host_locked: self.locked,
             ctrl_alt_del: self.ctrl_alt_del,
             logo: ov.logo.as_ref().map(|t| t.id()),
@@ -1151,6 +1217,13 @@ impl App {
                 }
                 overlay::Action::ToggleGameMode => self.toggle_game_mode(),
                 overlay::Action::CtrlAltDel => self.ctrl_alt_del(),
+                overlay::Action::ToggleSmooth => {
+                    let mut q = self.slot.lock().unwrap();
+                    q.pacing = !q.pacing;
+                    tracing::info!("smooth frame pacing {}", if q.pacing { "on" } else { "off" });
+                    self.pacer = Pacer::default();
+                    self.overlay_dirty = true;
+                }
                 overlay::Action::ToggleTearing => {
                     if let Some(r) = self.renderer.as_mut() {
                         let on = !r.tearing();
@@ -1176,7 +1249,16 @@ impl App {
             self.build_overlay(el);
         }
         let Some(r) = self.renderer.as_mut() else { return Ok(()) };
-        let new = self.slot.lock().unwrap().take();
+        let new = {
+            let mut q = self.slot.lock().unwrap();
+            if !q.pacing {
+                q.frames.pop_back()
+            } else if self.pacer.due(Instant::now(), q.frames.len(), self.frame_interval) {
+                q.frames.pop_front()
+            } else {
+                None
+            }
+        };
         let captured = new.as_ref().map(|(_, c)| *c);
         if let Some((f, _)) = new {
             self.stream_size = (f.width, f.height);
@@ -1290,6 +1372,7 @@ impl ApplicationHandler<UiEvent> for App {
                 self.current_monitor = Some(monitor);
                 self.stream_size = (width.max(1), height.max(1));
                 self.stream_desc = format!("Monitor {} - {width}x{height} - {codec:?} - {fps} fps target", monitor + 1);
+                self.frame_interval = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
                 self.overlay_dirty = true;
                 self.update_title();
             }
@@ -1354,16 +1437,23 @@ impl ApplicationHandler<UiEvent> for App {
             self.apply_cursor(el);
         }
         // Keep overlay stats (and a save's progress) ticking even when the
-        // host screen is static.
-        if self.overlay_visible || self.transfers.busy() {
-            el.set_control_flow(ControlFlow::WaitUntil(self.overlay_built + OVERLAY_TICK));
-            if self.overlay_built.elapsed() >= OVERLAY_TICK {
-                if let Some(w) = &self.window {
-                    w.request_redraw();
+        // host screen is static; and with smooth pacing, wake when the next
+        // waiting frame is due.
+        let ticking = (self.overlay_visible || self.transfers.busy()).then(|| self.overlay_built + OVERLAY_TICK);
+        let paced = {
+            let q = self.slot.lock().unwrap();
+            (q.pacing && !q.frames.is_empty()).then(|| self.pacer.next.unwrap_or_else(Instant::now))
+        };
+        match ticking.into_iter().chain(paced).min() {
+            Some(at) => {
+                el.set_control_flow(ControlFlow::WaitUntil(at));
+                if Instant::now() >= at {
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
                 }
             }
-        } else {
-            el.set_control_flow(ControlFlow::Wait);
+            None => el.set_control_flow(ControlFlow::Wait),
         }
     }
 
@@ -1469,5 +1559,27 @@ impl ApplicationHandler<UiEvent> for App {
         if let (true, false, DeviceEvent::MouseMotion { delta: (dx, dy) }) = (self.game_mode, self.raw_mouse, event) {
             self.pointer.add_rel(dx, dy);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pacer_keeps_an_even_cadence() {
+        let iv = Duration::from_millis(16);
+        let t0 = Instant::now();
+        let mut p = Pacer::default();
+        assert!(!p.due(t0, 0, iv), "nothing waiting");
+        assert!(p.due(t0, 1, iv), "first frame at once");
+        // Two frames arrived together (jitter): the second waits its turn.
+        assert!(!p.due(t0 + Duration::from_millis(1), 1, iv));
+        assert!(p.due(t0 + Duration::from_millis(15), 1, iv), "a little early is fine");
+        assert_eq!(p.next, Some(t0 + iv * 2));
+        // Fell well behind (nothing arrived for a while): start again from now.
+        let late = t0 + Duration::from_millis(200);
+        assert!(p.due(late, 1, iv));
+        assert_eq!(p.next, Some(late + iv));
     }
 }

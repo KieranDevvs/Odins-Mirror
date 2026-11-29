@@ -143,7 +143,7 @@ the window quit instead, untick Settings › About › **Keep running in the not
 | **Computers** | Connect to another computer: type an address, or pick a friend's shared computer or a recent one. Each row shows its viewer window's state (connecting, waiting to be let in, connected) with the right button. |
 | **This PC** | Whether this computer is shared, its addresses (with Copy buttons and **Copy invite** to send to someone), and who's watching, each with **Disconnect**. |
 | **Friends** | Sign in, accept friend requests, add or remove friends. |
-| **Settings** | **Stream** (frame rate, bitrate, codec, encoder), **Audio**, **Input** (when your mouse takes over), **Access** (what viewers can reach, the clipboard, the sharing border), **Viewer** (your name, tearing, shortcuts), **Network** (port, router forwarding) and **About** (updates, the tray). |
+| **Settings** | **Stream** (frame rate, bitrate, codec, encoder), **Audio**, **Input** (when your mouse takes over), **Access** (what viewers can reach, the clipboard, the sharing border), **Viewer** (your name, tearing, smooth video, shortcuts), **Network** (port, router forwarding) and **About** (updates, the tray). |
 
 - **Connection requests** appear at the top of the app and, when it isn't in front, as a notification in the
   bottom-right corner of the screen, above games and other windows, without taking focus. Requests that aren't
@@ -166,13 +166,18 @@ Each connection opens its own window and process, so one crashing never affects 
 
 | Shortcut | Does |
 |---|---|
-| **Ctrl+Alt+O** | Overlay: monitor picker, frame rate, bitrate, round trip and latency, video hitches, how your mouse is reaching the host, volume, game mode, tearing, Ctrl+Alt+Del, disconnect. Drag it by its title bar. |
+| **Ctrl+Alt+O** | Overlay: monitor picker, frame rate, bitrate, round trip and latency, video hitches, how your mouse is reaching the host, volume, game mode, tearing, smooth video, Ctrl+Alt+Del, disconnect. Drag it by its title bar. |
 | **Ctrl+Alt+1…9** | Watch that monitor. Each viewer can watch a different one, and stays on it if the host's monitors change. |
 | **Ctrl+Alt+G** | Game mode: captures the cursor and sends relative mouse movement, for first-person games. It switches on by itself when a game on the host takes the mouse, and off when the game shows its pointer again; Ctrl+Alt+G turns it off (or on) yourself. |
 | **Ctrl+Alt+End** | Ctrl+Alt+Del on the host (if allowed). |
 
 **Allow tearing** (Settings › Viewer, or the overlay) shows each frame the moment it arrives instead of at the
 next screen refresh: the lowest latency, at the cost of a visible seam in fast motion.
+
+**Smooth video** (Settings › Viewer, or the overlay) does the opposite trade: frames are shown evenly spaced, at
+the stream's frame rate, instead of the moment each arrives, so an uneven internet connection doesn't make
+motion judder. It holds at most a frame or two (older ones are skipped if more pile up), for about one frame of
+extra delay.
 
 **Copy-protected video** (Netflix, ITVX and other DRM streams played with hardware decoding) shows as a black box
 to viewers, as it does in every screen-capture app: Windows keeps protected video out of all capture paths.
@@ -223,6 +228,9 @@ sticky or jumpy, and the picture stutter. Odin's Mirror is built for that.
   to its 1.5 Mbit/s floor. A loss now only counts when the round trip has risen too (data really is queueing).
 - **Queueing is caught sooner.** The host skips frames once they're 80 ms past the connection's normal delay
   (was 120 ms), so a congested link shows a brief skip instead of building up lag.
+- **Smooth video, if you want it.** Off by default (it costs about a frame of delay): the viewer shows frames
+  evenly spaced instead of as they arrive, so jitter doesn't show as uneven motion (see
+  [Viewer windows](#viewer-windows)).
 
 Over a test link with a 40 ms round trip, 6 ms of jitter and 1% loss each way (30 fps), video hitches went from
 about 22 to under 4 every 5 seconds, and capture-to-display latency from 85 to 69 ms (64 ms with no loss).
@@ -375,7 +383,8 @@ odins-mirror service install              # system helper (see Access); also uni
 
 `host` options override the saved settings for that run: `--encoder auto|nvenc|amf|qsv|vaapi|videotoolbox|software`,
 `--codec h264|h265|av1`, `--fps`, `--bitrate` (kbit/s), `--capture auto|dxgi|xcap`, `--bind <ip:port>`,
-`--cooldown-ms`, `--block-keyboard`. `connect` takes `--monitor N`, `--show-overlay`, `--allow-tearing` and
+`--cooldown-ms`, `--block-keyboard`. `connect` takes `--monitor N`, `--show-overlay`, `--allow-tearing`,
+`--smooth-video` and
 `--keep-system-keys`.
 
 On Windows the exe is a GUI program: run from a terminal it prints there, but the prompt returns straight away.

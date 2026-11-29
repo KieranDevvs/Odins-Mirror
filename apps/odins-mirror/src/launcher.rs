@@ -33,6 +33,8 @@ pub struct ClientConfig {
     pub allow_tearing: bool,
     /// Keep the Windows key, Alt+Tab... on this PC (normally they go to the host).
     pub keep_system_keys: bool,
+    /// Viewers space frames evenly (smooth frame pacing).
+    pub smooth_video: bool,
     /// Don't look for new versions automatically.
     pub no_update_check: bool,
     /// Closing the window quits, instead of carrying on in the tray.
@@ -42,7 +44,7 @@ pub struct ClientConfig {
 impl ClientConfig {
     /// How viewer windows opened now should behave.
     pub fn prefs(&self) -> ViewerPrefs {
-        ViewerPrefs { allow_tearing: self.allow_tearing, keep_system_keys: self.keep_system_keys }
+        ViewerPrefs { allow_tearing: self.allow_tearing, keep_system_keys: self.keep_system_keys, smooth_video: self.smooth_video }
     }
 }
 
@@ -51,6 +53,7 @@ impl ClientConfig {
 pub struct ViewerPrefs {
     pub allow_tearing: bool,
     pub keep_system_keys: bool,
+    pub smooth_video: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -268,6 +271,9 @@ fn spawn_viewer(target: &Target, name: &str, prefs: ViewerPrefs) -> Result<Child
     }
     if prefs.keep_system_keys {
         cmd.arg("--keep-system-keys");
+    }
+    if prefs.smooth_video {
+        cmd.arg("--smooth-video");
     }
     cmd.args(["--status-pipe", "--name", name]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     cmd.spawn().context("start viewer")

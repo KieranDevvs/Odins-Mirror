@@ -423,6 +423,10 @@ pub struct FfDecoder {
     ring: Option<SharedRing>,
 }
 
+/// Frames in the ring below.
+#[cfg(windows)]
+const SHARED_FRAMES: usize = 6;
+
 /// Windows: a few NV12 textures shared with the renderer by NT handle. Each
 /// decoded picture is copied into the next one on the GPU.
 #[cfg(windows)]
@@ -583,8 +587,9 @@ impl FfDecoder {
                     MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 | D3D11_RESOURCE_MISC_SHARED.0) as u32,
                 };
                 let mut textures = Vec::new();
-                // Three: the renderer may still be drawing the previous one or two.
-                for _ in 0..3 {
+                // Six: the renderer may still be drawing the previous one or two,
+                // and a viewer pacing frames keeps up to three waiting.
+                for _ in 0..SHARED_FRAMES {
                     let mut t = None;
                     device.CreateTexture2D(&desc, None, Some(&mut t)).context("create shared NV12 texture")?;
                     let t = t.unwrap();
