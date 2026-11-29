@@ -310,7 +310,8 @@ impl HostService {
         let (input_tx, input_rx) = std_mpsc::channel();
         let (lock_tx, lock_rx) = watch::channel(false);
         let arb_cfg = arbiter_config(&cfg);
-        std::thread::Builder::new().name("om-input".into()).spawn(move || input_loop(arb_cfg, input_rx, lock_tx))?;
+        let smooth = cfg.input.smooth_mouse;
+        std::thread::Builder::new().name("om-input".into()).spawn(move || input_loop(arb_cfg, smooth, input_rx, lock_tx))?;
         let monitor_tx = input_tx.clone();
         let host_monitor = om_input::spawn_host_monitor(move |a| {
             let _ = monitor_tx.send(InputCmd::Host(a));
@@ -522,6 +523,7 @@ async fn apply_config_changes(state: Arc<HostState>) {
         }
         if cfg.input != last.input {
             let _ = state.input.send(InputCmd::Config(arbiter_config(&cfg)));
+            let _ = state.input.send(InputCmd::Smooth(cfg.input.smooth_mouse));
         }
         if cfg.access != last.access {
             access::set(&cfg.access);

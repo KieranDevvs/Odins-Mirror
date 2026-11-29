@@ -143,7 +143,7 @@ the window quit instead, untick Settings › About › **Keep running in the not
 | **Computers** | Connect to another computer: type an address, or pick a friend's shared computer or a recent one. Each row shows its viewer window's state (connecting, waiting to be let in, connected) with the right button. |
 | **This PC** | Whether this computer is shared, its addresses (with Copy buttons and **Copy invite** to send to someone), and who's watching, each with **Disconnect**. |
 | **Friends** | Sign in, accept friend requests, add or remove friends. |
-| **Settings** | **Stream** (frame rate, bitrate, codec, encoder), **Audio**, **Input** (when your mouse takes over), **Access** (what viewers can reach, the clipboard, the sharing border), **Viewer** (your name, tearing, smooth video, shortcuts), **Network** (port, router forwarding) and **About** (updates, the tray). |
+| **Settings** | **Stream** (frame rate, bitrate, codec, encoder), **Audio**, **Input** (when your mouse takes over, smoothing viewers' mouse), **Access** (what viewers can reach, the clipboard, the sharing border), **Viewer** (your name, tearing, smooth video, shortcuts), **Network** (port, router forwarding) and **About** (updates, the tray). |
 
 - **Connection requests** appear at the top of the app and, when it isn't in front, as a notification in the
   bottom-right corner of the screen, above games and other windows, without taking focus. Requests that aren't
@@ -213,6 +213,7 @@ sticky or jumpy, and the picture stutter. Odin's Mirror is built for that.
 - **The host doesn't slow its own mouse down to watch it.** On Windows it tells its user's mouse apart from
   viewers' with Raw Input rather than a low-level hook, which every mouse event on the host would otherwise
   pass through. With the system helper, the agent no longer looks up the active desktop for every event.
+- **Smoothing, if you want it** (Settings › Input, off by default). The network delivers updates in bunches when  it's uneven, so a game sees the aim jump and pause. With **Smooth viewers' mouse movement** the host replays  each update at the time it was sent plus a small, fixed delay (the quickest delivery lately, plus about twice  the jitter, between 1 and 12 ms), so movement comes out as evenly as you made it. Clicks still go at once, after  the movement before them.
 
 ### Video
 

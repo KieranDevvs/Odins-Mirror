@@ -6,8 +6,12 @@
 //! update just makes the next one a little bigger. Clicks and wheel turns in
 //! desktop mode carry the pointer they happened at and are ordered: updates
 //! sent after one wait here until it arrives.
+//!
+//! With smoothing on (Settings › Input), updates are replayed spaced as the
+//! viewer sent them, a few milliseconds late (see [`Playout`]), so a game sees
+//! steady motion rather than the bunches the network delivers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
@@ -25,6 +29,8 @@ pub enum InputCmd {
     Host(HostActivity),
     ClientGone(u64),
     Config(ArbiterConfig),
+    /// Replay viewers' mouse movement evenly spaced (see [`Playout`]).
+    Smooth(bool),
 }
 
 /// What has been applied of one viewer's mouse.
@@ -37,6 +43,7 @@ struct Remote {
     events: u32,
     /// The newest update that has to wait for an ordered event, and since when.
     held: Option<(Pointer, ScreenMap, Instant)>,
+    playout: Playout,
 }
 
 /// `a` comes after `b` (sequence numbers wrap).
@@ -72,10 +79,111 @@ impl Remote {
     }
 }
 
+/// Smoothing: each update is applied at the time it was sent plus a fixed
+/// delay, the quickest delivery lately plus a small buffer for jitter (twice
+/// the average, between 1 and 12 ms). Updates the network bunched together
+/// come out as evenly spaced as the viewer sent them.
+#[derive(Default)]
+struct Playout {
+    /// Quickest delivery (arrival minus sent, µs, on the host's clock) and when seen.
+    base: Option<(i64, Instant)>,
+    /// Average lateness beyond `base`, µs.
+    jitter: f64,
+    queue: VecDeque<(Instant, Pointer, ScreenMap)>,
+}
+
+const PLAYOUT_MIN: Duration = Duration::from_millis(1);
+const PLAYOUT_MAX: Duration = Duration::from_millis(12);
+/// The quickest delivery is forgotten after this, so a slower path is followed.
+const BASE_WINDOW: Duration = Duration::from_secs(2);
+
+impl Playout {
+    /// When to apply an update sent at `sent_us` that arrived now (`now`,
+    /// `now_us` on the host's clock).
+    fn due(&mut self, sent_us: u64, now: Instant, now_us: u64) -> Instant {
+        let delay = now_us as i64 - sent_us as i64;
+        let base = match self.base {
+            Some((b, at)) if b <= delay && now.duration_since(at) < BASE_WINDOW => b,
+            _ => {
+                self.base = Some((delay, now));
+                delay
+            }
+        };
+        let late = (delay - base) as f64;
+        self.jitter += (late - self.jitter) / 16.0;
+        let buffer = Duration::from_micros((self.jitter * 2.0) as u64).clamp(PLAYOUT_MIN, PLAYOUT_MAX);
+        let wait = (base + buffer.as_micros() as i64 - delay).max(0) as u64;
+        // Never ahead of an update queued before it.
+        let at = now + Duration::from_micros(wait);
+        self.queue.back().map_or(at, |(last, ..)| at.max(*last))
+    }
+
+    fn next_due(&self) -> Option<Instant> {
+        self.queue.front().map(|(at, ..)| *at)
+    }
+}
+
 /// Longest a mouse update waits for the click sent before it.
 const MAX_HOLD: Duration = Duration::from_millis(500);
 
-pub fn input_loop(cfg: ArbiterConfig, rx: std_mpsc::Receiver<InputCmd>, lock_tx: watch::Sender<bool>) {
+type InjectFn<'a> = Box<dyn FnMut(&InputEvent, Option<&ScreenMap>) + 'a>;
+
+/// Everything the input thread keeps.
+struct Inputs<'a> {
+    arbiter: InputArbiter,
+    remotes: HashMap<u64, Remote>,
+    smooth: bool,
+    inject: InjectFn<'a>,
+}
+
+impl Inputs<'_> {
+    /// Apply `p` now. Moves pass the arbiter like any mouse event; while the
+    /// host's user has the mouse they're dropped, but still count as applied
+    /// (so nothing jumps when it's handed back).
+    fn apply(&mut self, client: u64, p: &Pointer, map: &ScreenMap) {
+        let Some(r) = self.remotes.get_mut(&client) else { return };
+        for ev in r.advance(p) {
+            if self.arbiter.filter_remote(&ev) == Decision::Inject {
+                (self.inject)(&ev, Some(map));
+            }
+        }
+    }
+
+    /// Apply what's queued for smoothing, up to `until` (all of it if None).
+    fn play(&mut self, client: u64, until: Option<Instant>) {
+        loop {
+            let Some(r) = self.remotes.get_mut(&client) else { return };
+            match r.playout.queue.front() {
+                Some((at, ..)) if until.is_none_or(|u| *at <= u) => {
+                    let (_, p, map) = r.playout.queue.pop_front().unwrap();
+                    self.apply(client, &p, &map);
+                }
+                _ => return,
+            }
+        }
+    }
+
+    /// A mouse update that may be applied (no ordered event before it is missing).
+    fn pointer(&mut self, client: u64, p: Pointer, map: ScreenMap, now: Instant) {
+        let smooth = self.smooth && p.sent_us != 0;
+        let Some(r) = self.remotes.get_mut(&client) else { return };
+        if smooth {
+            let at = r.playout.due(p.sent_us, now, super::video::clock_us());
+            if at > now {
+                r.playout.queue.push_back((at, p, map));
+                return;
+            }
+        }
+        self.play(client, None);
+        self.apply(client, &p, &map);
+    }
+
+    fn next_due(&self) -> Option<Instant> {
+        self.remotes.values().filter_map(|r| r.playout.next_due()).min()
+    }
+}
+
+pub fn input_loop(cfg: ArbiterConfig, smooth: bool, rx: std_mpsc::Receiver<InputCmd>, lock_tx: watch::Sender<bool>) {
     let mut injector = match om_input::create_injector() {
         Ok(i) => Some(i),
         Err(e) => {
@@ -83,9 +191,7 @@ pub fn input_loop(cfg: ArbiterConfig, rx: std_mpsc::Receiver<InputCmd>, lock_tx:
             None
         }
     };
-    // Releases are sent to the monitor the last remote event targeted.
-    let mut last_map: Option<ScreenMap> = None;
-    let mut inject = |ev: &InputEvent, map: Option<&ScreenMap>| {
+    let inject = move |ev: &InputEvent, map: Option<&ScreenMap>| {
         let Some(map) = map else { return };
         // Admin windows and the secure desktop are only reachable through the
         // system helper (running as SYSTEM); everything else, or without it,
@@ -101,30 +207,33 @@ pub fn input_loop(cfg: ArbiterConfig, rx: std_mpsc::Receiver<InputCmd>, lock_tx:
             }
         }
     };
-    let mut arbiter = InputArbiter::new(cfg);
-    let mut remotes: HashMap<u64, Remote> = HashMap::new();
-    // Moves pass the arbiter like any mouse event; while the host's user has
-    // the mouse they're dropped, but still count as applied (so nothing jumps
-    // when it's handed back).
-    let moves = |arbiter: &mut InputArbiter, inject: &mut dyn FnMut(&InputEvent, Option<&ScreenMap>), evs: Vec<InputEvent>, map: &ScreenMap| {
-        for ev in evs {
-            if arbiter.filter_remote(&ev) == Decision::Inject {
-                inject(&ev, Some(map));
-            }
-        }
-    };
+    let mut s = Inputs { arbiter: InputArbiter::new(cfg), remotes: HashMap::new(), smooth, inject: Box::new(inject) };
+    // Releases are sent to the monitor the last remote event targeted.
+    let mut last_map: Option<ScreenMap> = None;
     loop {
-        let cmd = rx.recv_timeout(Duration::from_millis(20));
+        // Smoothed updates due within a few milliseconds: poll at 1 ms (sleeps
+        // are precise; waiting on a channel isn't, on Windows).
+        let soon = s.next_due().filter(|d| d.saturating_duration_since(Instant::now()) < Duration::from_millis(20));
+        let cmd = match soon {
+            Some(due) => match rx.try_recv() {
+                Ok(c) => Ok(c),
+                Err(std_mpsc::TryRecvError::Empty) => {
+                    std::thread::sleep(due.saturating_duration_since(Instant::now()).min(Duration::from_millis(1)));
+                    Err(std_mpsc::RecvTimeoutError::Timeout)
+                }
+                Err(std_mpsc::TryRecvError::Disconnected) => Err(std_mpsc::RecvTimeoutError::Disconnected),
+            },
+            None => rx.recv_timeout(Duration::from_millis(20)),
+        };
         let now = Instant::now();
-        let mut changes = vec![arbiter.tick(now)];
+        let mut changes = vec![s.arbiter.tick(now)];
         match cmd {
-            Ok(InputCmd::Host(act)) => changes.push(arbiter.on_host_activity(act, now)),
+            Ok(InputCmd::Host(act)) => changes.push(s.arbiter.on_host_activity(act, now)),
             Ok(InputCmd::Pointer { client, p, map }) => {
                 last_map = Some(map);
-                let r = remotes.entry(client).or_default();
+                let r = s.remotes.entry(client).or_default();
                 if r.ready(&p) {
-                    let evs = r.advance(&p);
-                    moves(&mut arbiter, &mut inject, evs, &map);
+                    s.pointer(client, p, map, now);
                 } else if r.held.as_ref().is_none_or(|(h, ..)| newer(p.seq, h.seq)) {
                     let since = r.held.as_ref().map_or(now, |(.., t)| *t);
                     r.held = Some((p, map, since));
@@ -132,20 +241,21 @@ pub fn input_loop(cfg: ArbiterConfig, rx: std_mpsc::Receiver<InputCmd>, lock_tx:
             }
             Ok(InputCmd::Remote { client, ev, pointer, map }) => {
                 last_map = Some(map);
-                let r = remotes.entry(client).or_default();
+                s.remotes.entry(client).or_default();
                 if let Some(p) = pointer {
-                    let evs = r.advance(&p);
-                    moves(&mut arbiter, &mut inject, evs, &map);
+                    // Everything before the click first, then where it was.
+                    s.play(client, None);
+                    s.apply(client, &p, &map);
                 }
-                if arbiter.filter_remote(&ev) == Decision::Inject {
-                    inject(&ev, Some(&map));
+                if s.arbiter.filter_remote(&ev) == Decision::Inject {
+                    (s.inject)(&ev, Some(&map));
                 }
                 if pointer.is_some() {
+                    let r = s.remotes.get_mut(&client).unwrap();
                     r.events = r.events.wrapping_add(1);
                     if let Some((held, hmap, since)) = r.held.take() {
                         if r.ready(&held) {
-                            let evs = r.advance(&held);
-                            moves(&mut arbiter, &mut inject, evs, &hmap);
+                            s.pointer(client, held, hmap, now);
                         } else {
                             r.held = Some((held, hmap, since));
                         }
@@ -153,31 +263,44 @@ pub fn input_loop(cfg: ArbiterConfig, rx: std_mpsc::Receiver<InputCmd>, lock_tx:
                 }
             }
             Ok(InputCmd::ClientGone(client)) => {
-                remotes.remove(&client);
-                for ev in arbiter.release_all() {
-                    inject(&ev, last_map.as_ref());
+                s.remotes.remove(&client);
+                for ev in s.arbiter.release_all() {
+                    (s.inject)(&ev, last_map.as_ref());
                 }
             }
             Ok(InputCmd::Config(cfg)) => {
                 tracing::info!("input settings: cooldown {:?}, block keyboard {}", cfg.cooldown, cfg.block_keyboard);
-                arbiter.set_config(cfg);
+                s.arbiter.set_config(cfg);
+            }
+            Ok(InputCmd::Smooth(on)) => {
+                if on != s.smooth {
+                    tracing::info!("smooth viewers' mouse: {}", if on { "on" } else { "off" });
+                    s.smooth = on;
+                    let clients: Vec<u64> = s.remotes.keys().copied().collect();
+                    for c in clients {
+                        s.play(c, None);
+                    }
+                }
             }
             Err(std_mpsc::RecvTimeoutError::Timeout) => {}
             Err(std_mpsc::RecvTimeoutError::Disconnected) => return,
         }
-        // An ordered event that never came (dropped before it got here):
-        // don't keep the mouse waiting for it.
-        for r in remotes.values_mut() {
+        let clients: Vec<u64> = s.remotes.keys().copied().collect();
+        for c in clients {
+            // Smoothed updates that are due.
+            s.play(c, Some(Instant::now()));
+            // An ordered event that never came (dropped before it got here):
+            // don't keep the mouse waiting for it.
+            let r = s.remotes.get_mut(&c).unwrap();
             if let Some((held, hmap, _)) = r.held.take_if(|(.., since)| now.duration_since(*since) > MAX_HOLD) {
                 tracing::debug!("a mouse update waited too long for a click; applying it");
                 r.events = held.after;
-                let evs = r.advance(&held);
-                moves(&mut arbiter, &mut inject, evs, &hmap);
+                s.pointer(c, held, hmap, now);
             }
         }
         for ch in changes.into_iter().flatten() {
             for ev in &ch.release {
-                inject(ev, last_map.as_ref());
+                (s.inject)(ev, last_map.as_ref());
             }
             tracing::info!(
                 "{}",
@@ -285,6 +408,38 @@ mod tests {
         assert!(!r.ready(&p(2, (0, 0), None, 1)), "sent after click #1, which hasn't arrived");
         let r = Remote { events: 1, ..Default::default() };
         assert!(r.ready(&p(2, (0, 0), None, 1)));
+    }
+
+    #[test]
+    fn playout_restores_the_spacing_the_network_bunched() {
+        let mut po = Playout::default();
+        let t0 = Instant::now();
+        let ms = |n: u64| Duration::from_millis(n);
+        let us = |d: Duration| d.as_micros() as u64;
+        // Sent 1 ms apart; the first arrived after 20 ms (the quickest).
+        let first = po.due(1_000_000, t0, 1_000_000 + us(ms(20)));
+        assert_eq!(first, t0 + PLAYOUT_MIN, "the quickest waits only the smallest buffer");
+        // A jittery path: deliveries take 20 or 28 ms. The buffer grows to suit.
+        for i in 1..200u64 {
+            let sent = 1_000_000 + i * 1000;
+            let delay = if i % 2 == 0 { 20_000 } else { 28_000 };
+            po.due(sent, t0 + ms(i), sent + delay);
+        }
+        assert!(po.jitter > 2_000.0);
+        // Two updates sent 1 ms apart arrive together: they go out apart again.
+        let sent = 1_000_000 + 300_000;
+        let arrive = t0 + ms(300);
+        let now_us = sent + 1000 + 23_000; // within the buffer
+        let a = po.due(sent, arrive, now_us);
+        po.queue.push_back((a, Pointer::default(), dummy_map()));
+        let b = po.due(sent + 1000, arrive, now_us);
+        assert!(b > a, "spaced apart again, in order");
+        assert!(b <= arrive + PLAYOUT_MAX);
+    }
+
+    fn dummy_map() -> ScreenMap {
+        let r = om_input::Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 };
+        ScreenMap { monitor: r, desktop: r }
     }
 
     #[test]

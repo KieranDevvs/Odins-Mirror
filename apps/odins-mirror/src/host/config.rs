@@ -159,11 +159,14 @@ pub struct InputConfig {
     pub cooldown_ms: u64,
     /// Also block remote keyboard input while the host is active.
     pub block_keyboard: bool,
+    /// Replay viewers' mouse movement evenly spaced, a few ms late (smooths
+    /// out an uneven connection for games).
+    pub smooth_mouse: bool,
 }
 
 impl Default for InputConfig {
     fn default() -> Self {
-        Self { cooldown_ms: 500, block_keyboard: false }
+        Self { cooldown_ms: 500, block_keyboard: false, smooth_mouse: false }
     }
 }
 

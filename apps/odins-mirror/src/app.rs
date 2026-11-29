@@ -989,6 +989,9 @@ impl App {
                     ui.end_row();
                 });
                 t::checkbox(ui, &mut cfg.input.block_keyboard, "Also pause viewers' keyboard while I'm using my computer");
+                t::checkbox(ui, &mut cfg.input.smooth_mouse, "Smooth viewers' mouse movement (adds a few ms)").on_hover_text(
+                    "Replays viewers' mouse movement as evenly as they made it, instead of in the bunches an uneven internet connection delivers. Steadier aim in games, for 1 to 12 ms of extra delay (it adapts to the connection).",
+                );
             }),
             SettingsPage::Viewer => card(ui, "Viewer windows", |ui| {
                 ui.label(RichText::new("How viewer windows you open behave.").small().color(MUTED));
