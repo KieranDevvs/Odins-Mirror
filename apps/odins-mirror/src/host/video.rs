@@ -123,6 +123,11 @@ impl Pipelines {
         self.layout.read().unwrap().monitors.iter().position(|m| m.primary).unwrap_or(0)
     }
 
+    /// Monitor `index`'s rectangle in desktop pixels (x, y, width, height).
+    pub fn monitor_rect(&self, index: usize) -> Option<(i32, i32, u32, u32)> {
+        self.layout.read().unwrap().monitors.get(index).map(|m| (m.x, m.y, m.width, m.height))
+    }
+
     /// Current index of the monitor called `name`, if it's still connected.
     pub fn index_of(&self, name: &str) -> Option<usize> {
         self.layout.read().unwrap().monitors.iter().position(|m| m.name == name)

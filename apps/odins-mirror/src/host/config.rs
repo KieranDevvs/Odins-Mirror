@@ -15,6 +15,45 @@ pub struct HostConfig {
     pub audio: AudioConfig,
     pub input: InputConfig,
     pub access: AccessConfig,
+    pub border: BorderConfig,
+}
+
+/// A coloured frame around screens people are watching (off by default).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BorderConfig {
+    pub enabled: bool,
+    /// "#rrggbb".
+    pub color: String,
+    /// Pixels.
+    pub thickness: u32,
+    /// Percent, 10..=100.
+    pub opacity: u32,
+}
+
+impl Default for BorderConfig {
+    fn default() -> Self {
+        Self { enabled: false, color: "#e5484d".into(), thickness: 4, opacity: 100 }
+    }
+}
+
+impl BorderConfig {
+    pub const MAX_THICKNESS: u32 = 24;
+
+    /// "#rrggbb" (or "rrggbb") as RGB; the default red if it isn't one.
+    pub fn rgb(&self) -> [u8; 3] {
+        parse_hex(&self.color).unwrap_or([0xe5, 0x48, 0x4d])
+    }
+}
+
+/// "#rrggbb" or "rrggbb" as RGB.
+pub fn parse_hex(s: &str) -> Option<[u8; 3]> {
+    let h = s.trim().trim_start_matches('#');
+    if h.len() != 6 || !h.is_ascii() {
+        return None;
+    }
+    let v = u32::from_str_radix(h, 16).ok()?;
+    Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -155,5 +194,14 @@ mod tests {
         let partial: HostConfig = toml::from_str("[input]\ncooldown_ms = 900\n").unwrap();
         assert_eq!(partial.input.cooldown_ms, 900);
         assert_eq!(partial.audio, AudioConfig::default());
+        assert!(!partial.border.enabled, "the sharing border is off by default");
+    }
+
+    #[test]
+    fn border_colours() {
+        assert_eq!(parse_hex("#E5484D"), Some([0xe5, 0x48, 0x4d]));
+        assert_eq!(parse_hex("00ff7f"), Some([0, 0xff, 0x7f]));
+        assert_eq!(parse_hex("#fff"), None);
+        assert_eq!(BorderConfig { color: "nonsense".into(), ..Default::default() }.rgb(), [0xe5, 0x48, 0x4d]);
     }
 }

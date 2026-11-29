@@ -982,6 +982,68 @@ impl App {
         });
         ui.add_space(8.0);
         self.helper_card(ui, &cfg.access.effective());
+        ui.add_space(8.0);
+        self.border_card(ui, cfg);
+    }
+
+    /// The sharing border: a frame around screens people are watching.
+    fn border_card(&mut self, ui: &mut egui::Ui, cfg: &mut HostConfig) {
+        const SWATCHES: [(&str, &str); 8] = [
+            ("#e5484d", "Red"),
+            ("#f76b15", "Orange"),
+            ("#ffc53d", "Yellow"),
+            ("#30a46c", "Green"),
+            ("#0090ff", "Blue"),
+            ("#8e4ec6", "Purple"),
+            ("#e93d82", "Pink"),
+            ("#ffffff", "White"),
+        ];
+        card(ui, "Sharing border", |ui| {
+            let b = &mut cfg.border;
+            t::checkbox(ui, &mut b.enabled, "Show a border around screens people are watching");
+            ui.label(
+                RichText::new("Only while someone is watching that screen. Viewers don't see it. May not show over exclusive-fullscreen games.")
+                    .small()
+                    .color(MUTED),
+            );
+            ui.add_space(4.0);
+            ui.add_enabled_ui(b.enabled, |ui| {
+                t::settings_grid(ui, "border", |ui| {
+                    t::setting_label(ui, "Colour");
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let current = b.rgb();
+                        for (hex, name) in SWATCHES {
+                            let rgb = crate::host::config::parse_hex(hex).unwrap_or([0, 0, 0]);
+                            if t::swatch(ui, rgb, rgb == current, name).clicked() {
+                                b.color = hex.to_string();
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    t::setting_label(ui, "Custom");
+                    ui.horizontal(|ui| {
+                        let mut hex = b.color.clone();
+                        if t::text_field(ui, &mut hex, "#rrggbb", 80.0).changed() {
+                            b.color = hex.trim().to_string();
+                        }
+                        if crate::host::config::parse_hex(&b.color).is_none() {
+                            ui.label(RichText::new("use #rrggbb").small().color(WARN));
+                        }
+                    });
+                    ui.end_row();
+                    t::setting_label(ui, "Thickness");
+                    t::slider(ui, &mut b.thickness, 1..=crate::host::config::BorderConfig::MAX_THICKNESS, 1.0, 200.0, |v| format!("{v} px"));
+                    ui.end_row();
+                    t::setting_label(ui, "Opacity");
+                    t::slider(ui, &mut b.opacity, 10..=100, 5.0, 200.0, |v| format!("{v}%"));
+                    ui.end_row();
+                    t::setting_label(ui, "Preview");
+                    t::border_preview(ui, b.rgb(), b.thickness, b.opacity);
+                    ui.end_row();
+                });
+            });
+        });
     }
 
     fn helper_card(&mut self, ui: &mut egui::Ui, access: &crate::host::config::AccessConfig) {

@@ -5,6 +5,7 @@
 //! Threads: tokio runtime (network), one video thread per watched monitor,
 //! input arbiter/injector, audio engine.
 
+mod border;
 mod congestion;
 pub mod config;
 pub mod presence;
@@ -341,6 +342,7 @@ impl HostService {
             rt.spawn(apply_video_changes(state.clone(), video_cfg));
         }
         rt.spawn(refresh_stream_info(state.clone()));
+        rt.spawn(show_sharing_border(state.clone(), border::spawn()));
         {
             let state = state.clone();
             rt.spawn(async move {
@@ -546,6 +548,38 @@ async fn apply_video_changes(state: Arc<HostState>, mut applied: VideoConfig) {
             state.pipelines().apply_settings(capture, settings).await;
             applied = want;
         }
+    }
+}
+
+/// Keep a frame around each monitor someone is watching, when the sharing
+/// border is turned on (none at all while nobody is).
+async fn show_sharing_border(state: Arc<HostState>, frames: std_mpsc::Sender<border::Frames>) {
+    let mut last: Option<border::Frames> = None;
+    loop {
+        let cfg = state.config.borrow().border.clone();
+        let want: border::Frames = if cfg.enabled {
+            let watched: std::collections::BTreeSet<usize> = state.clients.lock().unwrap().iter().map(|c| c.monitor).collect();
+            let style = border::Style {
+                rgb: cfg.rgb(),
+                thickness: cfg.thickness.clamp(1, config::BorderConfig::MAX_THICKNESS),
+                alpha: (cfg.opacity.clamp(10, 100) * 255 / 100) as u8,
+            };
+            let pipelines = state.pipelines();
+            watched
+                .into_iter()
+                .filter_map(|i| pipelines.monitor_rect(i))
+                .map(|(x, y, w, h)| (border::Area { x, y, w, h }, style))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if last.as_ref() != Some(&want) {
+            if frames.send(want.clone()).is_err() {
+                return;
+            }
+            last = Some(want);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 

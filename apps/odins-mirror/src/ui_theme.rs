@@ -1084,6 +1084,56 @@ pub fn sub_tabs<T: PartialEq + Copy>(ui: &mut Ui, current: &mut T, items: &[(T, 
     });
 }
 
+/// A colour swatch: a small square in the theme's field look. `on` marks the
+/// one in use.
+pub fn swatch(ui: &mut Ui, rgb: [u8; 3], on: bool, name: &str) -> Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+    auto::record(ui, "swatch", name, if on { "selected" } else { "" }, r);
+    let enabled = ui.is_enabled();
+    if resp.hovered() && enabled {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let mut cv = Canvas::new(ui);
+    let one = cv.one;
+    let mut c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+    if !enabled {
+        c = lerp_color(c, g(20), 0.6);
+    }
+    cv.fill(r, OUTLINE);
+    cv.fill(r.shrink(2.0 * one), c);
+    // Gloss over the top half, as other controls have.
+    cv.vgrad(Rect::from_min_max(r.min + vec2(2.0 * one, 2.0 * one), pos2(r.right() - 2.0 * one, r.center().y)), white(40), white(5));
+    if on {
+        cv.border(r, TEXT, 0.0);
+        cv.border(r, OUTLINE, 1.0);
+    } else if resp.hovered() && enabled {
+        cv.border(r, g(150), 0.0);
+    }
+    cv.paint(ui.painter());
+    resp.on_hover_text(name)
+}
+
+/// A small "screen" with the sharing border drawn on it, to preview a style.
+pub fn border_preview(ui: &mut Ui, rgb: [u8; 3], thickness: u32, opacity: u32) -> Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(160.0, 90.0), Sense::hover());
+    let mut cv = Canvas::new(ui);
+    // A desktop-ish backdrop.
+    cv.vgrad(r, Color32::from_rgb(28, 36, 46), Color32::from_rgb(9, 11, 14));
+    // A small screen: scale the border down, but keep thin ones visible.
+    let t = ((thickness as f32) / 2.0).clamp(1.0, 12.0).round();
+    let a = (opacity.clamp(10, 100) * 255 / 100) as u8;
+    let c = Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], a);
+    if ui.is_enabled() {
+        cv.fill(Rect::from_min_max(r.min, pos2(r.right(), r.top() + t)), c);
+        cv.fill(Rect::from_min_max(pos2(r.left(), r.bottom() - t), r.max), c);
+        cv.fill(Rect::from_min_max(pos2(r.left(), r.top() + t), pos2(r.left() + t, r.bottom() - t)), c);
+        cv.fill(Rect::from_min_max(pos2(r.right() - t, r.top() + t), pos2(r.right(), r.bottom() - t)), c);
+    }
+    cv.border(r, OUTLINE, 0.0);
+    cv.paint(ui.painter());
+    resp
+}
+
 /// A progress bar in the slider's look (sunken track, lit fill). `done` is 0..=1.
 pub fn progress(ui: &mut Ui, done: f32, width: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 14.0), Sense::hover());
