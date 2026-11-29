@@ -13,7 +13,10 @@ Publishing the release (here with -Publish, or later on GitHub) makes it the
 "latest release": installed apps offer it within a few hours, and the
 "Release builds" workflow adds the Linux and macOS files to it.
 
-Needs a clean working tree, and gh signed in with push access.
+Needs a clean working tree, and gh signed in with push access. Also refuses
+when code changed since the last release but README.md didn't, or the UI
+changed but docs/screenshots didn't (see CLAUDE.md); -SkipDocsCheck skips that
+for releases with nothing visible to document.
 
 .EXAMPLE
 scripts\release.ps1 -Version 0.2.0
@@ -22,6 +25,7 @@ scripts\release.ps1 -Version 0.2.0 -Publish -Notes "Faster startup, new font."
 param(
     [Parameter(Mandatory)] [string] $Version,
     [switch] $Publish,
+    [switch] $SkipDocsCheck,
     [string] $Notes = ""
 )
 $ErrorActionPreference = "Stop"
@@ -30,6 +34,21 @@ Set-Location (Split-Path $PSScriptRoot -Parent)
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Version must look like 1.2.3 (got '$Version')." }
 if (git status --porcelain) { throw "Commit or stash your changes first." }
 if (git tag --list "v$Version") { throw "Tag v$Version already exists." }
+
+# Every feature updates the README and screenshots (CLAUDE.md).
+git fetch --tags --quiet
+$last = git describe --tags --abbrev=0 2>$null
+if ($last -and -not $SkipDocsCheck) {
+    $changed = git diff --name-only $last HEAD
+    $code = $changed | Where-Object { $_ -match '^(apps|crates)/' }
+    $ui = $changed | Where-Object { $_ -match '^apps/odins-mirror/src/(app|ui_theme|approval_popup|setup|tray)\.rs$' }
+    if ($code -and -not ($changed -contains "README.md")) {
+        throw "Code changed since $last but README.md didn't. Document the new features first (or -SkipDocsCheck)."
+    }
+    if ($ui -and -not ($changed | Where-Object { $_ -like "docs/screenshots/*" })) {
+        throw "The UI changed since $last but docs/screenshots didn't. Retake the affected screenshots first (or -SkipDocsCheck)."
+    }
+}
 
 # 1. Version: the only line starting with "version =" is [workspace.package]'s.
 $toml = Get-Content Cargo.toml -Raw
