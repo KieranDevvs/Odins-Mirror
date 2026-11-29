@@ -40,6 +40,8 @@
 - **Know when you're being watched** (optional). A coloured border around each screen someone is watching,
   that viewers don't see.
 - **Runs in the tray.** Close the window and the computer stays shared; right-click the tray icon to quit.
+- **Shared clipboard.** Copy on one computer and paste on the other: text, images and files, which are sent
+  when they're pasted. Both ways by default; the host can limit it to one way or turn it off.
 
 Windows is the main platform and the only one tested so far. macOS and Linux (X11 and Wayland) build and have
 their own capture, input and audio backends, but haven't been run on real machines yet.
@@ -56,8 +58,12 @@ their own capture, input and audio backends, but haven't been run on real machin
     <td align="center"><img src="docs/screenshots/audio.png" alt="Audio settings: each app streamed or private"><br><sub><b>Settings › Audio</b>: each app streamed or kept private</sub></td>
   </tr>
   <tr>
-    <td align="center"><img src="docs/screenshots/access.png" alt="Access settings, the system helper and the sharing border"><br><sub><b>Settings › Access</b>: what viewers can reach, and the sharing border</sub></td>
-    <td align="center" valign="middle"><img src="docs/screenshots/request.png" alt="A connection request notification with Allow and Deny"><br><sub><b>Connection request</b>: appears in the corner of the screen, above games</sub><br><br><img src="docs/screenshots/tray.png" alt="The setting that keeps the app running in the notification area"><br><sub><b>Settings › About</b>: keep sharing from the tray when the window is closed</sub></td>
+    <td align="center"><img src="docs/screenshots/access.png" alt="Access settings, the system helper and the clipboard"><br><sub><b>Settings › Access</b>: what viewers can reach, and the shared clipboard</sub></td>
+    <td align="center"><img src="docs/screenshots/border.png" alt="The sharing border settings: colour, thickness, opacity and a preview"><br><sub><b>Sharing border</b>: a frame around screens people are watching</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/request.png" alt="A connection request notification with Allow and Deny"><br><sub><b>Connection request</b>: appears in the corner of the screen, above games</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/tray.png" alt="The setting that keeps the app running in the notification area"><br><sub><b>Settings › About</b>: keep sharing from the tray when the window is closed</sub></td>
   </tr>
 </table>
 
@@ -69,6 +75,7 @@ their own capture, input and audio backends, but haven't been run on real machin
 - [Viewer windows](#viewer-windows)
 - [Audio](#audio)
 - [Access: shortcuts, admin windows, UAC prompts, lock screen](#access-shortcuts-admin-windows-uac-prompts-lock-screen)
+- [Clipboard](#clipboard)
 - [Friends and the identity server](#friends-and-the-identity-server)
 - [Command line](#command-line)
 - [Scripting the app window](#scripting-the-app-window)
@@ -126,7 +133,7 @@ the window quit instead, untick Settings › About › **Keep running in the not
 | **Computers** | Connect to another computer: type an address, or pick a friend's shared computer or a recent one. Each row shows its viewer window's state (connecting, waiting to be let in, connected) with the right button. |
 | **This PC** | Whether this computer is shared, its addresses (with Copy buttons and **Copy invite** to send to someone), and who's watching, each with **Disconnect**. |
 | **Friends** | Sign in, accept friend requests, add or remove friends. |
-| **Settings** | **Stream** (frame rate, bitrate, codec, encoder), **Audio**, **Input** (when your mouse takes over), **Access** (what viewers can reach, the sharing border), **Viewer** (your name, tearing, shortcuts), **Network** (port, router forwarding) and **About** (updates, the tray). |
+| **Settings** | **Stream** (frame rate, bitrate, codec, encoder), **Audio**, **Input** (when your mouse takes over), **Access** (what viewers can reach, the clipboard, the sharing border), **Viewer** (your name, tearing, shortcuts), **Network** (port, router forwarding) and **About** (updates, the tray). |
 
 - **Connection requests** appear at the top of the app and, when it isn't in front, as a notification in the
   bottom-right corner of the screen, above games and other windows, without taking focus. Requests that aren't
@@ -197,6 +204,23 @@ stream; the service sends Ctrl+Alt+Del. Only Odin's Mirror itself can talk to th
 It only asks to be reinstalled when the helper itself changes, or for development builds, which must be the
 exact same file. `odins-mirror service check` shows whether it's reachable and answering, and
 `odins-mirror service uninstall` removes it.
+
+### Clipboard
+
+Copy on one computer and paste on the other. Settings › Access › Clipboard decides which way it goes: **Both
+ways** (the default), **This PC to viewers**, **Viewers to this PC** or **Off**, and whether copied files are
+included. Changes reach people already watching straight away. Only new copies are shared, so connecting never
+replaces anyone's clipboard.
+
+- **Text** is sent as soon as it's copied (up to 1 MB).
+- **Images** are listed when copied and fetched when something pastes them.
+- **Files and folders** are listed when copied (folders with everything in them) and only sent when they're
+  pasted: in Explorer they arrive as a normal copy with Windows' own progress window, straight from the other
+  computer, however big they are. Copying something else before pasting cancels the offer.
+
+Each paste fetches over its own QUIC stream, so a big file never holds up the picture or input. The host
+refuses fetches its settings don't allow, and anything pasted from the other side isn't sent back. Windows only
+for now.
 
 ### Sharing border
 
@@ -298,7 +322,7 @@ settings; the scripts use the same variable to find it.
 ## How it works
 
 **Transport.** QUIC (quinn) with TLS 1.3 and a pinned, self-signed host certificate, Cubic congestion control,
-one QUIC stream per video frame, audio in datagrams. Both sides exchange a fixed-layout version frame first, so
+one QUIC stream per video frame and per clipboard fetch, audio in datagrams. Both sides exchange a fixed-layout version frame first, so
 any two versions can tell each other they're incompatible and say which side needs updating.
 
 **Slow connections.** The bitrate setting is a maximum. For each viewer the host tracks which frames have been
@@ -405,8 +429,8 @@ cargo test --workspace
 
 Working and tested on Windows (over loopback and a throttled link): streaming with the GPU path, adaptive
 bitrate, host mouse priority, game mode, per-app audio, monitor switching, live settings, approvals and the
-corner notification, friends through the identity server, the access settings, the sharing border and the
-tray icon. The system helper's SYSTEM
+corner notification, friends through the identity server, the access settings, the sharing border, the
+tray icon and the shared clipboard (text, images, and files pasted in Explorer). The system helper's SYSTEM
 paths (UAC prompts, lock screen, Ctrl+Alt+Del) need a real install to test.
 
 Next:

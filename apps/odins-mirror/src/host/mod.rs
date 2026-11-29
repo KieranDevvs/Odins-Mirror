@@ -81,6 +81,18 @@ pub struct HostState {
     /// Called when the approvals list changes, with `true` for a new request
     /// (the app wakes its window and flashes the taskbar).
     pub on_approvals_changed: Mutex<Option<Box<dyn Fn(bool) + Send + Sync>>>,
+    /// This PC's clipboard, shared with viewers (None where unsupported).
+    clipboard: Option<Arc<crate::clipboard::Clipboard>>,
+}
+
+/// The clipboard policy for one viewer, from the host's side.
+fn clip_policy(c: &config::ClipboardConfig) -> crate::clipboard::Policy {
+    let (send, receive) = c.directions();
+    crate::clipboard::Policy { send, receive, files: c.files }
+}
+
+fn clip_access_msg(p: crate::clipboard::Policy) -> HostMsg {
+    HostMsg::ClipboardAccess { to_viewer: p.send, from_viewer: p.receive, files: p.files }
 }
 
 /// The Access settings in effect, for the input and video threads.
@@ -334,6 +346,7 @@ impl HostService {
             approvals: Mutex::new(Vec::new()),
             next_approval: AtomicU64::new(1),
             on_approvals_changed: Mutex::new(None),
+            clipboard: crate::clipboard::Clipboard::start(),
         });
 
         rt.spawn(apply_config_changes(state.clone()));
@@ -725,6 +738,8 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
     let _ = ctl_tx.send(HostMsg::Monitors { list: state.pipelines().descs() });
     let mut access_now = state.config.borrow().access.effective();
     let _ = ctl_tx.send(access_msg(&access_now));
+    let (clip_tx, clip_policy_rx) = watch::channel(clip_policy(&state.config.borrow().clipboard));
+    let _ = ctl_tx.send(clip_access_msg(*clip_tx.borrow()));
     let mut keys = om_input::shortcuts::SystemKeyFilter::default();
 
     let mut session = Session { id, conn: conn.clone(), ctl: ctl_tx.clone(), video: None, pipeline: None };
@@ -744,6 +759,7 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
         session.switch(&state, initial, false).await?;
         let audio_task = spawn_audio_forwarder(&state, &conn, &ctl_tx);
         let lock_task = spawn_lock_forwarder(&state, &ctl_tx);
+        let clip_tasks = state.clipboard.as_ref().map(|cb| spawn_clipboard(cb, &conn, &ctl_tx, clip_policy_rx.clone()));
         // Read control messages on their own task: a partially read message
         // must never be cancelled by the select! below.
         let (msg_tx, mut msgs) = mpsc::unbounded_channel::<Result<ClientMsg>>();
@@ -803,6 +819,14 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
                                     tracing::info!("'{name}' asked for Ctrl+Alt+Del, which is turned off");
                                 }
                             }
+                            ClientMsg::Clipboard(offer) => {
+                                let policy = *clip_tx.borrow();
+                                if let (Some(cb), Some(offer)) = (&state.clipboard, policy.incoming(offer)) {
+                                    tracing::info!("clipboard: '{name}' copied something");
+                                    let fetch = Arc::new(crate::clipboard::QuicFetch { conn: conn.clone(), rt: tokio::runtime::Handle::current() });
+                                    cb.set_remote(id, offer, fetch);
+                                }
+                            }
                             ClientMsg::Hello { .. } => {}
                         }
                     }
@@ -810,10 +834,17 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
                         if changed.is_err() {
                             break;
                         }
-                        let now = settings.borrow_and_update().access.effective();
+                        let (now, clip_now) = {
+                            let c = settings.borrow_and_update();
+                            (c.access.effective(), clip_policy(&c.clipboard))
+                        };
                         if now != access_now {
                             access_now = now;
                             let _ = ctl_tx.send(access_msg(&now));
+                        }
+                        if clip_now != *clip_tx.borrow() {
+                            clip_tx.send_replace(clip_now);
+                            let _ = ctl_tx.send(clip_access_msg(clip_now));
                         }
                     }
                     _ = kick.notified() => {
@@ -848,6 +879,9 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
         reader.abort();
         audio_task.abort();
         lock_task.abort();
+        for t in clip_tasks.into_iter().flatten() {
+            t.abort();
+        }
         r
     }
     .await;
@@ -857,6 +891,9 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
         v.abort();
     }
     writer.abort();
+    if let Some(cb) = &state.clipboard {
+        cb.clear_remote(id);
+    }
     state.clients.lock().unwrap().retain(|c| c.id != id);
     state.update_audio_active();
     result
@@ -1021,6 +1058,31 @@ fn spawn_audio_forwarder(
             }
         }
     })
+}
+
+/// Clipboard for one viewer: answer its fetches, and send it each new copy
+/// made here, as far as the policy allows. (Not what was copied before it
+/// connected: connecting shouldn't replace anyone's clipboard.)
+fn spawn_clipboard(
+    cb: &Arc<crate::clipboard::Clipboard>,
+    conn: &Connection,
+    ctl: &mpsc::UnboundedSender<HostMsg>,
+    policy: watch::Receiver<crate::clipboard::Policy>,
+) -> [tokio::task::JoinHandle<()>; 2] {
+    let serve = tokio::spawn(crate::clipboard::serve(conn.clone(), cb.local.clone(), policy.clone()));
+    let (mut local, ctl) = (cb.local.clone(), ctl.clone());
+    local.borrow_and_update();
+    let forward = tokio::spawn(async move {
+        while local.changed().await.is_ok() {
+            let offer = local.borrow_and_update().as_ref().and_then(|l| policy.borrow().outgoing(&l.offer));
+            if let Some(offer) = offer {
+                if ctl.send(HostMsg::Clipboard(offer)).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    [serve, forward]
 }
 
 fn spawn_lock_forwarder(state: &Arc<HostState>, ctl: &mpsc::UnboundedSender<HostMsg>) -> tokio::task::JoinHandle<()> {

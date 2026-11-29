@@ -5,16 +5,19 @@
 //!   each message length-prefixed (u32 LE) and postcard-encoded;
 //! - one unidirectional QUIC stream per encoded video frame (host -> client),
 //!   holding a `FrameHeader` followed by the raw bitstream. A late frame never
-//!   blocks the next one (no head-of-line blocking between frames).
+//!   blocks the next one (no head-of-line blocking between frames);
+//! - one bidirectional QUIC stream per clipboard fetch, opened by either side
+//!   when something the other copied is pasted: a `ClipRequest` up, then a
+//!   `ClipReply` header and the bytes down (see `ClipOffer`).
 
 use serde::{Deserialize, Serialize};
 
 pub mod identity;
 
 /// Wire protocol version. Bump it whenever messages change shape.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 /// Oldest client protocol a host still accepts (raise when dropping support).
-pub const MIN_PROTOCOL_VERSION: u32 = 9;
+pub const MIN_PROTOCOL_VERSION: u32 = 10;
 /// Stable across versions on purpose: version mismatches are reported by the
 /// handshake below, with a readable reason, instead of failing TLS.
 pub const ALPN: &[u8] = b"odins-mirror";
@@ -196,6 +199,63 @@ pub enum Auth {
     Ticket(String),
 }
 
+/// Something was copied on one side. Text travels here; an image or files
+/// are only listed, and fetched (`ClipRequest`) when they're pasted.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ClipOffer {
+    /// Changes with every copy; fetches name the copy they want.
+    pub serial: u64,
+    pub text: Option<String>,
+    /// An image (Windows DIB bytes) of this many bytes.
+    pub image: Option<u64>,
+    /// Copied files and folders, folders' contents included, folders before
+    /// what's in them.
+    pub files: Vec<ClipFile>,
+}
+
+impl ClipOffer {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_none() && self.image.is_none() && self.files.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipFile {
+    /// Relative to where it was copied from, '/'-separated ("photos/a.jpg").
+    pub path: String,
+    pub dir: bool,
+    pub size: u64,
+    /// Last change, Windows FILETIME (100 ns since 1601); 0 if unknown.
+    pub modified: u64,
+}
+
+/// Text longer than this isn't shared (it goes in a control message).
+pub const MAX_CLIP_TEXT: usize = 1 << 20;
+/// Copies of more files and folders than this aren't shared.
+pub const MAX_CLIP_FILES: usize = 10_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClipItem {
+    Image,
+    /// Index into `ClipOffer::files`.
+    File(u32),
+}
+
+/// First (and only) message from the side fetching, on a new bidirectional stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipRequest {
+    pub serial: u64,
+    pub item: ClipItem,
+}
+
+/// The answer, then (if `Ok`) exactly `len` bytes, then the stream ends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClipReply {
+    Ok { len: u64 },
+    /// Copied over since, not allowed, or unreadable.
+    Refused { reason: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClientMsg {
     /// First message on the control stream. Travels inside TLS.
@@ -208,6 +268,9 @@ pub enum ClientMsg {
     SelectMonitor { index: u32 },
     /// Press Ctrl+Alt+Del on the host (if it allows it; see `HostMsg::Access`).
     SecureAttention,
+    /// Something was copied on the viewer (only if `HostMsg::Clipboard`
+    /// allows sending).
+    Clipboard(ClipOffer),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -242,6 +305,18 @@ pub enum HostMsg {
         /// `ClientMsg::SecureAttention` is honoured.
         ctrl_alt_del: bool,
     },
+    /// Which way the clipboard is shared with this viewer. Sent after
+    /// Welcome and whenever the host changes it.
+    ClipboardAccess {
+        /// The host's copies come to the viewer.
+        to_viewer: bool,
+        /// The viewer's copies go to the host.
+        from_viewer: bool,
+        /// Copied files too (sent when pasted).
+        files: bool,
+    },
+    /// Something was copied on the host.
+    Clipboard(ClipOffer),
     /// `host_us`: the host's clock (same as `FrameHeader::capture_us`), so the
     /// viewer can line up the clocks and measure capture-to-display latency.
     Pong { nonce: u64, host_us: u64 },
@@ -290,8 +365,9 @@ pub enum ProtoError {
     TooLarge(usize),
 }
 
-/// Control messages are small; cap them so a bad peer can't make us allocate GBs.
-pub const MAX_CONTROL_MSG: usize = 64 * 1024;
+/// Cap control messages so a bad peer can't make us allocate GBs. Room for
+/// copied text and a long file list.
+pub const MAX_CONTROL_MSG: usize = 4 * 1024 * 1024;
 
 pub fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>, ProtoError> {
     Ok(postcard::to_allocvec(msg)?)
@@ -340,6 +416,21 @@ mod tests {
         let d = audio_datagram(77, &[1, 2, 3]);
         assert_eq!(parse_audio_datagram(&d), Some((77, &[1u8, 2, 3][..])));
         assert_eq!(parse_audio_datagram(&[9, 0, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn roundtrip_clipboard() {
+        let offer = ClipOffer {
+            serial: 3,
+            text: Some("hi".into()),
+            image: None,
+            files: vec![ClipFile { path: "a/b.txt".into(), dir: false, size: 5, modified: 1 }],
+        };
+        let m = HostMsg::Clipboard(offer.clone());
+        assert_eq!(decode::<HostMsg>(&encode(&m).unwrap()).unwrap(), m);
+        assert!(!offer.is_empty() && ClipOffer::default().is_empty());
+        let r = ClipRequest { serial: 3, item: ClipItem::File(0) };
+        assert_eq!(decode::<ClipRequest>(&encode(&r).unwrap()).unwrap(), r);
     }
 
     #[test]

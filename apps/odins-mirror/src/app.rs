@@ -1035,7 +1035,30 @@ impl App {
         ui.add_space(8.0);
         self.helper_card(ui, &cfg.access.effective());
         ui.add_space(8.0);
+        self.clipboard_card(ui, cfg);
+        ui.add_space(8.0);
         self.border_card(ui, cfg);
+    }
+
+    /// Copy and paste between this PC and viewers (files included).
+    fn clipboard_card(&mut self, ui: &mut egui::Ui, cfg: &mut HostConfig) {
+        use crate::host::config::ClipboardMode as M;
+        card(ui, "Clipboard", |ui| {
+            let c = &mut cfg.clipboard;
+            t::settings_grid(ui, "clipboard", |ui| {
+                t::setting_label(ui, "Share");
+                let modes = [(M::Both, "Both ways"), (M::ToViewers, "This PC to viewers"), (M::FromViewers, "Viewers to this PC"), (M::Off, "Off")];
+                t::dropdown(ui, "clipboard-mode", &mut c.mode, &modes, 230.0);
+                ui.end_row();
+            });
+            ui.add_space(2.0);
+            ui.add_enabled_ui(c.mode != M::Off, |ui| t::checkbox(ui, &mut c.files, "Include copied files"));
+            ui.label(
+                RichText::new("Copy on one computer, paste on the other. Files are sent when they're pasted, with Windows' own progress window.")
+                    .small()
+                    .color(MUTED),
+            );
+        });
     }
 
     /// The sharing border: a frame around screens people are watching.

@@ -16,6 +16,47 @@ pub struct HostConfig {
     pub input: InputConfig,
     pub access: AccessConfig,
     pub border: BorderConfig,
+    pub clipboard: ClipboardConfig,
+}
+
+/// Which way copy and paste works between this PC and viewers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardMode {
+    Off,
+    /// Both ways.
+    #[default]
+    Both,
+    /// This PC's copies go to viewers.
+    ToViewers,
+    /// Viewers' copies come to this PC.
+    FromViewers,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipboardConfig {
+    pub mode: ClipboardMode,
+    /// Copied files too (sent when they're pasted).
+    pub files: bool,
+}
+
+impl Default for ClipboardConfig {
+    fn default() -> Self {
+        Self { mode: ClipboardMode::Both, files: true }
+    }
+}
+
+impl ClipboardConfig {
+    /// (this PC's copies go to viewers, viewers' copies come here)
+    pub fn directions(&self) -> (bool, bool) {
+        match self.mode {
+            ClipboardMode::Off => (false, false),
+            ClipboardMode::Both => (true, true),
+            ClipboardMode::ToViewers => (true, false),
+            ClipboardMode::FromViewers => (false, true),
+        }
+    }
 }
 
 /// A coloured frame around screens people are watching (off by default).
@@ -195,6 +236,8 @@ mod tests {
         assert_eq!(partial.input.cooldown_ms, 900);
         assert_eq!(partial.audio, AudioConfig::default());
         assert!(!partial.border.enabled, "the sharing border is off by default");
+        assert_eq!(partial.clipboard.directions(), (true, true), "the clipboard is shared both ways by default");
+        assert!(partial.clipboard.files);
     }
 
     #[test]

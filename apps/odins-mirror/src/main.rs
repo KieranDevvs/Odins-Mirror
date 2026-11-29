@@ -13,6 +13,7 @@ mod tray;
 mod update;
 mod branding;
 mod client;
+mod clipboard;
 mod host;
 mod keys;
 mod launcher;

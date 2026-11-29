@@ -3599,6 +3599,7 @@ dependencies = [
  "webpki-roots 1.0.12",
  "wgpu",
  "windows",
+ "windows-core",
  "windows-service",
  "winit",
  "winresource",

@@ -374,6 +374,27 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
         }
     });
 
+    // Clipboard: the host says which way it goes (nothing until it does).
+    let clipboard = crate::clipboard::Clipboard::start();
+    let (clip_policy, clip_policy_rx) = tokio::sync::watch::channel(crate::clipboard::Policy::default());
+    let _clip_guard = clipboard.clone().map(ClearOnDrop);
+    if let Some(cb) = &clipboard {
+        tokio::spawn(crate::clipboard::serve(conn.clone(), cb.local.clone(), clip_policy_rx.clone()));
+        let (mut local, policy, tx) = (cb.local.clone(), clip_policy_rx.clone(), net.tx.clone());
+        local.borrow_and_update();
+        tokio::spawn(async move {
+            while local.changed().await.is_ok() {
+                let offer = local.borrow_and_update().as_ref().and_then(|l| policy.borrow().outgoing(&l.offer));
+                if let Some(offer) = offer {
+                    tracing::info!("clipboard: sending a copy to the host");
+                    if tx.send(ClientMsg::Clipboard(offer)).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
     let dec_tx = spawn_decoder(net.proxy.clone(), net.slot.clone(), net.recycled.clone(), net.gpu_frames.clone(), net.stats.clone(), net.tx.clone())?;
     let audio_tx = spawn_audio(net.audio_ctl.clone())?;
 
@@ -478,6 +499,18 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
             HostMsg::Access { system_keys, ctrl_alt_del } => {
                 let _ = net.proxy.send_event(UiEvent::Access { system_keys, ctrl_alt_del });
             }
+            HostMsg::ClipboardAccess { to_viewer, from_viewer, files } => {
+                tracing::info!("clipboard: from the host {to_viewer}, to the host {from_viewer}, files {files}");
+                clip_policy.send_replace(crate::clipboard::Policy { send: from_viewer, receive: to_viewer, files });
+            }
+            HostMsg::Clipboard(offer) => {
+                let policy = *clip_policy.borrow();
+                if let (Some(cb), Some(offer)) = (&clipboard, policy.incoming(offer)) {
+                    tracing::info!("clipboard: the host copied something");
+                    let fetch = Arc::new(crate::clipboard::QuicFetch { conn: conn.clone(), rt: tokio::runtime::Handle::current() });
+                    cb.set_remote(0, offer, fetch);
+                }
+            }
             HostMsg::Pong { nonce, host_us } => {
                 let (n, at) = *ping_sent.lock().unwrap();
                 if n == nonce {
@@ -502,6 +535,15 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
         }
     }
     Ok(())
+}
+
+/// Takes the host's copy off this computer's clipboard when the connection ends.
+struct ClearOnDrop(Arc<crate::clipboard::Clipboard>);
+
+impl Drop for ClearOnDrop {
+    fn drop(&mut self) {
+        self.0.clear_remote(0);
+    }
 }
 
 /// Decode on its own thread so the network and UI never wait on it.
