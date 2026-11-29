@@ -368,14 +368,16 @@ scripts\release.ps1 -Version 0.2.0              # draft release, to review on Gi
 scripts\release.ps1 -Version 0.2.0 -Publish     # straight out to everyone
 ```
 
-The script sets the version, builds and tests, writes and signs `dist\Odins-Mirror-Setup-windows-x86_64.exe`,
-writes its `.sha256`, commits and pushes, and creates release `v0.2.0` with those files.
+The script sets the version, builds and tests, writes `dist\Odins-Mirror-Setup-windows-x86_64.exe`, commits
+and pushes, and creates draft release `v0.2.0` with that file. It then runs the **Sign release** workflow
+(`.github/workflows/sign-release.yml`), which signs the file and adds its `.sha256`, checks the result, and
+with `-Publish` publishes the release.
 
 **Signing.** Each release carries an Ed25519 signature appended to the program; the public key is built in
-(`apps/odins-mirror/src/signing.rs`). The system helper trusts signed releases, and a signed copy only updates
-to another signed one. The private key is the repo's `ODINS_MIRROR_SIGNING_KEY` secret (the workflow signs the
-Linux build with it); locally the script reads `ODINS_MIRROR_SIGNING_KEY` or
-`%USERPROFILE%\.odins-mirror-release\signing-key.txt`. `odins-mirror release verify <file>` checks a file. Once the release is published,
+(`crates/om-sign`). The system helper trusts signed releases, and a signed copy only updates to another signed
+one. The private key exists only as the repo's `ODINS_MIRROR_SIGNING_KEY` secret (and the maintainer's password
+manager), so signing happens on GitHub; the workflows sign the Windows and Linux files with it.
+`cargo run -p om-sign -- verify <file>` checks a file. Once the release is published,
 installed apps offer it, and the **Release builds** workflow (`.github/workflows/release.yml`) adds the Linux
 and macOS files with their checksums. The setup file and the update are the same file: run under a name
 containing "setup", the program shows the installer.

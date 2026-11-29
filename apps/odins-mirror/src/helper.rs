@@ -219,7 +219,7 @@ mod imp {
     /// Whether `theirs` may talk to `ours`: both signed releases (any
     /// versions), or the very same file.
     fn trusted(theirs: &std::path::Path, ours: &std::path::Path) -> bool {
-        (crate::signing::is_signed(theirs) && crate::signing::is_signed(ours)) || same_build(theirs, ours)
+        (om_sign::is_signed(theirs) && om_sign::is_signed(ours)) || same_build(theirs, ours)
     }
 
     /// Only this program may be on the other end of a pipe.

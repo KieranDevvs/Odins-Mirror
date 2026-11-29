@@ -3567,7 +3567,6 @@ version = "1.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "ed25519-dalek",
  "eframe",
  "egui",
  "egui-wgpu",
@@ -3580,6 +3579,7 @@ dependencies = [
  "om-input",
  "om-net",
  "om-proto",
+ "om-sign",
  "om-video",
  "pollster",
  "postcard",
@@ -3695,6 +3695,16 @@ dependencies = [
  "postcard",
  "serde",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "om-sign"
+version = "1.1.0"
+dependencies = [
+ "anyhow",
+ "ed25519-dalek",
+ "getrandom 0.3.4",
+ "sha2",
 ]
 
 [[package]]

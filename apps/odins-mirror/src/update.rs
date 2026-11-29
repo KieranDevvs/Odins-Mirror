@@ -152,7 +152,7 @@ fn download(rel: &Release, progress: &AtomicU32) -> Result<PathBuf> {
         bail!("the download doesn't match the release's checksum; not installing it");
     }
     // A signed release only updates to another signed release.
-    if crate::signing::running_is_signed() && !crate::signing::is_signed(&new) {
+    if om_sign::running_is_signed() && !om_sign::is_signed(&new) {
         let _ = std::fs::remove_file(&new);
         bail!("the download isn't signed with the release key; not installing it");
     }

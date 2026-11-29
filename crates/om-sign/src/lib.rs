@@ -1,11 +1,13 @@
-//! Release signatures: each release's program carries an Ed25519 signature
-//! made with the project's private key (kept out of the repo: a GitHub secret
-//! and the releaser's password manager). The public key is built in here.
+//! Release signatures for Odin's Mirror: each release's program carries an
+//! Ed25519 signature made with the project's private key, which lives only in
+//! the repo's `ODINS_MIRROR_SIGNING_KEY` secret (and the maintainer's password
+//! manager). The public key is built in here.
 //!
-//! - The system helper trusts any signed release, not just its own exact
-//!   file, so updating the app doesn't mean reinstalling the helper (only a
-//!   new `helper::PROTOCOL` does).
-//! - The updater refuses an unsigned download once the running copy is signed.
+//! - The app's system helper trusts any signed release, not just its own
+//!   exact file, so updating the app doesn't mean reinstalling the helper.
+//! - The app's updater refuses an unsigned download once it is signed itself.
+//! - The `om-sign` program signs release files (in the "Sign release"
+//!   workflow) and checks them.
 //!
 //! The signature is appended to the end of the file: `[program][signature:
 //! 64][MAGIC: 8]`, signing SHA-256 of the program part. Windows and Linux
@@ -20,7 +22,7 @@ use anyhow::{bail, Context, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 
-/// The release public key (`odins-mirror release keygen` made the pair).
+/// The release public key (`om-sign keygen` made the pair).
 pub const PUBLIC_KEY: [u8; 32] = [19, 192, 208, 173, 186, 32, 43, 57, 15, 38, 7, 187, 19, 221, 1, 130, 5, 242, 252, 129, 35, 185, 98, 168, 225, 93, 12, 153, 196, 133, 77, 196];
 
 const MAGIC: &[u8; 8] = b"OMSIG\x01\0\0";
@@ -129,7 +131,8 @@ pub fn sign_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `odins-mirror release keygen <file> | sign <file> | verify <file>`.
+/// `keygen <file> | sign <file> | verify <file>` (the `om-sign` program,
+/// and `odins-mirror release ...`).
 pub fn command(args: &[String]) -> Result<()> {
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["keygen", file] => {
@@ -157,7 +160,7 @@ pub fn command(args: &[String]) -> Result<()> {
                 bail!("{file}: not signed with the release key")
             }
         }
-        _ => bail!("usage: odins-mirror release keygen <file> | sign <file> | verify <file>"),
+        _ => bail!("usage: om-sign keygen <file> | sign <file> | verify <file>"),
     }
 }
 

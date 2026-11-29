@@ -1,0 +1,12 @@
+[package]
+name = "om-sign"
+description = "Release signatures for Odin's Mirror"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ed25519-dalek = "2"
+sha2 = "0.10"
+getrandom = "0.3"

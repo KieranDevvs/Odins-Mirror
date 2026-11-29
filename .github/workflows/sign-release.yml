@@ -1,0 +1,46 @@
+# Signs the Windows setup file on a draft release with the release key (the
+# ODINS_MIRROR_SIGNING_KEY secret, which never leaves GitHub), and replaces
+# it and its .sha256. scripts/release.ps1 runs this and waits for it before
+# publishing; the system helper and the updater trust signed releases.
+name: Sign release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v1.2.0), usually still a draft
+        required: true
+      ref:
+        description: Commit to build the signing tool from
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  sign-windows:
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      ASSET: Odins-Mirror-Setup-windows-x86_64.exe
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build the signing tool
+        run: cargo build --release -p om-sign
+
+      - name: Sign the Windows setup file
+        env:
+          ODINS_MIRROR_SIGNING_KEY: ${{ secrets.ODINS_MIRROR_SIGNING_KEY }}
+        run: |
+          mkdir signed
+          gh release download "$TAG" -p "$ASSET" -D signed
+          target/release/om-sign sign "signed/$ASSET"
+          target/release/om-sign verify "signed/$ASSET"
+          (cd signed && sha256sum "$ASSET" > "$ASSET.sha256" && cat "$ASSET.sha256")
+          gh release upload "$TAG" "signed/$ASSET" "signed/$ASSET.sha256" --clobber

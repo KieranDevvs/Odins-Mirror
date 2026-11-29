@@ -6,6 +6,7 @@ members = [
     "crates/om-video",
     "crates/om-net",
     "crates/om-audio",
+    "crates/om-sign",
     "apps/odins-mirror",
     "apps/om-identity",
 ]
@@ -21,6 +22,7 @@ om-input = { path = "crates/om-input" }
 om-video = { path = "crates/om-video" }
 om-net = { path = "crates/om-net" }
 om-audio = { path = "crates/om-audio" }
+om-sign = { path = "crates/om-sign" }
 
 anyhow = "1"
 thiserror = "2"

@@ -19,6 +19,7 @@ om-input.workspace = true
 om-video.workspace = true
 om-net.workspace = true
 om-audio.workspace = true
+om-sign.workspace = true
 serde.workspace = true
 postcard.workspace = true
 ureq = { version = "2", default-features = false, features = ["tls"] }
@@ -38,7 +39,6 @@ tracing-subscriber.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 getrandom = "0.3"
 sha2 = "0.10"
-ed25519-dalek = "2"
 winit = "0.30"
 wgpu = "30"
 pollster = "1"

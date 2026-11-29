@@ -9,7 +9,6 @@ mod approval_popup;
 mod automation;
 mod helper;
 mod setup;
-mod signing;
 mod tray;
 mod update;
 mod branding;
@@ -303,7 +302,7 @@ fn main() -> anyhow::Result<()> {
         Some(Cmd::Account { cmd }) => account_command(cmd),
         Some(Cmd::Service { args }) => helper::command(&args),
         Some(Cmd::Agent) => helper::run_agent(),
-        Some(Cmd::Release { args }) => signing::command(&args),
+        Some(Cmd::Release { args }) => om_sign::command(&args),
         Some(Cmd::Install) => setup::run_window(false),
         Some(Cmd::Uninstall) => setup::run_window(true),
         Some(Cmd::Ui { args }) => {
