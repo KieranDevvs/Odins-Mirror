@@ -3566,6 +3566,7 @@ name = "odins-mirror"
 version = "1.2.0"
 dependencies = [
  "anyhow",
+ "arboard",
  "clap",
  "eframe",
  "egui",

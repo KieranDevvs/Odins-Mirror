@@ -30,7 +30,7 @@ jobs:
         include:
           - os: ubuntu-24.04
             asset: odins-mirror-linux-x86_64
-          - os: macos-14
+          - os: macos-latest
             asset: odins-mirror-macos-aarch64
     runs-on: ${{ matrix.os }}
     env:

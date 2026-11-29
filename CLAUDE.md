@@ -24,4 +24,6 @@ How to take them (never show the real desktop, wallpaper or real names and addre
 when UI code changed but docs/screenshots didn't. Update them first; `-SkipDocsCheck` is only for releases
 that change nothing anyone can see (say so in the notes).
 
-Commit each feature separately before releasing.
+Commit each feature separately before releasing. The **Check** workflow builds and tests the app on Linux and
+macOS for every push: code for those systems can't be built on the Windows machine releases come from, so push
+it (a branch is fine) and make sure Check passes before it goes in a release.

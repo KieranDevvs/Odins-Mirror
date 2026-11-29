@@ -1,0 +1,43 @@
+# Builds the app on Linux and macOS on every push, so code for those systems
+# (which can't be built on the Windows machine releases come from) is at least
+# compiled and its tests run before a release.
+name: Check
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config clang \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libavdevice-dev libavfilter-dev \
+            libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxkbcommon-dev libwayland-dev \
+            libpipewire-0.3-dev libdbus-1-dev libgbm-dev libegl-dev libxrandr-dev libudev-dev libasound2-dev
+
+      - name: macOS libraries
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg pkg-config
+
+      # The repo points FFMPEG_DIR at the Windows static build; use the system's instead.
+      - name: Use the system FFmpeg
+        run: sed -i.bak '/FFMPEG_DIR/d' .cargo/config.toml
+
+      - name: Build
+        run: cargo build -p odins-mirror --no-default-features --features ffmpeg
+
+      - name: Test
+        run: cargo test -p odins-mirror -p om-proto -p om-sign --no-default-features --features odins-mirror/ffmpeg

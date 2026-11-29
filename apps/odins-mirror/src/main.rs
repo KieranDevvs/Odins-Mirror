@@ -9,6 +9,7 @@ mod approval_popup;
 mod automation;
 mod helper;
 mod setup;
+mod transfers;
 mod tray;
 mod update;
 mod branding;

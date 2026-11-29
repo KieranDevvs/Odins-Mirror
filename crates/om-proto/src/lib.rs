@@ -15,9 +15,9 @@ use serde::{Deserialize, Serialize};
 pub mod identity;
 
 /// Wire protocol version. Bump it whenever messages change shape.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 /// Oldest client protocol a host still accepts (raise when dropping support).
-pub const MIN_PROTOCOL_VERSION: u32 = 10;
+pub const MIN_PROTOCOL_VERSION: u32 = 11;
 /// Stable across versions on purpose: version mismatches are reported by the
 /// handshake below, with a readable reason, instead of failing TLS.
 pub const ALPN: &[u8] = b"odins-mirror";
@@ -206,7 +206,7 @@ pub struct ClipOffer {
     /// Changes with every copy; fetches name the copy they want.
     pub serial: u64,
     pub text: Option<String>,
-    /// An image (Windows DIB bytes) of this many bytes.
+    /// An image (PNG) of this many bytes.
     pub image: Option<u64>,
     /// Copied files and folders, folders' contents included, folders before
     /// what's in them.

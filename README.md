@@ -40,8 +40,9 @@
 - **Know when you're being watched** (optional). A coloured border around each screen someone is watching,
   that viewers don't see.
 - **Runs in the tray.** Close the window and the computer stays shared; right-click the tray icon to quit.
-- **Shared clipboard.** Copy on one computer and paste on the other: text, images and files, which are sent
-  when they're pasted. Both ways by default; the host can limit it to one way or turn it off.
+- **Shared clipboard and file transfer.** Copy on one computer and paste on the other: text, images and files.
+  Copied files can be pasted in Explorer or saved from the app, with progress, on Windows, macOS and Linux
+  alike. Both ways by default; the host can limit it to one way or turn it off.
 
 Windows is the main platform and the only one tested so far. macOS and Linux (X11 and Wayland) build and have
 their own capture, input and audio backends, but haven't been run on real machines yet.
@@ -64,6 +65,9 @@ their own capture, input and audio backends, but haven't been run on real machin
   <tr>
     <td align="center" valign="middle"><img src="docs/screenshots/request.png" alt="A connection request notification with Allow and Deny"><br><sub><b>Connection request</b>: appears in the corner of the screen, above games</sub></td>
     <td align="center" valign="middle"><img src="docs/screenshots/tray.png" alt="The setting that keeps the app running in the notification area"><br><sub><b>Settings › About</b>: keep sharing from the tray when the window is closed</sub></td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2"><img src="docs/screenshots/files.png" width="50%" alt="A card offering files a viewer copied, with Save to Downloads"><br><sub><b>Files from a viewer</b>: save what the other computer copied, with progress</sub></td>
   </tr>
 </table>
 
@@ -213,14 +217,24 @@ included. Changes reach people already watching straight away. Only new copies a
 replaces anyone's clipboard.
 
 - **Text** is sent as soon as it's copied (up to 1 MB).
-- **Images** are listed when copied and fetched when something pastes them.
-- **Files and folders** are listed when copied (folders with everything in them) and only sent when they're
-  pasted: in Explorer they arrive as a normal copy with Windows' own progress window, straight from the other
-  computer, however big they are. Copying something else before pasting cancels the offer.
+- **Images** travel as PNG. Windows fetches them when something pastes them; macOS and Linux fetch them straight
+  away and put them on the clipboard.
+- **Files and folders** are listed when copied (folders with everything in them) and only sent when wanted, in
+  either of two ways:
+  - **Save from the app**, on every system: a window says who copied what, with **Save to Downloads**. It shows
+    progress (speed and time left) and can be cancelled; folders keep their structure, and nothing is ever
+    overwritten (a second copy becomes "name (2)"). The host sees it in the app window, a viewer in a framed
+    window in the corner of the stream. On macOS and Linux this is how files arrive.
+  - **Paste in Explorer** (Windows): the files arrive as a normal copy with Windows' own progress window,
+    straight from the other computer, however big they are.
 
-Each paste fetches over its own QUIC stream, so a big file never holds up the picture or input. The host
-refuses fetches its settings don't allow, and anything pasted from the other side isn't sent back. Windows only
-for now.
+  The last few copies stay available, so copying something new doesn't break a save that's under way.
+
+Each fetch uses its own QUIC stream, so a big file never holds up the picture or input. The host refuses fetches
+its settings don't allow, paths from the other computer can't reach outside the folder they're saved to, and
+anything pasted from the other side isn't sent back. On macOS and Linux the clipboard is checked twice a second
+for copies (X11, Wayland with the data-control protocol, and the macOS pasteboard); those builds compile in CI
+but haven't been tried on real machines yet.
 
 ### Sharing border
 
@@ -430,7 +444,7 @@ cargo test --workspace
 Working and tested on Windows (over loopback and a throttled link): streaming with the GPU path, adaptive
 bitrate, host mouse priority, game mode, per-app audio, monitor switching, live settings, approvals and the
 corner notification, friends through the identity server, the access settings, the sharing border, the
-tray icon and the shared clipboard (text, images, and files pasted in Explorer). The system helper's SYSTEM
+tray icon, and the shared clipboard (text, images, files pasted in Explorer or saved from the app). The system helper's SYSTEM
 paths (UAC prompts, lock screen, Ctrl+Alt+Del) need a real install to test.
 
 Next:

@@ -557,6 +557,8 @@ fn open_encoder_for(
     w: u32,
     h: u32,
 ) -> Result<(Box<dyn om_video::VideoEncoder>, bool)> {
+    #[cfg(not(windows))]
+    let _ = &cap;
     #[cfg(windows)]
     {
         use om_video::EncoderKind;

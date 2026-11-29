@@ -83,6 +83,8 @@ pub struct HostState {
     pub on_approvals_changed: Mutex<Option<Box<dyn Fn(bool) + Send + Sync>>>,
     /// This PC's clipboard, shared with viewers (None where unsupported).
     clipboard: Option<Arc<crate::clipboard::Clipboard>>,
+    /// Files viewers copied, to save from the app.
+    pub transfers: Arc<crate::transfers::Transfers>,
 }
 
 /// The clipboard policy for one viewer, from the host's side.
@@ -347,6 +349,8 @@ impl HostService {
             next_approval: AtomicU64::new(1),
             on_approvals_changed: Mutex::new(None),
             clipboard: crate::clipboard::Clipboard::start(),
+            // The app window checks for offers twice a second anyway.
+            transfers: crate::transfers::Transfers::new(|| {}),
         });
 
         rt.spawn(apply_config_changes(state.clone()));
@@ -821,10 +825,14 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
                             }
                             ClientMsg::Clipboard(offer) => {
                                 let policy = *clip_tx.borrow();
-                                if let (Some(cb), Some(offer)) = (&state.clipboard, policy.incoming(offer)) {
+                                if let Some(offer) = policy.incoming(offer) {
                                     tracing::info!("clipboard: '{name}' copied something");
-                                    let fetch = Arc::new(crate::clipboard::QuicFetch { conn: conn.clone(), rt: tokio::runtime::Handle::current() });
-                                    cb.set_remote(id, offer, fetch);
+                                    let fetch: Arc<dyn crate::clipboard::Fetch> =
+                                        Arc::new(crate::clipboard::QuicFetch { conn: conn.clone(), rt: tokio::runtime::Handle::current() });
+                                    state.transfers.offer(id, &name, &offer, fetch.clone());
+                                    if let Some(cb) = &state.clipboard {
+                                        cb.set_remote(id, offer, fetch);
+                                    }
                                 }
                             }
                             ClientMsg::Hello { .. } => {}
@@ -894,6 +902,7 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
     if let Some(cb) = &state.clipboard {
         cb.clear_remote(id);
     }
+    state.transfers.owner_gone(id);
     state.clients.lock().unwrap().retain(|c| c.id != id);
     state.update_audio_active();
     result

@@ -268,6 +268,7 @@ impl eframe::App for App {
                 self.header(ui);
                 ui.add_space(6.0);
                 self.approvals_card(ui);
+                self.transfers_cards(ui);
                 self.update_card(ui);
                 t::scroll_area(ui, "main", |ui| match self.tab {
                     Tab::Computers => self.computers_tab(ui),
@@ -436,6 +437,19 @@ impl App {
         if !pending.is_empty() {
             // Keep the countdown moving.
             ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    /// Files viewers copied, with Save to Downloads (above every tab).
+    fn transfers_cards(&mut self, ui: &mut egui::Ui) {
+        let Some(s) = self.service.clone() else { return };
+        let transfers = s.state.transfers.clone();
+        for item in transfers.list() {
+            card(ui, &format!("Files from {}", item.from), |ui| crate::transfers::show(ui, &transfers, &item));
+            ui.add_space(8.0);
+        }
+        if transfers.busy() {
+            ui.ctx().request_repaint_after(Duration::from_millis(150));
         }
     }
 

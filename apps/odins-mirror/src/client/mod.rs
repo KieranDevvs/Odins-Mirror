@@ -32,6 +32,8 @@ enum UiEvent {
     Lock(bool),
     /// What the host lets us do beyond ordinary input.
     Access { system_keys: bool, ctrl_alt_del: bool },
+    /// Files offered by the host changed (or are being saved).
+    Transfers,
     Closed(String),
 }
 
@@ -83,16 +85,22 @@ pub fn run(args: ConnectArgs) -> Result<()> {
     let stats = Arc::new(Stats::default());
     let audio_ctl: Arc<Mutex<Option<PlayerControls>>> = Arc::default();
     let (net_tx, net_rx) = mpsc::unbounded_channel::<ClientMsg>();
+    let transfers = {
+        let proxy = proxy.clone();
+        crate::transfers::Transfers::new(move || {
+            let _ = proxy.send_event(UiEvent::Transfers);
+        })
+    };
     if send_system_keys {
         syskeys::start(net_tx.clone());
     }
 
     {
         let (slot, stats, audio_ctl, net_tx, recycled) = (slot.clone(), stats.clone(), audio_ctl.clone(), net_tx.clone(), recycled.clone());
-        let gpu_frames = gpu_frames.clone();
+        let (gpu_frames, transfers) = (gpu_frames.clone(), transfers.clone());
         std::thread::Builder::new().name("om-net".into()).spawn(move || {
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-            let net = Net { proxy: proxy.clone(), slot, stats, audio_ctl, tx: net_tx, recycled, gpu_frames };
+            let net = Net { proxy: proxy.clone(), slot, stats, audio_ctl, tx: net_tx, recycled, gpu_frames, transfers };
             let reason = match rt.block_on(network(args, net, net_rx)) {
                 Ok(()) => "host closed the connection".to_string(),
                 Err(e) => format!("{e:#}"),
@@ -130,6 +138,7 @@ pub fn run(args: ConnectArgs) -> Result<()> {
         game_mode: false,
         modifiers: ModifiersState::empty(),
         exit_reason: None,
+        transfers,
     };
     event_loop.run_app(&mut app)?;
     let reason = app.exit_reason.unwrap_or_else(|| "closed".into());
@@ -171,6 +180,7 @@ struct Net {
     stats: Arc<Stats>,
     audio_ctl: Arc<Mutex<Option<PlayerControls>>>,
     tx: mpsc::UnboundedSender<ClientMsg>,
+    transfers: Arc<crate::transfers::Transfers>,
 }
 
 /// Direct: by address. The person at the host is asked whether to let us in.
@@ -343,6 +353,7 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
         &ClientMsg::Hello { version: PROTOCOL_VERSION, name: args.name.clone(), auth },
     )
     .await?;
+    let connected_to: String;
     loop {
         match om_net::read_msg::<HostMsg>(&mut recv).await.map_err(incompatible_or)?.context("host hung up")? {
             HostMsg::AwaitingApproval => {
@@ -354,6 +365,7 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
             }
             HostMsg::Welcome { host_name, .. } => {
                 tracing::info!("connected to {host_name}");
+                connected_to = host_name.clone();
                 if args.status_pipe {
                     report(&format!("connected {fp} {host_name}"));
                 }
@@ -505,10 +517,14 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
             }
             HostMsg::Clipboard(offer) => {
                 let policy = *clip_policy.borrow();
-                if let (Some(cb), Some(offer)) = (&clipboard, policy.incoming(offer)) {
+                if let Some(offer) = policy.incoming(offer) {
                     tracing::info!("clipboard: the host copied something");
-                    let fetch = Arc::new(crate::clipboard::QuicFetch { conn: conn.clone(), rt: tokio::runtime::Handle::current() });
-                    cb.set_remote(0, offer, fetch);
+                    let fetch: Arc<dyn crate::clipboard::Fetch> =
+                        Arc::new(crate::clipboard::QuicFetch { conn: conn.clone(), rt: tokio::runtime::Handle::current() });
+                    net.transfers.offer(0, &connected_to, &offer, fetch.clone());
+                    if let Some(cb) = &clipboard {
+                        cb.set_remote(0, offer, fetch);
+                    }
                 }
             }
             HostMsg::Pong { nonce, host_us } => {
@@ -719,6 +735,8 @@ struct App {
     allow_tearing: bool,
     modifiers: ModifiersState,
     exit_reason: Option<String>,
+    /// Files the host copied, shown as cards in a corner (overlay or not).
+    transfers: Arc<crate::transfers::Transfers>,
 }
 
 const OVERLAY_TICK: Duration = Duration::from_millis(250);
@@ -778,10 +796,15 @@ impl App {
         self.update_title();
     }
 
+    /// The egui layer is drawn: the overlay, or just the file cards.
+    fn egui_on(&self) -> bool {
+        self.overlay_visible || !self.transfers.is_empty()
+    }
+
     fn set_overlay(&mut self, on: bool) {
         self.overlay_visible = on;
-        self.overlay_dirty = on;
-        if !on {
+        self.overlay_dirty = self.egui_on();
+        if !self.egui_on() {
             if let Some(r) = self.renderer.as_mut() {
                 r.clear_overlay();
             }
@@ -833,7 +856,13 @@ impl App {
         };
         let raw = ov.state.take_egui_input(&window);
         let mut actions = Vec::new();
-        let out = ov.ctx.run_ui(raw, |ui| actions = overlay::show(ui.ctx(), &view));
+        let (overlay_on, transfers, logo) = (self.overlay_visible, self.transfers.clone(), ov.logo.as_ref().map(|t| t.id()));
+        let out = ov.ctx.run_ui(raw, |ui| {
+            if overlay_on {
+                actions = overlay::show(ui.ctx(), &view);
+            }
+            crate::transfers::corner(ui.ctx(), &transfers, logo);
+        });
         ov.state.handle_platform_output(&window, out.platform_output.clone());
         // egui asks for another frame straight away when it isn't settled yet
         // (e.g. while the overlay is being dragged, its new position shows
@@ -876,10 +905,16 @@ impl App {
             }
             self.overlay_dirty = true;
         }
+        // The last card was dismissed with the overlay closed: clear the layer.
+        if !self.egui_on() {
+            if let Some(r) = self.renderer.as_mut() {
+                r.clear_overlay();
+            }
+        }
     }
 
     fn redraw(&mut self, el: &ActiveEventLoop) -> Result<()> {
-        if self.overlay_visible && (self.overlay_dirty || self.overlay_built.elapsed() >= OVERLAY_TICK) {
+        if self.egui_on() && (self.overlay_dirty || self.overlay_built.elapsed() >= OVERLAY_TICK) {
             self.build_overlay(el);
         }
         let Some(r) = self.renderer.as_mut() else { return Ok(()) };
@@ -968,7 +1003,7 @@ impl ApplicationHandler<UiEvent> for App {
         let logo = crate::branding::logo_texture(&ctx);
         self.overlay = Some(OverlayUi { ctx, state, logo });
         {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
             if let Ok(h) = window.window_handle() {
                 if let RawWindowHandle::Win32(w) = h.as_raw() {
                     syskeys::set_window(w.hwnd.get());
@@ -1023,8 +1058,19 @@ impl ApplicationHandler<UiEvent> for App {
                 self.exit_reason = Some(reason);
                 el.exit();
             }
+            UiEvent::Transfers => {
+                self.overlay_dirty = true;
+                if !self.egui_on() {
+                    if let Some(r) = self.renderer.as_mut() {
+                        r.clear_overlay();
+                    }
+                }
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
         }
-        if self.overlay_dirty && self.overlay_visible {
+        if self.overlay_dirty && self.egui_on() {
             if let Some(w) = &self.window {
                 w.request_redraw();
             }
@@ -1032,8 +1078,9 @@ impl ApplicationHandler<UiEvent> for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        // Keep overlay stats ticking even when the host screen is static.
-        if self.overlay_visible {
+        // Keep overlay stats (and a save's progress) ticking even when the
+        // host screen is static.
+        if self.overlay_visible || self.transfers.busy() {
             el.set_control_flow(ControlFlow::WaitUntil(self.overlay_built + OVERLAY_TICK));
             if self.overlay_built.elapsed() >= OVERLAY_TICK {
                 if let Some(w) = &self.window {
@@ -1054,8 +1101,9 @@ impl ApplicationHandler<UiEvent> for App {
                 }
             }
         }
-        // Let the overlay see events while it's open; it swallows the ones over it.
-        if self.overlay_visible {
+        // Let the overlay (or the file cards) see events while shown; it
+        // swallows the ones over it, the rest go to the host.
+        if self.egui_on() {
             if let (Some(w), Some(ov)) = (self.window.clone(), self.overlay.as_mut()) {
                 let resp = ov.state.on_window_event(&w, &event);
                 if resp.repaint {
