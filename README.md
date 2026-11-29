@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/viewer.png" width="860" alt="A viewer window with the Ctrl+Alt+O overlay open: 120 fps, 54 Mbit/s, under 1 ms round trip, 17 ms latency">
+  <img src="docs/screenshots/viewer.png" width="860" alt="A viewer window with the Ctrl+Alt+O overlay open: frame rate, bitrate, round trip and latency, video hitches and repair, and how the mouse is reaching the host">
   <br><sub>A viewer window with its overlay open (Ctrl+Alt+O). The streamed picture is replaced with a placeholder here.</sub>
 </p>
 
@@ -72,7 +72,8 @@ their own capture, input and audio backends, but haven't been run on real machin
     <td align="center" valign="middle"><img src="docs/screenshots/tray.png" alt="The setting that keeps the app running in the notification area"><br><sub><b>Settings › About</b>: keep sharing from the tray when the window is closed</sub></td>
   </tr>
   <tr>
-    <td align="center" colspan="2"><img src="docs/screenshots/files.png" width="50%" alt="A card offering files a viewer copied, with Save to Downloads"><br><sub><b>Files from a viewer</b>: save what the other computer copied, with progress</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/input.png" alt="Input settings: when the host's mouse takes over, and smoothing viewers' mouse movement"><br><sub><b>Settings › Input</b>: your mouse wins, and viewers' movement can be smoothed</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/files.png" alt="A card offering files a viewer copied, with Save to Downloads"><br><sub><b>Files from a viewer</b>: save what the other computer copied, with progress</sub></td>
   </tr>
 </table>
 
