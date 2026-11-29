@@ -1,0 +1,69 @@
+<#
+.SYNOPSIS
+Build the Windows release of Odin's Mirror and put it on GitHub Releases.
+
+.DESCRIPTION
+1. Sets the workspace version to -Version, builds the app and runs its tests.
+2. Writes dist\Odins-Mirror-Setup-windows-x86_64.exe and its .sha256 (the
+   installer, and the file the app's updater downloads and checks).
+3. Commits the version bump, pushes, and creates release v<Version> with
+   those files: a draft to review, unless -Publish is given.
+
+Publishing the release (here with -Publish, or later on GitHub) makes it the
+"latest release": installed apps offer it within a few hours, and the
+"Release builds" workflow adds the Linux and macOS files to it.
+
+Needs a clean working tree, and gh signed in with push access.
+
+.EXAMPLE
+scripts\release.ps1 -Version 0.2.0
+scripts\release.ps1 -Version 0.2.0 -Publish -Notes "Faster startup, new font."
+#>
+param(
+    [Parameter(Mandatory)] [string] $Version,
+    [switch] $Publish,
+    [string] $Notes = ""
+)
+$ErrorActionPreference = "Stop"
+Set-Location (Split-Path $PSScriptRoot -Parent)
+
+if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Version must look like 1.2.3 (got '$Version')." }
+if (git status --porcelain) { throw "Commit or stash your changes first." }
+if (git tag --list "v$Version") { throw "Tag v$Version already exists." }
+
+# 1. Version: the only line starting with "version =" is [workspace.package]'s.
+$toml = Get-Content Cargo.toml -Raw
+$bumped = $toml -replace '(?m)^version\s*=\s*"[^"]*"', "version = `"$Version`""
+[IO.File]::WriteAllText((Resolve-Path Cargo.toml), $bumped)
+
+Write-Host "Building $Version..."
+cargo build --release -p odins-mirror
+if ($LASTEXITCODE -ne 0) { throw "Build failed." }
+cargo test --release -p odins-mirror -q
+if ($LASTEXITCODE -ne 0) { throw "Tests failed." }
+
+# 2. Release files.
+$dist = Join-Path (Get-Location) "dist"
+Remove-Item $dist -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory $dist | Out-Null
+$name = "Odins-Mirror-Setup-windows-x86_64.exe"
+$file = Join-Path $dist $name
+Copy-Item target\release\odins-mirror.exe $file
+$hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
+[IO.File]::WriteAllText("$file.sha256", "$hash  $name`n")
+Write-Host "  $name  $hash"
+
+# 3. Commit, push, release.
+git add Cargo.toml Cargo.lock
+git commit -m "Release $Version"
+git push
+$gh = @("release", "create", "v$Version", $file, "$file.sha256", "--target", (git rev-parse HEAD), "--title", "Odin's Mirror $Version")
+if ($Notes) { $gh += @("--notes", $Notes) } else { $gh += "--generate-notes" }
+if (-not $Publish) { $gh += "--draft" }
+gh @gh
+if ($LASTEXITCODE -ne 0) { throw "Creating the release failed." }
+if ($Publish) {
+    Write-Host "Published v$Version. Installed apps will offer it; the workflow adds the Linux and macOS files."
+} else {
+    Write-Host "Draft v$Version created: review it on GitHub and press Publish when it's ready."
+}

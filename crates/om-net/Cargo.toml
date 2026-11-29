@@ -1,0 +1,20 @@
+[package]
+name = "om-net"
+description = "QUIC transport for Odin's Mirror"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+om-proto.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = "0.14"
+sha2 = "0.10"
+bytes = "1"
+getrandom = "0.3"
+socket2 = "0.5"

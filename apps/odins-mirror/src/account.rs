@@ -1,0 +1,412 @@
+//! Signing in to an identity server (optional: direct connections with an
+//! address and password never need it).
+//!
+//! The server is reached over a WebSocket (`wss://<server>/v1`), so it can sit
+//! behind an HTTPS proxy such as Cloudflare. [`Account`] keeps one connection
+//! open while signed in, for the friend list and presence, and reconnects by
+//! itself. Hosting and viewing open their own (see `host::presence` and the
+//! viewer); each finds its own public UDP address with STUN (`om_net::nat`).
+
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{SinkExt, StreamExt};
+use om_proto::identity::{FriendList, IdEvent, IdRequest, DEFAULT_ID_PORT, ID_PATH};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{mpsc, watch};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::WebSocketStream;
+
+/// What's remembered between runs (in client.toml).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SavedAccount {
+    /// "id.example.com" (wss, port 443), or a full ws:// / wss:// URL.
+    pub server: String,
+    pub username: String,
+    /// Lets the app sign in again without the password. Revoked on sign-out.
+    pub token: String,
+    /// Unused since the server moved behind HTTPS (its certificate is checked
+    /// the normal way); kept so older settings files still load.
+    #[serde(skip_serializing)]
+    pub server_fingerprint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Phase {
+    #[default]
+    SignedOut,
+    SigningIn,
+    Online,
+    /// Signed in, but the server can't be reached right now; retrying.
+    Reconnecting(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AccountState {
+    pub phase: Phase,
+    pub friends: FriendList,
+    /// The last error or message from the server, shown until the next action.
+    pub notice: Option<String>,
+}
+
+pub enum Cmd {
+    SignIn { server: String, username: String, password: String, register: bool },
+    SignOut,
+    AddFriend(String),
+    RemoveFriend(String),
+}
+
+pub struct Account {
+    pub state: Arc<Mutex<AccountState>>,
+    /// Current sign-in; the app saves it, hosting uses it to advertise this PC.
+    pub saved: watch::Receiver<Option<SavedAccount>>,
+    cmd: mpsc::UnboundedSender<Cmd>,
+}
+
+impl Account {
+    pub fn start(rt: &tokio::runtime::Handle, saved: Option<SavedAccount>, repaint: impl Fn() + Send + Sync + 'static) -> Self {
+        let (saved_tx, saved_rx) = watch::channel(saved.filter(|s| !s.token.is_empty()));
+        let state = Arc::new(Mutex::new(AccountState::default()));
+        let (cmd, cmds) = mpsc::unbounded_channel();
+        rt.spawn(run(saved_tx, state.clone(), cmds, Arc::new(repaint)));
+        Self { state, saved: saved_rx, cmd }
+    }
+
+    pub fn send(&self, c: Cmd) {
+        let _ = self.cmd.send(c);
+    }
+
+    pub fn state(&self) -> AccountState {
+        self.state.lock().unwrap().clone()
+    }
+}
+
+type Repaint = Arc<dyn Fn() + Send + Sync>;
+
+async fn run(
+    saved: watch::Sender<Option<SavedAccount>>,
+    state: Arc<Mutex<AccountState>>,
+    mut cmds: mpsc::UnboundedReceiver<Cmd>,
+    repaint: Repaint,
+) {
+    let set = |f: &dyn Fn(&mut AccountState)| {
+        f(&mut state.lock().unwrap());
+        repaint();
+    };
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let Some(acc) = saved.borrow().clone() else {
+            set(&|s| {
+                s.phase = Phase::SignedOut;
+                s.friends = FriendList::default();
+            });
+            match cmds.recv().await {
+                None => return,
+                Some(Cmd::SignIn { server, username, password, register }) => {
+                    set(&|s| {
+                        s.phase = Phase::SigningIn;
+                        s.notice = None;
+                    });
+                    match sign_in(&server, &username, &password, register).await {
+                        Ok(acc) => {
+                            saved.send_replace(Some(acc));
+                        }
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            set(&|s| {
+                                s.phase = Phase::SignedOut;
+                                s.notice = Some(msg.clone());
+                            });
+                        }
+                    }
+                }
+                Some(_) => {}
+            }
+            continue;
+        };
+
+        let attempt = async {
+            let mut link = IdLink::open(&acc.server).await?;
+            match link.sign_in(IdRequest::Resume { token: acc.token.clone() }).await? {
+                Ok(_) => anyhow::Ok(Ok(link)),
+                Err(reason) => anyhow::Ok(Err(reason)),
+            }
+        };
+        match attempt.await {
+            Ok(Ok(link)) => {
+                backoff = Duration::from_secs(1);
+                set(&|s| s.phase = Phase::Online);
+                match online(link, &state, &mut cmds, &repaint).await {
+                    Ended::SignedOut => {
+                        saved.send_replace(None);
+                        set(&|s| s.notice = None);
+                    }
+                    Ended::Lost(why) => set(&|s| s.phase = Phase::Reconnecting(why.clone())),
+                    Ended::Quit => return,
+                }
+            }
+            // The server no longer accepts the token (expired or revoked elsewhere).
+            Ok(Err(reason)) => {
+                saved.send_replace(None);
+                set(&|s| s.notice = Some(reason.clone()));
+            }
+            Err(e) => {
+                let why = format!("{e:#}");
+                set(&|s| s.phase = Phase::Reconnecting(why.clone()));
+                // Wait before retrying, but act on sign-out at once.
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    c = cmds.recv() => match c {
+                        None => return,
+                        Some(Cmd::SignOut) => {
+                            // Can't reach the server to revoke the token; forget it here.
+                            saved.send_replace(None);
+                        }
+                        Some(_) => set(&|s| s.notice = Some("Not connected to the identity server right now.".into())),
+                    }
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+        }
+    }
+}
+
+enum Ended {
+    SignedOut,
+    Lost(String),
+    Quit,
+}
+
+async fn online(mut link: IdLink, state: &Arc<Mutex<AccountState>>, cmds: &mut mpsc::UnboundedReceiver<Cmd>, repaint: &Repaint) -> Ended {
+    loop {
+        tokio::select! {
+            ev = link.recv() => match ev {
+                Some(IdEvent::Friends(list)) => {
+                    state.lock().unwrap().friends = list;
+                    repaint();
+                }
+                Some(IdEvent::Notice { message }) => {
+                    state.lock().unwrap().notice = Some(message);
+                    repaint();
+                }
+                Some(IdEvent::SignedOut) => return Ended::SignedOut,
+                Some(_) => {}
+                None => return Ended::Lost("connection lost".into()),
+            },
+            c = cmds.recv() => {
+                let req = match c {
+                    None => {
+                        link.close().await;
+                        return Ended::Quit;
+                    }
+                    Some(Cmd::SignOut) => IdRequest::Logout,
+                    Some(Cmd::AddFriend(u)) => IdRequest::AddFriend { username: u },
+                    Some(Cmd::RemoveFriend(u)) => IdRequest::RemoveFriend { username: u },
+                    Some(Cmd::SignIn { .. }) => continue,
+                };
+                let logout = req == IdRequest::Logout;
+                state.lock().unwrap().notice = None;
+                if link.send(&req).await.is_err() {
+                    if logout {
+                        return Ended::SignedOut;
+                    }
+                    return Ended::Lost("connection lost".into());
+                }
+                if logout {
+                    // Wait briefly for the server to confirm the token is revoked.
+                    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+                        while let Some(ev) = link.recv().await {
+                            if ev == IdEvent::SignedOut { break; }
+                        }
+                    }).await;
+                    return Ended::SignedOut;
+                }
+            }
+        }
+    }
+}
+
+/// Create an account or sign in with a password; returns what to remember.
+pub async fn sign_in(server: &str, username: &str, password: &str, register: bool) -> Result<SavedAccount> {
+    let mut link = IdLink::open(server).await?;
+    let username = om_proto::identity::normalise_username(username);
+    let req = if register {
+        IdRequest::Register { username: username.clone(), password: password.to_string() }
+    } else {
+        IdRequest::Login { username: username.clone(), password: password.to_string() }
+    };
+    let verdict = link.sign_in(req).await?;
+    link.close().await;
+    match verdict {
+        Ok((name, Some(token))) => {
+            Ok(SavedAccount { server: server.trim().to_string(), username: name, token, server_fingerprint: String::new() })
+        }
+        Ok((_, None)) => bail!("the server didn't issue a sign-in token"),
+        Err(reason) => bail!("{reason}"),
+    }
+}
+
+// ---------------------------------------------------------------- connection
+
+trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+type Ws = WebSocketStream<Box<dyn Io>>;
+
+/// One WebSocket connection to an identity server (version already checked).
+pub struct IdLink {
+    sink: SplitSink<Ws, Message>,
+    events: mpsc::UnboundedReceiver<IdEvent>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+/// Where to connect: (use TLS, host, port, URL).
+fn parse_server(server: &str) -> Result<(bool, String, u16, String)> {
+    let s = server.trim().trim_end_matches('/');
+    let (tls, rest) = if let Some(r) = s.strip_prefix("wss://") {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix("ws://") {
+        (false, r)
+    } else {
+        (true, s)
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ID_PATH),
+    };
+    if authority.is_empty() {
+        bail!("no server address");
+    }
+    let default_port = if tls { 443 } else { DEFAULT_ID_PORT };
+    let with_port = crate::launcher::with_port(authority, default_port);
+    let (host, port) = with_port.rsplit_once(':').context("bad server address")?;
+    let port: u16 = port.parse().context("bad port")?;
+    let host = host.trim_start_matches('[').trim_end_matches(']').to_string();
+    let url = format!("{}://{authority}{path}", if tls { "wss" } else { "ws" });
+    Ok((tls, host, port, url))
+}
+
+fn tls_connector() -> tokio_rustls::TlsConnector {
+    static CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    let cfg = CFG.get_or_init(|| {
+        let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        let mut c = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("TLS versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        c.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Arc::new(c)
+    });
+    tokio_rustls::TlsConnector::from(cfg.clone())
+}
+
+impl IdLink {
+    pub async fn open(server: &str) -> Result<Self> {
+        let (tls, host, port, url) = parse_server(server)?;
+        let connect = async {
+            let tcp = tokio::net::TcpStream::connect((host.as_str(), port)).await.with_context(|| format!("connect to {host}:{port}"))?;
+            let _ = tcp.set_nodelay(true);
+            let io: Box<dyn Io> = if tls {
+                let name = rustls::pki_types::ServerName::try_from(host.clone()).context("bad server name")?;
+                Box::new(tls_connector().connect(name, tcp).await.context("TLS")?)
+            } else {
+                Box::new(tcp)
+            };
+            let cfg = WebSocketConfig::default().max_message_size(Some(om_proto::MAX_CONTROL_MSG));
+            let (ws, _) = tokio_tungstenite::client_async_with_config(url.as_str(), io, Some(cfg)).await.context("WebSocket")?;
+            anyhow::Ok(ws)
+        };
+        let ws = match tokio::time::timeout(Duration::from_secs(15), connect).await {
+            Ok(Ok(ws)) => ws,
+            Ok(Err(e)) => return Err(e.context(format!("Couldn't reach the identity server at {server}"))),
+            Err(_) => bail!("No reply from the identity server at {server}."),
+        };
+        let (mut sink, mut stream) = ws.split();
+        sink.send(Message::Binary(om_proto::encode_hello_version(&om_proto::identity::our_id_version()).into())).await?;
+        let reply = tokio::time::timeout(Duration::from_secs(10), next_binary(&mut stream))
+            .await
+            .context("the identity server didn't answer")??;
+        let reply = om_proto::decode_handshake_reply(&reply).context("that isn't an Odin's Mirror identity server")?;
+        if !reply.accepted {
+            bail!("{}", reply.reason);
+        }
+        // Read on a task of its own (a half-read message is never cancelled);
+        // it also answers the server's pings.
+        let (tx, events) = mpsc::unbounded_channel();
+        let reader = tokio::spawn(async move {
+            while let Ok(b) = next_binary(&mut stream).await {
+                match om_proto::decode::<IdEvent>(&b) {
+                    Ok(ev) => {
+                        if tx.send(ev).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => tracing::debug!("identity server sent something unreadable: {e}"),
+                }
+            }
+        });
+        Ok(Self { sink, events, reader })
+    }
+
+    pub async fn send(&mut self, req: &IdRequest) -> Result<()> {
+        self.sink.send(Message::Binary(om_proto::encode(req)?.into())).await?;
+        Ok(())
+    }
+
+    /// Next event; `None` once the connection has closed.
+    pub async fn recv(&mut self) -> Option<IdEvent> {
+        self.events.recv().await
+    }
+
+    /// Send a Register/Login/Resume and wait for the verdict.
+    /// `Ok(Err(reason))`: the server refused (wrong password, expired token...).
+    pub async fn sign_in(&mut self, req: IdRequest) -> Result<Result<(String, Option<String>), String>> {
+        self.send(&req).await?;
+        let ev = tokio::time::timeout(Duration::from_secs(20), self.recv())
+            .await
+            .context("the identity server didn't answer")?
+            .context("the identity server closed the connection")?;
+        Ok(match ev {
+            IdEvent::SignedIn { username, token } => Ok((username, token)),
+            IdEvent::Refused { reason } => Err(reason),
+            other => Err(format!("unexpected reply {other:?}")),
+        })
+    }
+
+    /// Close politely, so the server marks us offline at once.
+    pub async fn close(mut self) {
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.sink.close()).await;
+        self.reader.abort();
+    }
+}
+
+async fn next_binary(stream: &mut SplitStream<Ws>) -> Result<Vec<u8>> {
+    loop {
+        match stream.next().await {
+            Some(Ok(Message::Binary(b))) => return Ok(b.to_vec()),
+            Some(Ok(Message::Close(_))) | None => bail!("connection closed"),
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(e.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_addresses() {
+        let p = |s| parse_server(s).unwrap();
+        assert_eq!(p("odin.example.com"), (true, "odin.example.com".into(), 443, "wss://odin.example.com/v1".into()));
+        assert_eq!(p("wss://odin.example.com/"), (true, "odin.example.com".into(), 443, "wss://odin.example.com/v1".into()));
+        assert_eq!(p("ws://127.0.0.1:47900"), (false, "127.0.0.1".into(), 47900, "ws://127.0.0.1:47900/v1".into()));
+        assert_eq!(p("wss://h.example:8443/custom"), (true, "h.example".into(), 8443, "wss://h.example:8443/custom".into()));
+        assert!(parse_server("  ").is_err());
+    }
+}

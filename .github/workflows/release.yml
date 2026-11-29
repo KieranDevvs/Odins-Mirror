@@ -1,0 +1,68 @@
+# Adds the Linux and macOS builds to a release when it's published.
+#
+# The Windows setup file comes from scripts/release.ps1 (it links a static
+# FFmpeg built on Windows). Here each platform links its system FFmpeg.
+# These builds haven't been run on real Linux or macOS machines yet.
+#
+# Each file gets a .sha256 next to it: the app's updater refuses a download
+# that doesn't match.
+name: Release builds
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build and attach to (e.g. v0.2.0)
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            asset: odins-mirror-linux-x86_64
+          - os: macos-14
+            asset: odins-mirror-macos-aarch64
+    runs-on: ${{ matrix.os }}
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config clang \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libavdevice-dev libavfilter-dev \
+            libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxkbcommon-dev libwayland-dev \
+            libpipewire-0.3-dev libdbus-1-dev libgbm-dev libegl-dev libxrandr-dev libudev-dev libasound2-dev
+
+      - name: macOS libraries
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg pkg-config
+
+      # The repo points FFMPEG_DIR at the Windows static build; use the system's instead.
+      - name: Use the system FFmpeg
+        run: sed -i.bak '/FFMPEG_DIR/d' .cargo/config.toml
+
+      - name: Build
+        run: cargo build --release -p odins-mirror --no-default-features --features ffmpeg
+
+      - name: Attach to the release
+        run: |
+          cp target/release/odins-mirror "${{ matrix.asset }}"
+          shasum -a 256 "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
+          gh release upload "$TAG" "${{ matrix.asset }}" "${{ matrix.asset }}.sha256" --clobber

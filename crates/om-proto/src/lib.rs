@@ -1,0 +1,350 @@
+//! Wire protocol shared by host and client.
+//!
+//! Transport layout (see `om-net`):
+//! - one bidirectional QUIC stream for control: `ClientMsg` up, `HostMsg` down,
+//!   each message length-prefixed (u32 LE) and postcard-encoded;
+//! - one unidirectional QUIC stream per encoded video frame (host -> client),
+//!   holding a `FrameHeader` followed by the raw bitstream. A late frame never
+//!   blocks the next one (no head-of-line blocking between frames).
+
+use serde::{Deserialize, Serialize};
+
+pub mod identity;
+
+/// Wire protocol version. Bump it whenever messages change shape.
+pub const PROTOCOL_VERSION: u32 = 9;
+/// Oldest client protocol a host still accepts (raise when dropping support).
+pub const MIN_PROTOCOL_VERSION: u32 = 9;
+/// Stable across versions on purpose: version mismatches are reported by the
+/// handshake below, with a readable reason, instead of failing TLS.
+pub const ALPN: &[u8] = b"odins-mirror";
+
+// ---------------------------------------------------------------- version handshake
+//
+// The very first bytes on the control stream, in both directions, use a
+// layout that must NEVER change, so any two versions of the app can always
+// tell each other "we're incompatible, and here's who needs to update":
+//
+//   client -> host:  "ODMR" | protocol u32 LE | app-version (u16 LE length + UTF-8)
+//   host -> client:  "ODMR" | protocol u32 LE | app-version (...) | accepted u8 | reason (u16 len + UTF-8)
+
+pub const HANDSHAKE_MAGIC: [u8; 4] = *b"ODMR";
+
+/// This build's app version, e.g. "1.0.0".
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerVersion {
+    pub protocol: u32,
+    pub app_version: String,
+}
+
+impl PeerVersion {
+    pub fn ours() -> Self {
+        // Debug builds only: pretend to be another version, to test mismatches.
+        #[cfg(debug_assertions)]
+        if let Some(p) = std::env::var("ODINS_MIRROR_TEST_PROTOCOL").ok().and_then(|v| v.parse().ok()) {
+            return Self { protocol: p, app_version: format!("test-protocol-{p}") };
+        }
+        Self { protocol: PROTOCOL_VERSION, app_version: APP_VERSION.to_string() }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandshakeReply {
+    pub host: PeerVersion,
+    pub accepted: bool,
+    pub reason: String,
+}
+
+fn put_str(out: &mut Vec<u8>, s: &str) {
+    let b = &s.as_bytes()[..s.len().min(u16::MAX as usize)];
+    out.extend_from_slice(&(b.len() as u16).to_le_bytes());
+    out.extend_from_slice(b);
+}
+
+pub fn encode_hello_version(v: &PeerVersion) -> Vec<u8> {
+    let mut out = HANDSHAKE_MAGIC.to_vec();
+    out.extend_from_slice(&v.protocol.to_le_bytes());
+    put_str(&mut out, &v.app_version);
+    out
+}
+
+pub fn encode_handshake_reply(r: &HandshakeReply) -> Vec<u8> {
+    let mut out = encode_hello_version(&r.host);
+    out.push(r.accepted as u8);
+    put_str(&mut out, &r.reason);
+    out
+}
+
+fn take_str(b: &[u8]) -> Option<(String, &[u8])> {
+    let len = u16::from_le_bytes(b.get(..2)?.try_into().ok()?) as usize;
+    let s = b.get(2..2 + len)?;
+    Some((String::from_utf8_lossy(s).into_owned(), &b[2 + len..]))
+}
+
+/// Parse a whole version frame (for transports that deliver complete messages).
+/// `None`: not a version frame from any version of the app.
+pub fn decode_hello_version(b: &[u8]) -> Option<(PeerVersion, &[u8])> {
+    if b.get(..4)? != HANDSHAKE_MAGIC {
+        return None;
+    }
+    let protocol = u32::from_le_bytes(b.get(4..8)?.try_into().ok()?);
+    let (app_version, rest) = take_str(&b[8..])?;
+    Some((PeerVersion { protocol, app_version }, rest))
+}
+
+pub fn decode_handshake_reply(b: &[u8]) -> Option<HandshakeReply> {
+    let (host, rest) = decode_hello_version(b)?;
+    let accepted = *rest.first()? == 1;
+    let (reason, _) = take_str(&rest[1..])?;
+    Some(HandshakeReply { host, accepted, reason })
+}
+
+/// Host side: is a client speaking `client` protocol acceptable? `Err` holds the
+/// reason shown to the client.
+pub fn check_client_version(client: &PeerVersion) -> Result<(), String> {
+    let ours = PeerVersion::ours();
+    if client.protocol > PROTOCOL_VERSION {
+        Err(format!(
+            "This host runs Odin's Mirror {} and your app is {}. The host needs updating before you can connect.",
+            ours.app_version, client.app_version
+        ))
+    } else if client.protocol < MIN_PROTOCOL_VERSION {
+        Err(format!(
+            "This host runs Odin's Mirror {} and your app is {}. Update this app to connect.",
+            ours.app_version, client.app_version
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+
+/// Physical key, identified by its USB HID usage ID (keyboard page 0x07).
+/// Platform-neutral: the client maps from its windowing toolkit, the host maps
+/// to native scancodes when injecting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HidKey(pub u16);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum InputEvent {
+    /// Absolute position, normalised to the streamed monitor: (0,0) top-left, (1,1) bottom-right.
+    MouseMoveAbs { x: f32, y: f32 },
+    /// Relative motion in host pixels (for games with pointer lock).
+    MouseMoveRel { dx: i32, dy: i32 },
+    MouseButton { button: MouseButton, pressed: bool },
+    /// Scroll in "lines"; positive y = away from user, positive x = right.
+    Scroll { dx: f32, dy: f32 },
+    Key { key: HidKey, pressed: bool },
+}
+
+impl InputEvent {
+    pub fn is_mouse(&self) -> bool {
+        !matches!(self, InputEvent::Key { .. })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Codec {
+    H264,
+    H265,
+    Av1,
+}
+
+/// YCbCr matrix the host's encoder used for RGB->YUV. Sent by the host
+/// because encoders don't reliably signal it in the bitstream (AMF uses
+/// BT.709 but leaves it unspecified; NVENC's RGB path uses BT.601).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ColorMatrix {
+    Bt601,
+    Bt709,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColorInfo {
+    pub matrix: ColorMatrix,
+    /// true = 0..255, false = 16..235 (TV range).
+    pub full_range: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorDesc {
+    pub index: u32,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+/// How a viewer proves it may connect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Auth {
+    /// Direct connection by address: the person at the host decides.
+    Direct,
+    /// A friend introduced by the identity server: its one-time ticket, which
+    /// proves to the host who they are (the host still decides).
+    Ticket(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ClientMsg {
+    /// First message on the control stream. Travels inside TLS.
+    Hello { version: u32, name: String, auth: Auth },
+    Input(InputEvent),
+    /// Decoder lost sync (dropped or corrupt frame); ask for an IDR frame.
+    RequestKeyframe,
+    Ping { nonce: u64 },
+    /// Switch this client's view to another host monitor.
+    SelectMonitor { index: u32 },
+    /// Press Ctrl+Alt+Del on the host (if it allows it; see `HostMsg::Access`).
+    SecureAttention,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum HostMsg {
+    /// The viewer's password or ticket checked out; the person at the host is
+    /// now being asked to allow it. `Welcome` or `Bye` follows.
+    AwaitingApproval,
+    Welcome { version: u32, host_name: String },
+    /// Monitors this client may pick from (sent after Welcome and whenever it changes).
+    Monitors { list: Vec<MonitorDesc> },
+    /// A (new) video stream is starting. Sent after Welcome and after every
+    /// monitor switch; frames carry `stream_id` so stale ones can be dropped.
+    Stream {
+        stream_id: u32,
+        monitor: u32,
+        codec: Codec,
+        color: ColorInfo,
+        width: u32,
+        height: u32,
+        fps: u32,
+    },
+    /// Whether audio datagrams will follow (host may have audio disabled).
+    Audio { enabled: bool },
+    /// The host's own user is moving their mouse; remote mouse input is being
+    /// ignored until they stop. Clients should show an indicator.
+    InputLock { locked: bool },
+    /// What this viewer may do beyond ordinary input. Sent after Welcome and
+    /// whenever the host changes it.
+    Access {
+        /// Windows key, Alt+Tab, Ctrl+Esc, Alt+F4… go to the host.
+        system_keys: bool,
+        /// `ClientMsg::SecureAttention` is honoured.
+        ctrl_alt_del: bool,
+    },
+    /// `host_us`: the host's clock (same as `FrameHeader::capture_us`), so the
+    /// viewer can line up the clocks and measure capture-to-display latency.
+    Pong { nonce: u64, host_us: u64 },
+    Bye { reason: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameHeader {
+    pub stream_id: u32,
+    pub seq: u64,
+    /// When the host captured this frame, in microseconds on the host's clock
+    /// (see `HostMsg::Pong`).
+    pub capture_us: u64,
+    pub keyframe: bool,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Audio: 48 kHz stereo Opus, 10 ms per packet, one QUIC datagram each:
+/// `[DATAGRAM_AUDIO][seq: u32 LE][opus bytes]`.
+pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
+pub const AUDIO_CHANNELS: usize = 2;
+pub const AUDIO_FRAME_SAMPLES: usize = 480;
+pub const DATAGRAM_AUDIO: u8 = 1;
+
+pub fn audio_datagram(seq: u32, opus: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(5 + opus.len());
+    v.push(DATAGRAM_AUDIO);
+    v.extend_from_slice(&seq.to_le_bytes());
+    v.extend_from_slice(opus);
+    v
+}
+
+/// Returns (seq, opus payload) for an audio datagram.
+pub fn parse_audio_datagram(d: &[u8]) -> Option<(u32, &[u8])> {
+    if d.len() < 5 || d[0] != DATAGRAM_AUDIO {
+        return None;
+    }
+    Some((u32::from_le_bytes([d[1], d[2], d[3], d[4]]), &d[5..]))
+}
+#[derive(Debug, thiserror::Error)]
+pub enum ProtoError {
+    #[error("encode/decode: {0}")]
+    Postcard(#[from] postcard::Error),
+    #[error("message too large: {0} bytes")]
+    TooLarge(usize),
+}
+
+/// Control messages are small; cap them so a bad peer can't make us allocate GBs.
+pub const MAX_CONTROL_MSG: usize = 64 * 1024;
+
+pub fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>, ProtoError> {
+    Ok(postcard::to_allocvec(msg)?)
+}
+
+pub fn decode<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, ProtoError> {
+    Ok(postcard::from_bytes(bytes)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_client_msg() {
+        let m = ClientMsg::Input(InputEvent::MouseMoveAbs { x: 0.25, y: 0.75 });
+        let b = encode(&m).unwrap();
+        assert_eq!(decode::<ClientMsg>(&b).unwrap(), m);
+    }
+
+    #[test]
+    fn handshake_layout_is_frozen() {
+        // These bytes must never change: every past and future version relies on them.
+        let v = PeerVersion { protocol: 4, app_version: "0.1.0".into() };
+        assert_eq!(encode_hello_version(&v), b"ODMR\x04\x00\x00\x00\x05\x000.1.0");
+        let r = HandshakeReply { host: v, accepted: false, reason: "no".into() };
+        assert_eq!(encode_handshake_reply(&r), b"ODMR\x04\x00\x00\x00\x05\x000.1.0\x00\x02\x00no");
+        assert_eq!(decode_handshake_reply(&encode_handshake_reply(&r)), Some(r.clone()));
+        assert_eq!(decode_hello_version(&encode_hello_version(&r.host)).map(|(v, _)| v), Some(r.host));
+        assert_eq!(decode_hello_version(b"HTTP/1.1 200"), None);
+        assert_eq!(decode_handshake_reply(b"ODMR\x04\x00"), None);
+    }
+
+    #[test]
+    fn version_rules() {
+        let me = PeerVersion::ours();
+        assert!(check_client_version(&me).is_ok());
+        let newer = PeerVersion { protocol: PROTOCOL_VERSION + 1, app_version: "9.9.9".into() };
+        assert!(check_client_version(&newer).unwrap_err().contains("host needs updating"));
+        let older = PeerVersion { protocol: MIN_PROTOCOL_VERSION - 1, app_version: "0.0.1".into() };
+        assert!(check_client_version(&older).unwrap_err().contains("Update this app"));
+    }
+
+    #[test]
+    fn audio_datagram_roundtrip() {
+        let d = audio_datagram(77, &[1, 2, 3]);
+        assert_eq!(parse_audio_datagram(&d), Some((77, &[1u8, 2, 3][..])));
+        assert_eq!(parse_audio_datagram(&[9, 0, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn roundtrip_frame_header() {
+        let h = FrameHeader { stream_id: 2, seq: 9, capture_us: 123, keyframe: true, width: 1920, height: 1080 };
+        assert_eq!(decode::<FrameHeader>(&encode(&h).unwrap()).unwrap(), h);
+    }
+}

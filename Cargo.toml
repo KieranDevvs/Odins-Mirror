@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/om-proto",
+    "crates/om-input",
+    "crates/om-video",
+    "crates/om-net",
+    "crates/om-audio",
+    "apps/odins-mirror",
+    "apps/om-identity",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+om-proto = { path = "crates/om-proto" }
+om-input = { path = "crates/om-input" }
+om-video = { path = "crates/om-video" }
+om-net = { path = "crates/om-net" }
+om-audio = { path = "crates/om-audio" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["alloc"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Codec and capture code is hot even while iterating; keep it fast in debug builds.
+[profile.dev.package."*"]
+opt-level = 3

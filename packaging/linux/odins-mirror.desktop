@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Odin's Mirror
+GenericName=Remote Desktop
+Comment=Low-latency remote desktop and game streaming
+Exec=odins-mirror host
+Icon=odins-mirror
+Terminal=false
+Categories=Network;RemoteAccess;
+StartupWMClass=odins-mirror

@@ -1,0 +1,192 @@
+//! Identity server protocol: accounts, friends, presence, and introductions
+//! so friends can connect without knowing each other's IP address.
+//!
+//! Transport: a WebSocket (`wss://<server>/v1`), so the server can sit behind
+//! an HTTPS proxy such as Cloudflare and never expose its own address. Each
+//! binary WebSocket message is one postcard-encoded message. The first one in
+//! each direction is the frozen version frame from the crate root, carrying
+//! [`ID_PROTOCOL_VERSION`]; then `IdRequest`s go up and `IdEvent`s come down.
+//!
+//! The server never sees the computers' UDP traffic, so it can't learn where
+//! friends should send packets. Each computer finds its own public UDP address
+//! by asking a STUN server **from its streaming socket** (see `om_net::nat`):
+//! 1. A sharing host advertises its machine with [`IdRequest::Hosting`],
+//!    including that public address, and keeps it fresh.
+//! 2. A viewer finds its public address the same way and sends
+//!    [`IdRequest::Connect`] with it.
+//! 3. The server sends the host [`IdEvent::Incoming`] (the viewer's public
+//!    address and a one-time ticket) and the viewer [`IdEvent::Route`] (the
+//!    host's candidate addresses, certificate fingerprint and the ticket).
+//!    Addresses only ever go to friends, and only when they connect.
+//! 4. Both sides send packets to each other at once, which opens both routers
+//!    (UDP hole punching). The viewer presents the ticket instead of a password.
+
+use std::net::SocketAddr;
+
+use serde::{Deserialize, Serialize};
+
+/// Bump whenever identity messages change shape.
+pub const ID_PROTOCOL_VERSION: u32 = 2;
+pub const MIN_ID_PROTOCOL_VERSION: u32 = 2;
+/// WebSocket path on the server.
+pub const ID_PATH: &str = "/v1";
+/// Port the server listens on when not behind a proxy (plain `ws://`, for
+/// local testing or a reverse proxy on the same machine).
+pub const DEFAULT_ID_PORT: u16 = 47900;
+pub const USERNAME_MIN: usize = 3;
+pub const USERNAME_MAX: usize = 20;
+pub const PASSWORD_MIN: usize = 8;
+pub const PASSWORD_MAX: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdRequest {
+    Register { username: String, password: String },
+    Login { username: String, password: String },
+    /// Sign in with a token from an earlier Register/Login.
+    Resume { token: String },
+    /// Revoke this connection's token.
+    Logout,
+    /// Send a friend request, or accept theirs if they already sent one.
+    AddFriend { username: String },
+    /// Unfriend, decline their request, or cancel ours.
+    RemoveFriend { username: String },
+    /// Advertise this connection's machine as hosting (or stop, with `None`).
+    Hosting(Option<HostAd>),
+    /// Ask to be introduced to a friend's machine. `from` is this viewer's
+    /// public UDP address (from STUN), passed to the host so it can open its router.
+    Connect { username: String, machine: u64, from: Option<SocketAddr> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostAd {
+    pub name: String,
+    pub fingerprint: String,
+    /// Addresses on the host's own network, for friends behind the same router.
+    pub lan: Vec<SocketAddr>,
+    /// Public address of the sharing socket, as a STUN server saw it.
+    pub public: Option<SocketAddr>,
+    /// Address the router forwards to the host (UPnP), if any.
+    pub forwarded: Option<SocketAddr>,
+    pub accepts_friends: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdEvent {
+    /// Signed in. `token` is set after Register/Login: keep it to sign in
+    /// next time without the password.
+    SignedIn { username: String, token: Option<String> },
+    /// Sign-in refused; the server closes the connection after this.
+    Refused { reason: String },
+    /// The full friend list; sent after sign-in and whenever it changes.
+    Friends(FriendList),
+    /// A request failed (e.g. no such user); the connection stays up.
+    Notice { message: String },
+    /// Answer to `Connect`: try these addresses, expect this certificate,
+    /// and present the ticket.
+    Route { ticket: String, fingerprint: String, host_name: String, candidates: Vec<SocketAddr> },
+    /// To a hosting connection: a friend is about to connect from `addr`.
+    Incoming { ticket: String, from: String, addr: Option<SocketAddr> },
+    /// Answer to `Logout`.
+    SignedOut,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FriendList {
+    pub friends: Vec<Friend>,
+    /// People who asked to be our friend.
+    pub incoming: Vec<String>,
+    /// People we asked.
+    pub outgoing: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Friend {
+    pub username: String,
+    pub online: bool,
+    /// Machines this friend is sharing right now.
+    pub machines: Vec<Machine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Machine {
+    pub id: u64,
+    pub name: String,
+    pub accepts_friends: bool,
+}
+
+/// Usernames are case-insensitive: compare and store `normalise_username`.
+pub fn normalise_username(s: &str) -> String {
+    s.trim().to_ascii_lowercase()
+}
+
+/// `Err` is a reason fit to show the user.
+pub fn check_username(s: &str) -> Result<(), String> {
+    let n = s.chars().count();
+    if !(USERNAME_MIN..=USERNAME_MAX).contains(&n) {
+        return Err(format!("Usernames are {USERNAME_MIN} to {USERNAME_MAX} characters."));
+    }
+    if !s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '.')) {
+        return Err("Usernames may only use letters, digits, '_', '-' and '.'.".into());
+    }
+    Ok(())
+}
+
+pub fn check_password(s: &str) -> Result<(), String> {
+    match s.len() {
+        n if n < PASSWORD_MIN => Err(format!("Passwords need at least {PASSWORD_MIN} characters.")),
+        n if n > PASSWORD_MAX => Err("That password is too long.".into()),
+        _ => Ok(()),
+    }
+}
+
+/// Server side: is a client speaking `client` identity protocol acceptable?
+pub fn check_id_client_version(client: &crate::PeerVersion) -> Result<(), String> {
+    if client.protocol > ID_PROTOCOL_VERSION {
+        Err(format!(
+            "This identity server runs Odin's Mirror {} and your app is {}. The server needs updating.",
+            crate::APP_VERSION,
+            client.app_version
+        ))
+    } else if client.protocol < MIN_ID_PROTOCOL_VERSION {
+        Err(format!(
+            "This identity server runs Odin's Mirror {} and your app is {}. Update the app to sign in.",
+            crate::APP_VERSION,
+            client.app_version
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+pub fn our_id_version() -> crate::PeerVersion {
+    crate::PeerVersion { protocol: ID_PROTOCOL_VERSION, app_version: crate::APP_VERSION.to_string() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usernames() {
+        assert!(check_username("odin").is_ok());
+        assert!(check_username("a.b-c_9").is_ok());
+        assert!(check_username("ab").is_err());
+        assert!(check_username("Odin").is_err()); // callers normalise first
+        assert!(check_username("odin smith").is_err());
+        assert_eq!(normalise_username("  Odin "), "odin");
+    }
+
+    #[test]
+    fn roundtrip() {
+        let e = IdEvent::Friends(FriendList {
+            friends: vec![Friend {
+                username: "thor".into(),
+                online: true,
+                machines: vec![Machine { id: 7, name: "PC".into(), accepts_friends: true }],
+            }],
+            incoming: vec!["loki".into()],
+            outgoing: vec![],
+        });
+        assert_eq!(crate::decode::<IdEvent>(&crate::encode(&e).unwrap()).unwrap(), e);
+    }
+}

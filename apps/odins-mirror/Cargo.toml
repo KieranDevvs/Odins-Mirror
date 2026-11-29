@@ -1,0 +1,80 @@
+[package]
+name = "odins-mirror"
+description = "Low-latency remote desktop and game streaming where the host's mouse always wins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Hardware video (NVENC/AMF/QSV/VideoToolbox). Build with --no-default-features for a
+# dependency-free software-only binary.
+default = ["ffmpeg-static"]
+ffmpeg = ["om-video/ffmpeg"]
+# FFmpeg linked into the exe: no DLLs to ship (see scripts/build-ffmpeg-static.ps1).
+ffmpeg-static = ["ffmpeg", "om-video/ffmpeg-static"]
+
+[dependencies]
+om-proto.workspace = true
+om-input.workspace = true
+om-video.workspace = true
+om-net.workspace = true
+om-audio.workspace = true
+serde.workspace = true
+postcard.workspace = true
+ureq = { version = "2", default-features = false, features = ["tls"] }
+serde_json = "1"
+semver = "1"
+toml = "1"
+igd-next = { version = "0.18", default-features = false, features = ["aio_tokio"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+egui = "0.37"
+egui-wgpu = "0.37"
+egui-winit = "0.37"
+eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts", "accesskit", "wayland", "x11"] }
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+getrandom = "0.3"
+winit = "0.30"
+wgpu = "30"
+pollster = "1"
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1.0.12"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-service = "0.8"
+sha2 = "0.10"
+raw-window-handle = "0.6"
+
+[build-dependencies]
+winresource = "0.1"

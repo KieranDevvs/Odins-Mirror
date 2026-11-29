@@ -1,0 +1,50 @@
+# systemd unit for the Odin's Mirror identity server.
+#
+#   sudo useradd --system --home /var/lib/odins-mirror-identity --shell /usr/sbin/nologin odins-mirror
+#   sudo install -m 755 odins-mirror-identity /usr/local/bin/
+#   sudo cp odins-mirror-identity.service /etc/systemd/system/
+#   sudo systemctl enable --now odins-mirror-identity
+#
+# It listens on 127.0.0.1 only. Publish it with a Cloudflare Tunnel
+# (cloudflared): public hostname -> service http://localhost:47900. The VM then
+# needs no open inbound ports, and its address stays hidden behind Cloudflare.
+# --trust-proxy takes the real client IP from Cloudflare's header (for rate
+# limits); it's safe because only cloudflared on this machine can connect.
+# --min-cpu 25 keeps the VM from counting as idle on Oracle's Always Free tier
+# (idle VMs are stopped); the busy work runs at the lowest priority.
+
+[Unit]
+Description=Odin's Mirror identity server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=odins-mirror
+ExecStart=/usr/local/bin/odins-mirror-identity --bind 127.0.0.1:47900 --trust-proxy --min-cpu 25 --data /var/lib/odins-mirror-identity
+StateDirectory=odins-mirror-identity
+Restart=always
+RestartSec=2
+# Uncomment once your own accounts exist, to stop strangers signing up:
+# Environment=OM_ID_NO_REGISTER=1
+
+# Small-VM guard rails: the server needs ~5 MB plus ~15 KB per connection.
+MemoryMax=200M
+LimitNOFILE=8192
+
+# Hardening.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,39 @@
+[package]
+name = "om-video"
+description = "Screen capture and video codecs for Odin's Mirror"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Hardware encoders/decoders via FFmpeg (NVENC, AMF, QuickSync, VideoToolbox,
+# D3D11VA/VAAPI decode). Needs FFmpeg 9.x development libraries (see README).
+ffmpeg = ["dep:ffmpeg-next"]
+# Link FFmpeg statically (no DLLs). Needs the static build from
+# scripts/build-ffmpeg-static.ps1 in FFMPEG_DIR.
+ffmpeg-static = ["ffmpeg", "ffmpeg-next/static"]
+
+[dependencies]
+om-proto.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+xcap = "0.9"
+openh264 = "0.9"
+ffmpeg-next = { version = "9.1", optional = true, default-features = false, features = ["codec", "format", "software-scaling"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Performance",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+] }
+
+[dev-dependencies]
+om-proto.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
+om-input.workspace = true

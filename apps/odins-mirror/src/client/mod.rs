@@ -1,0 +1,1089 @@
+//! Viewer: network task (tokio thread), decoder thread, audio thread, and the
+//! window (main thread: winit + wgpu, egui overlay on Ctrl+Alt+O).
+
+mod syskeys;
+mod overlay;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use om_audio::playback::{Player, PlayerControls};
+use om_proto::{Auth, ClientMsg, Codec, ColorInfo, HostMsg, InputEvent, MonitorDesc, MouseButton, PROTOCOL_VERSION};
+use om_video::DecodedFrame;
+use tokio::sync::mpsc;
+use winit::application::ApplicationHandler;
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::window::{CursorGrabMode, Window, WindowId};
+
+use crate::ConnectArgs;
+
+enum UiEvent {
+    /// The host's user is deciding whether to let us in.
+    Waiting,
+    Connected { host_name: String },
+    Monitors(Vec<MonitorDesc>),
+    Stream { monitor: u32, codec: Codec, width: u32, height: u32, fps: u32 },
+    Audio(bool),
+    Frame,
+    Lock(bool),
+    /// What the host lets us do beyond ordinary input.
+    Access { system_keys: bool, ctrl_alt_del: bool },
+    Closed(String),
+}
+
+enum DecodeMsg {
+    Stream { stream_id: u32, codec: Codec, color: ColorInfo },
+    Frame { stream_id: u32, capture_us: u64, data: Vec<u8> },
+}
+
+/// Latest decoded frame; the UI always shows the newest and drops the rest.
+type FrameSlot = Arc<Mutex<Option<(DecodedFrame, u64)>>>;
+/// Displayed frames going back to the decoder for their buffers to be reused.
+type Recycled = Arc<Mutex<Vec<DecodedFrame>>>;
+
+/// The viewer's clock, in microseconds (see `Stats::clock_offset_us`).
+fn clock_us() -> u64 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+#[derive(Default)]
+struct Stats {
+    decoded: AtomicU64,
+    bytes: AtomicU64,
+    rtt_us: AtomicU64,
+    /// Host clock minus viewer clock, from the ping with the shortest round
+    /// trip (the most accurate); `best_rtt_us` is that round trip.
+    clock_offset_us: std::sync::atomic::AtomicI64,
+    best_rtt_us: AtomicU64,
+    /// Capture-to-display latency and decode time, summed since the last report.
+    latency_sum_us: AtomicU64,
+    latency_n: AtomicU64,
+    decode_sum_us: AtomicU64,
+    /// Last 5 s average capture-to-display latency, for the overlay (0 = unknown).
+    latency_avg_us: AtomicU64,
+}
+
+pub fn run(args: ConnectArgs) -> Result<()> {
+    let show_overlay = args.show_overlay;
+    let allow_tearing = args.allow_tearing;
+    let send_system_keys = !args.keep_system_keys;
+    let status_pipe = args.status_pipe;
+    let event_loop = EventLoop::<UiEvent>::with_user_event().build()?;
+    let proxy = event_loop.create_proxy();
+    let slot: FrameSlot = Arc::new(Mutex::new(None));
+    let recycled: Recycled = Arc::default();
+    // Set once the renderer can show frames straight from the decoder's GPU
+    // textures; cleared if that ever fails.
+    let gpu_frames = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stats = Arc::new(Stats::default());
+    let audio_ctl: Arc<Mutex<Option<PlayerControls>>> = Arc::default();
+    let (net_tx, net_rx) = mpsc::unbounded_channel::<ClientMsg>();
+    if send_system_keys {
+        syskeys::start(net_tx.clone());
+    }
+
+    {
+        let (slot, stats, audio_ctl, net_tx, recycled) = (slot.clone(), stats.clone(), audio_ctl.clone(), net_tx.clone(), recycled.clone());
+        let gpu_frames = gpu_frames.clone();
+        std::thread::Builder::new().name("om-net".into()).spawn(move || {
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            let net = Net { proxy: proxy.clone(), slot, stats, audio_ctl, tx: net_tx, recycled, gpu_frames };
+            let reason = match rt.block_on(network(args, net, net_rx)) {
+                Ok(()) => "host closed the connection".to_string(),
+                Err(e) => format!("{e:#}"),
+            };
+            let _ = proxy.send_event(UiEvent::Closed(reason));
+            rt.shutdown_timeout(Duration::from_millis(200));
+        })?;
+    }
+
+    let mut app = App {
+        window: None,
+        renderer: None,
+        overlay: None,
+        allow_tearing,
+        overlay_visible: show_overlay,
+        overlay_dirty: show_overlay,
+        overlay_built: Instant::now(),
+        slot,
+        recycled,
+        gpu_frames,
+        stats,
+        rates: Rates::default(),
+        audio_ctl,
+        audio_enabled: false,
+        net: net_tx,
+        host_name: String::new(),
+        waiting: false,
+        monitors: Vec::new(),
+        current_monitor: None,
+        stream_desc: String::new(),
+        stream_size: (16, 9),
+        locked: false,
+        send_system_keys,
+        ctrl_alt_del: false,
+        game_mode: false,
+        modifiers: ModifiersState::empty(),
+        exit_reason: None,
+    };
+    event_loop.run_app(&mut app)?;
+    let reason = app.exit_reason.unwrap_or_else(|| "closed".into());
+    // Always in the log too, so a failed connection can be diagnosed afterwards.
+    tracing::info!("viewer closed: {reason}");
+    if status_pipe {
+        report(&format!("closed {reason}"));
+    } else {
+        eprintln!("disconnected: {reason}");
+    }
+    Ok(())
+}
+
+/// Turn the errors an incompatible (older) host produces into a readable reason.
+fn incompatible_or(e: anyhow::Error) -> anyhow::Error {
+    let s = format!("{e:#}");
+    // An older host rejects our ALPN during TLS, or closes with its own reason.
+    if s.contains("no_application_protocol") || s.contains("no application protocol") || s.contains("NoApplicationProtocol") || s.contains("incompatible") {
+        anyhow::anyhow!("This host runs a different, incompatible version of Odin's Mirror. Both computers need the same version.")
+    } else {
+        e.context("connect")
+    }
+}
+
+/// One status line for the app that launched this viewer (see launcher.rs):
+/// `@status connected <fingerprint> <host name>` / `@status closed <reason>`.
+fn report(line: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "@status {}", line.replace('\n', " "));
+    let _ = out.flush();
+}
+
+struct Net {
+    proxy: EventLoopProxy<UiEvent>,
+    slot: FrameSlot,
+    recycled: Recycled,
+    gpu_frames: Arc<std::sync::atomic::AtomicBool>,
+    stats: Arc<Stats>,
+    audio_ctl: Arc<Mutex<Option<PlayerControls>>>,
+    tx: mpsc::UnboundedSender<ClientMsg>,
+}
+
+/// Direct: by address. The person at the host is asked whether to let us in.
+async fn dial_direct(args: &ConnectArgs, host: &str) -> Result<(om_net::quinn::Endpoint, om_net::quinn::Connection, Auth)> {
+    let addr = tokio::net::lookup_host(host)
+        .await
+        .with_context(|| format!("resolve {host}"))?
+        .next()
+        .context("host resolved to no addresses")?;
+    let (endpoint, _nat) = om_net::client_endpoint(args.fingerprint.as_deref())?;
+    tracing::info!("connecting to {host} ({addr})");
+    let conn = match endpoint.connect(addr, "odins-mirror")?.await {
+        Ok(c) => c,
+        // No packet ever came back: the address/port isn't reachable.
+        Err(om_net::quinn::ConnectionError::TimedOut) => bail!(
+            "No reply from {addr}. Check that the host has clicked Start sharing, that the router forwards UDP port {} to the host PC's local address, and that the host isn't behind carrier-grade NAT.",
+            addr.port()
+        ),
+        Err(e) => return Err(incompatible_or(e.into())),
+    };
+    if args.fingerprint.is_none() {
+        tracing::warn!("host fingerprint not verified; pass --fingerprint to pin it");
+    }
+    Ok((endpoint, conn, Auth::Direct))
+}
+
+/// A friend's machine: ask the identity server for an introduction, then
+/// reach the host directly (both sides send at once to open their routers).
+async fn dial_friend(args: &ConnectArgs, friend: &str) -> Result<(om_net::quinn::Endpoint, om_net::quinn::Connection, Auth)> {
+    use om_proto::identity::{IdEvent, IdRequest};
+    // The app passes the sign-in explicitly; from a terminal, use the saved one.
+    let saved = crate::launcher::ClientConfig::load(&crate::config_dir().join("client.toml")).account;
+    let (server, token) = match (&args.identity, &args.token) {
+        (Some(s), Some(t)) => (s.clone(), t.clone()),
+        _ => {
+            let a = saved.context("not signed in: run `odins-mirror account login <server> <username>` first")?;
+            (a.server, a.token)
+        }
+    };
+    // Find this socket's public address (STUN) while signing in: the host
+    // sends to exactly that address to open its router for us.
+    let (endpoint, nat) = om_net::client_endpoint(None)?;
+    let stun = tokio::spawn({
+        let nat = nat.clone();
+        async move { tokio::time::timeout(Duration::from_secs(5), nat.public_addr()).await.ok().and_then(|r| r.ok()) }
+    });
+    let mut link = crate::account::IdLink::open(&server).await?;
+    if let Err(reason) = link.sign_in(IdRequest::Resume { token }).await? {
+        bail!("{reason}");
+    }
+    let machine = match args.machine {
+        Some(m) => m,
+        // Pick the friend's machine from the friend list sent after sign-in.
+        None => loop {
+            match tokio::time::timeout(Duration::from_secs(10), link.recv()).await.context("the identity server didn't answer")? {
+                Some(IdEvent::Friends(list)) => {
+                    let f = list
+                        .friends
+                        .iter()
+                        .find(|f| f.username == om_proto::identity::normalise_username(friend))
+                        .with_context(|| format!("{friend} isn't one of your friends"))?;
+                    match f.machines.as_slice() {
+                        [] => bail!("{friend} isn't sharing a computer right now"),
+                        [m] => break m.id,
+                        many => bail!(
+                            "{friend} is sharing several computers; pick one with --machine: {}",
+                            many.iter().map(|m| format!("{} = {}", m.id, m.name)).collect::<Vec<_>>().join(", ")
+                        ),
+                    }
+                }
+                Some(_) => {}
+                None => bail!("lost the connection to the identity server"),
+            }
+        },
+    };
+    let from = stun.await.ok().flatten();
+    if from.is_none() {
+        tracing::warn!("couldn't find this computer's public address (STUN); only UPnP or LAN routes will work");
+    }
+    link.send(&IdRequest::Connect { username: friend.to_string(), machine, from }).await?;
+    let (ticket, fingerprint, host_name, candidates) = loop {
+        match tokio::time::timeout(Duration::from_secs(15), link.recv()).await.context("the identity server didn't answer")? {
+            Some(IdEvent::Route { ticket, fingerprint, host_name, candidates }) => break (ticket, fingerprint, host_name, candidates),
+            Some(IdEvent::Notice { message }) => bail!("{message}"),
+            Some(_) => {}
+            None => bail!("lost the connection to the identity server"),
+        }
+    };
+    tracing::info!("introduced to {friend}'s {host_name}; trying {candidates:?}");
+
+    // Race every candidate; the first to complete the handshake wins.
+    let cfg = om_net::client_config(Some(&fingerprint))?;
+    let mut tries = tokio::task::JoinSet::new();
+    for (i, addr) in candidates.iter().copied().enumerate() {
+        let connecting = endpoint.connect_with(cfg.clone(), addr, "odins-mirror");
+        tries.spawn(async move {
+            // Give the first (best) candidate a head start so a reachable LAN
+            // address isn't beaten by a hairpinned public one.
+            tokio::time::sleep(Duration::from_millis(50 * i as u64)).await;
+            let r = match connecting {
+                Ok(c) => c.await.map_err(anyhow::Error::from),
+                Err(e) => Err(anyhow::Error::from(e)),
+            };
+            (addr, r)
+        });
+    }
+    let deadline = tokio::time::sleep(Duration::from_secs(12));
+    tokio::pin!(deadline);
+    let mut last_err = None;
+    let conn: Option<om_net::quinn::Connection> = loop {
+        tokio::select! {
+            r = tries.join_next() => match r {
+                Some(Ok((addr, Ok(conn)))) => {
+                    tracing::info!("reached {friend}'s {host_name} at {addr}");
+                    break Some(conn);
+                }
+                Some(Ok((addr, Err(e)))) => {
+                    tracing::debug!("{addr}: {e:#}");
+                    if !e.to_string().contains("timed out") {
+                        last_err = Some(e);
+                    }
+                }
+                Some(Err(_)) => {}
+                None => break None,
+            },
+            _ = &mut deadline => break None,
+        }
+    };
+    // Done with the server; the host connection carries on alone.
+    link.close().await;
+    let Some(conn) = conn else {
+        if let Some(e) = last_err {
+            return Err(incompatible_or(e));
+        }
+        bail!(
+            "Couldn't reach {friend}'s {host_name}. Both networks block incoming connections (strict NAT). Turning on UPnP on either router, or forwarding UDP {} on {friend}'s router, usually fixes this.",
+            candidates.first().map(|a| a.port()).unwrap_or(crate::launcher::DEFAULT_PORT)
+        );
+    };
+    tries.abort_all();
+    Ok((endpoint, conn, Auth::Ticket(ticket)))
+}
+
+async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceiver<ClientMsg>) -> Result<()> {
+    let (_endpoint, conn, auth) = match (&args.friend, &args.host) {
+        (Some(friend), _) => dial_friend(&args, friend).await?,
+        (None, Some(host)) => dial_direct(&args, host).await?,
+        (None, None) => bail!("give a host address, or --friend"),
+    };
+    let fp = om_net::peer_fingerprint(&conn).unwrap_or_default();
+
+    let (mut send, mut recv) = conn.open_bi().await?;
+    // Debug builds only: behave like a build from before the handshake existed.
+    let skip = cfg!(debug_assertions) && std::env::var_os("ODINS_MIRROR_TEST_NO_HANDSHAKE").is_some();
+    if !skip {
+        om_net::send_version(&mut send).await?;
+    }
+    if !skip {
+        let reply = tokio::time::timeout(Duration::from_secs(10), om_net::read_handshake_reply(&mut recv))
+            .await
+            .context("the host didn't answer the version check")?
+            .map_err(incompatible_or)?;
+        if !reply.accepted {
+            bail!("{}", reply.reason);
+        }
+        tracing::info!("host runs Odin's Mirror {} (protocol {})", reply.host.app_version, reply.host.protocol);
+    }
+    om_net::write_msg(
+        &mut send,
+        &ClientMsg::Hello { version: PROTOCOL_VERSION, name: args.name.clone(), auth },
+    )
+    .await?;
+    loop {
+        match om_net::read_msg::<HostMsg>(&mut recv).await.map_err(incompatible_or)?.context("host hung up")? {
+            HostMsg::AwaitingApproval => {
+                tracing::info!("waiting for the host to accept");
+                if args.status_pipe {
+                    report("waiting");
+                }
+                let _ = net.proxy.send_event(UiEvent::Waiting);
+            }
+            HostMsg::Welcome { host_name, .. } => {
+                tracing::info!("connected to {host_name}");
+                if args.status_pipe {
+                    report(&format!("connected {fp} {host_name}"));
+                }
+                let _ = net.proxy.send_event(UiEvent::Connected { host_name });
+                break;
+            }
+            HostMsg::Bye { reason } => bail!("host refused: {reason}"),
+            other => bail!("unexpected {other:?}"),
+        }
+    }
+
+    // Control writer.
+    tokio::spawn(async move {
+        while let Some(msg) = net_rx.recv().await {
+            if om_net::write_msg(&mut send, &msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let dec_tx = spawn_decoder(net.proxy.clone(), net.slot.clone(), net.recycled.clone(), net.gpu_frames.clone(), net.stats.clone(), net.tx.clone())?;
+    let audio_tx = spawn_audio(net.audio_ctl.clone())?;
+
+    // Frames arrive on one uni stream each. Read them concurrently, but hand
+    // them to the decoder strictly in stream order.
+    let (order_tx, mut order_rx) = mpsc::channel::<tokio::task::JoinHandle<Result<(u32, u64, Vec<u8>)>>>(64);
+    let video_conn = conn.clone();
+    tokio::spawn(async move {
+        while let Ok(stream) = video_conn.accept_uni().await {
+            let h = tokio::spawn(async move { om_net::recv_frame(stream).await.map(|(h, d)| (h.stream_id, h.capture_us, d)) });
+            if order_tx.send(h).await.is_err() {
+                break;
+            }
+        }
+    });
+    {
+        let (dec_tx, stats) = (dec_tx.clone(), net.stats.clone());
+        tokio::spawn(async move {
+            while let Some(h) = order_rx.recv().await {
+                if let Ok(Ok((stream_id, capture_us, data))) = h.await {
+                    stats.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+                    if dec_tx.send(DecodeMsg::Frame { stream_id, capture_us, data }).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    // Audio datagrams.
+    let audio_conn = conn.clone();
+    tokio::spawn(async move {
+        while let Ok(d) = audio_conn.read_datagram().await {
+            if audio_tx.send(d.to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+
+    // Keepalive / RTT.
+    let ping_sent: Arc<Mutex<(u64, Instant)>> = Arc::new(Mutex::new((0, Instant::now())));
+    {
+        let (tx, ping_sent, stats) = (net.tx.clone(), ping_sent.clone(), net.stats.clone());
+        tokio::spawn(async move {
+            let mut nonce = 0;
+            let (mut frames0, mut bytes0) = (0u64, 0u64);
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                nonce += 1;
+                // Every 5 s: what arrived and how delayed it is (the ping waits
+                // behind any queued video, so it measures the lag you'd feel).
+                if nonce % 10 == 0 {
+                    let (f, b) = (stats.decoded.load(Ordering::Relaxed), stats.bytes.load(Ordering::Relaxed));
+                    let n = stats.latency_n.swap(0, Ordering::Relaxed);
+                    let lat = stats.latency_sum_us.swap(0, Ordering::Relaxed);
+                    let dec = stats.decode_sum_us.swap(0, Ordering::Relaxed);
+                    let frames = (f - frames0).max(1);
+                    let avg = if n > 0 { lat / n } else { 0 };
+                    stats.latency_avg_us.store(avg, Ordering::Relaxed);
+                    tracing::info!(
+                        "client: video {:.1} fps, {:.1} Mbit/s, round trip {} ms, capture to display {:.1} ms, decode {:.1} ms",
+                        (f - frames0) as f64 / 5.0,
+                        (b - bytes0) as f64 * 8.0 / 5.0 / 1e6,
+                        stats.rtt_us.load(Ordering::Relaxed) / 1000,
+                        avg as f64 / 1000.0,
+                        dec as f64 / frames as f64 / 1000.0
+                    );
+                    (frames0, bytes0) = (f, b);
+                }
+                *ping_sent.lock().unwrap() = (nonce, Instant::now());
+                if tx.send(ClientMsg::Ping { nonce }).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    let mut wanted_monitor = args.monitor.map(|m| m.saturating_sub(1));
+    while let Some(msg) = om_net::read_msg::<HostMsg>(&mut recv).await? {
+        match msg {
+            HostMsg::Monitors { list } => {
+                let _ = net.proxy.send_event(UiEvent::Monitors(list));
+            }
+            HostMsg::Stream { stream_id, monitor, codec, color, width, height, fps } => {
+                tracing::info!("stream {stream_id}: monitor #{monitor} {width}x{height} @ {fps} fps, {codec:?}, {color:?}");
+                let _ = dec_tx.send(DecodeMsg::Stream { stream_id, codec, color });
+                // The first keyframe may have raced ahead of this message.
+                let _ = net.tx.send(ClientMsg::RequestKeyframe);
+                let _ = net.proxy.send_event(UiEvent::Stream { monitor, codec, width, height, fps });
+                if let Some(want) = wanted_monitor.take() {
+                    if want != monitor {
+                        let _ = net.tx.send(ClientMsg::SelectMonitor { index: want });
+                    }
+                }
+            }
+            HostMsg::Audio { enabled } => {
+                let _ = net.proxy.send_event(UiEvent::Audio(enabled));
+            }
+            HostMsg::InputLock { locked } => {
+                let _ = net.proxy.send_event(UiEvent::Lock(locked));
+            }
+            HostMsg::Access { system_keys, ctrl_alt_del } => {
+                let _ = net.proxy.send_event(UiEvent::Access { system_keys, ctrl_alt_del });
+            }
+            HostMsg::Pong { nonce, host_us } => {
+                let (n, at) = *ping_sent.lock().unwrap();
+                if n == nonce {
+                    let now = clock_us();
+                    let rtt = at.elapsed().as_micros() as u64;
+                    net.stats.rtt_us.store(rtt, Ordering::Relaxed);
+                    // Line up the clocks: the host stamped its time about half
+                    // way through the round trip. Trust the quickest round trips
+                    // most, but let the best one age so drift is followed.
+                    let best = net.stats.best_rtt_us.load(Ordering::Relaxed);
+                    if best == 0 || rtt <= best + best / 10 + 500 {
+                        let mid = now - rtt / 2;
+                        net.stats.clock_offset_us.store(host_us as i64 - mid as i64, Ordering::Relaxed);
+                        net.stats.best_rtt_us.store(rtt.max(1), Ordering::Relaxed);
+                    } else {
+                        net.stats.best_rtt_us.store(best + best / 50 + 1, Ordering::Relaxed);
+                    }
+                }
+            }
+            HostMsg::Bye { reason } => bail!("host closed: {reason}"),
+            HostMsg::Welcome { .. } | HostMsg::AwaitingApproval => {}
+        }
+    }
+    Ok(())
+}
+
+/// Decode on its own thread so the network and UI never wait on it.
+fn spawn_decoder(
+    proxy: EventLoopProxy<UiEvent>,
+    slot: FrameSlot,
+    recycled: Recycled,
+    gpu_frames: Arc<std::sync::atomic::AtomicBool>,
+    stats: Arc<Stats>,
+    net_tx: mpsc::UnboundedSender<ClientMsg>,
+) -> Result<std_mpsc::Sender<DecodeMsg>> {
+    let (tx, rx) = std_mpsc::channel::<DecodeMsg>();
+    std::thread::Builder::new().name("om-decode".into()).spawn(move || {
+        let mut current: Option<(u32, ColorInfo, Box<dyn om_video::VideoDecoder>)> = None;
+        // What the current decoder was last told about GPU frames.
+        let mut gpu_on = false;
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                DecodeMsg::Stream { stream_id, codec, color } => match om_video::open_decoder(codec) {
+                    // Fresh decoder per stream: new monitor may mean new resolution/codec.
+                    Ok(mut d) => {
+                        gpu_on = d.set_gpu_output(gpu_frames.load(Ordering::Relaxed));
+                        current = Some((stream_id, color, d));
+                    }
+                    Err(e) => {
+                        let _ = proxy.send_event(UiEvent::Closed(format!("{e:#}")));
+                        return;
+                    }
+                },
+                DecodeMsg::Frame { stream_id, capture_us, data } => {
+                    let Some((id, color, dec)) = current.as_mut() else { continue };
+                    if *id != stream_id {
+                        continue; // stale frame from the monitor we switched away from
+                    }
+                    for f in recycled.lock().unwrap().drain(..) {
+                        dec.recycle(f);
+                    }
+                    let want_gpu = gpu_frames.load(Ordering::Relaxed);
+                    if want_gpu != gpu_on {
+                        gpu_on = dec.set_gpu_output(want_gpu);
+                    }
+                    let t = Instant::now();
+                    match dec.decode(&data) {
+                        Ok(Some(mut f)) => {
+                            stats.decode_sum_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            stats.decoded.fetch_add(1, Ordering::Relaxed);
+                            // Trust the host over the bitstream's (often missing) colour tags.
+                            f.matrix = color.matrix;
+                            f.full_range = color.full_range;
+                            // A frame the window never got to show is reused too.
+                            if let Some((old, _)) = slot.lock().unwrap().replace((f, capture_us)) {
+                                dec.recycle(old);
+                            }
+                            let _ = proxy.send_event(UiEvent::Frame);
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            tracing::debug!("decode error, requesting keyframe: {e:#}");
+                            let _ = net_tx.send(ClientMsg::RequestKeyframe);
+                        }
+                    }
+                }
+            }
+        }
+    })?;
+    Ok(tx)
+}
+
+/// Opus decode + playback. The output device opens on the first packet.
+fn spawn_audio(ctl_out: Arc<Mutex<Option<PlayerControls>>>) -> Result<std_mpsc::Sender<Vec<u8>>> {
+    let (tx, rx) = std_mpsc::channel::<Vec<u8>>();
+    std::thread::Builder::new().name("om-audio".into()).spawn(move || {
+        let mut player: Option<Player> = None;
+        let mut dec = match om_audio::codec::OpusDecoder::new() {
+            Ok(d) => d,
+            Err(e) => return tracing::warn!("opus decoder: {e:#}"),
+        };
+        let mut expected: Option<u32> = None;
+        let (mut since, mut packets, mut concealed) = (Instant::now(), 0u32, 0u32);
+        while let Ok(d) = rx.recv() {
+            let Some((seq, payload)) = om_proto::parse_audio_datagram(&d) else { continue };
+            if player.is_none() {
+                match Player::start() {
+                    Ok(p) => {
+                        *ctl_out.lock().unwrap() = Some(p.controls());
+                        player = Some(p);
+                    }
+                    Err(e) => {
+                        tracing::warn!("audio output unavailable: {e:#}");
+                        return;
+                    }
+                }
+            }
+            let p = player.as_ref().unwrap();
+            if let Some(exp) = expected {
+                let gap = seq.wrapping_sub(exp);
+                if gap > u32::MAX / 2 {
+                    continue; // late/duplicate packet
+                }
+                // Conceal a few lost packets; after a long gap just resync.
+                if (1..=5).contains(&gap) {
+                    concealed += gap;
+                    for _ in 0..gap {
+                        if let Ok(pcm) = dec.decode(None) {
+                            p.push(pcm);
+                        }
+                    }
+                }
+            }
+            expected = Some(seq.wrapping_add(1));
+            packets += 1;
+            if since.elapsed() >= Duration::from_secs(5) {
+                let c = p.controls();
+                tracing::info!("client: audio {packets} packets, {concealed} concealed, buffer {:.0} ms", c.buffered_ms());
+                (since, packets, concealed) = (Instant::now(), 0, 0);
+            }
+            match dec.decode(Some(payload)) {
+                Ok(pcm) => p.push(pcm),
+                Err(e) => tracing::debug!("opus decode: {e}"),
+            }
+        }
+    })?;
+    Ok(tx)
+}
+
+// ---------------------------------------------------------------- UI
+
+#[derive(Default)]
+struct Rates {
+    at: Option<Instant>,
+    decoded: u64,
+    bytes: u64,
+    fps: f32,
+    mbps: f32,
+}
+
+struct OverlayUi {
+    ctx: egui::Context,
+    state: egui_winit::State,
+    logo: Option<egui::TextureHandle>,
+}
+
+struct App {
+    window: Option<Arc<Window>>,
+    renderer: Option<crate::render::Renderer>,
+    overlay: Option<OverlayUi>,
+    overlay_visible: bool,
+    overlay_dirty: bool,
+    overlay_built: Instant,
+    slot: FrameSlot,
+    recycled: Recycled,
+    gpu_frames: Arc<std::sync::atomic::AtomicBool>,
+    stats: Arc<Stats>,
+    rates: Rates,
+    audio_ctl: Arc<Mutex<Option<PlayerControls>>>,
+    audio_enabled: bool,
+    net: mpsc::UnboundedSender<ClientMsg>,
+    host_name: String,
+    /// The host's user is being asked to allow this connection.
+    waiting: bool,
+    monitors: Vec<MonitorDesc>,
+    current_monitor: Option<u32>,
+    stream_desc: String,
+    stream_size: (u32, u32),
+    locked: bool,
+    /// Send the Windows key, Alt+Tab… to the host (when it allows it).
+    send_system_keys: bool,
+    /// The host takes Ctrl+Alt+Del from us (Ctrl+Alt+End, or the overlay).
+    ctrl_alt_del: bool,
+    /// Relative mouse + cursor grab, for games. Toggle with Ctrl+Alt+G.
+    game_mode: bool,
+    /// Start with tearing allowed (`--allow-tearing`).
+    allow_tearing: bool,
+    modifiers: ModifiersState,
+    exit_reason: Option<String>,
+}
+
+const OVERLAY_TICK: Duration = Duration::from_millis(250);
+
+impl App {
+    fn send(&self, ev: InputEvent) {
+        let _ = self.net.send(ClientMsg::Input(ev));
+    }
+
+    /// Ask the host to press Ctrl+Alt+Del (it can't be captured locally).
+    fn ctrl_alt_del(&self) {
+        if self.ctrl_alt_del {
+            let _ = self.net.send(ClientMsg::SecureAttention);
+        } else {
+            tracing::info!("this host doesn't allow Ctrl+Alt+Del");
+        }
+    }
+
+    fn select_monitor(&self, index: u32) {
+        if self.monitors.iter().any(|m| m.index == index) && self.current_monitor != Some(index) {
+            let _ = self.net.send(ClientMsg::SelectMonitor { index });
+        }
+    }
+
+    fn update_title(&self) {
+        let Some(w) = &self.window else { return };
+        let status = if self.waiting { "waiting for the host to accept..." } else { "connecting..." };
+        let mut t = format!("Odin's Mirror - {}", if self.host_name.is_empty() { status } else { &self.host_name });
+        if let Some(m) = self.current_monitor {
+            t.push_str(&format!(" - monitor {}", m + 1));
+        }
+        if self.game_mode {
+            t.push_str("  [game mode: Ctrl+Alt+G to release]");
+        }
+        if self.locked {
+            t.push_str("  ⛔ host is using the mouse");
+        }
+        w.set_title(&t);
+    }
+
+    /// Where the stream is drawn inside the window (letterboxed).
+    fn viewport(&self) -> Option<(f64, f64, f64, f64)> {
+        let (fw, fh) = self.stream_size;
+        self.renderer.as_ref().map(|r| r.viewport(fw, fh))
+    }
+
+    fn set_game_mode(&mut self, on: bool) {
+        let Some(w) = self.window.clone() else { return };
+        self.game_mode = on;
+        if on {
+            self.set_overlay(false);
+            let _ = w.set_cursor_grab(CursorGrabMode::Locked).or_else(|_| w.set_cursor_grab(CursorGrabMode::Confined));
+        } else {
+            let _ = w.set_cursor_grab(CursorGrabMode::None);
+        }
+        w.set_cursor_visible(!on);
+        self.update_title();
+    }
+
+    fn set_overlay(&mut self, on: bool) {
+        self.overlay_visible = on;
+        self.overlay_dirty = on;
+        if !on {
+            if let Some(r) = self.renderer.as_mut() {
+                r.clear_overlay();
+            }
+        }
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    fn update_rates(&mut self) {
+        let now = Instant::now();
+        let (d, b) = (self.stats.decoded.load(Ordering::Relaxed), self.stats.bytes.load(Ordering::Relaxed));
+        match self.rates.at {
+            Some(at) if now - at >= Duration::from_secs(1) => {
+                let secs = (now - at).as_secs_f32();
+                self.rates.fps = (d - self.rates.decoded) as f32 / secs;
+                self.rates.mbps = (b - self.rates.bytes) as f32 * 8.0 / secs / 1e6;
+                self.rates = Rates { at: Some(now), decoded: d, bytes: b, ..self.rates };
+            }
+            Some(_) => {}
+            None => self.rates = Rates { at: Some(now), decoded: d, bytes: b, ..Default::default() },
+        }
+    }
+
+    /// Rebuild the overlay's egui output (only when visible and something changed).
+    fn build_overlay(&mut self, el: &ActiveEventLoop) {
+        self.update_rates();
+        let (Some(window), Some(ov)) = (self.window.clone(), self.overlay.as_mut()) else { return };
+        let audio = match (self.audio_enabled, self.audio_ctl.lock().unwrap().clone()) {
+            (true, Some(c)) => overlay::AudioView::Playing { volume: c.volume(), muted: c.muted(), buffered_ms: c.buffered_ms() },
+            _ => overlay::AudioView::Disabled,
+        };
+        let rtt = self.stats.rtt_us.load(Ordering::Relaxed);
+        let view = overlay::View {
+            host_name: &self.host_name,
+            monitors: &self.monitors,
+            current_monitor: self.current_monitor,
+            stream: &self.stream_desc,
+            fps: self.rates.fps,
+            mbps: self.rates.mbps,
+            rtt_ms: (rtt > 0).then(|| rtt as f32 / 1000.0),
+            latency_ms: Some(self.stats.latency_avg_us.load(Ordering::Relaxed)).filter(|l| *l > 0).map(|l| l as f32 / 1000.0),
+            audio,
+            game_mode: self.game_mode,
+            tearing: self.renderer.as_ref().filter(|r| r.tearing_supported()).map(|r| r.tearing()),
+            host_locked: self.locked,
+            ctrl_alt_del: self.ctrl_alt_del,
+            logo: ov.logo.as_ref().map(|t| t.id()),
+        };
+        let raw = ov.state.take_egui_input(&window);
+        let mut actions = Vec::new();
+        let out = ov.ctx.run_ui(raw, |ui| actions = overlay::show(ui.ctx(), &view));
+        ov.state.handle_platform_output(&window, out.platform_output.clone());
+        // egui asks for another frame straight away when it isn't settled yet
+        // (e.g. while the overlay is being dragged, its new position shows
+        // the frame after). Without this the overlay trailed the pointer and
+        // only caught up on the next mouse or video event.
+        let again = out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.repaint_delay.is_zero());
+        let ctx = ov.ctx.clone();
+        if let Some(r) = self.renderer.as_mut() {
+            r.set_overlay(&ctx, out);
+        }
+        self.overlay_dirty = again;
+        self.overlay_built = Instant::now();
+        if again {
+            window.request_redraw();
+        }
+        for a in actions {
+            match a {
+                overlay::Action::SelectMonitor(i) => self.select_monitor(i),
+                overlay::Action::SetVolume(v) => {
+                    if let Some(c) = self.audio_ctl.lock().unwrap().as_ref() {
+                        c.set_volume(v)
+                    }
+                }
+                overlay::Action::SetMuted(m) => {
+                    if let Some(c) = self.audio_ctl.lock().unwrap().as_ref() {
+                        c.set_muted(m)
+                    }
+                }
+                overlay::Action::ToggleGameMode => self.set_game_mode(!self.game_mode),
+                overlay::Action::CtrlAltDel => self.ctrl_alt_del(),
+                overlay::Action::ToggleTearing => {
+                    if let Some(r) = self.renderer.as_mut() {
+                        let on = !r.tearing();
+                        r.set_tearing(on);
+                        self.overlay_dirty = true;
+                    }
+                }
+                overlay::Action::Close => self.set_overlay(false),
+                overlay::Action::Disconnect => el.exit(),
+            }
+            self.overlay_dirty = true;
+        }
+    }
+
+    fn redraw(&mut self, el: &ActiveEventLoop) -> Result<()> {
+        if self.overlay_visible && (self.overlay_dirty || self.overlay_built.elapsed() >= OVERLAY_TICK) {
+            self.build_overlay(el);
+        }
+        let Some(r) = self.renderer.as_mut() else { return Ok(()) };
+        let new = self.slot.lock().unwrap().take();
+        let captured = new.as_ref().map(|(_, c)| *c);
+        if let Some((f, _)) = new {
+            self.stream_size = (f.width, f.height);
+            if let Err(e) = r.upload(&f) {
+                // Couldn't show it from the GPU: ask the decoder for CPU frames.
+                tracing::warn!("showing decoded frames from the GPU failed ({e:#}); copying through memory instead");
+                self.gpu_frames.store(false, Ordering::Relaxed);
+            }
+            self.recycled.lock().unwrap().push(f);
+        }
+        let result = r.render();
+        // Capture-to-display: from the host grabbing the screen to this frame
+        // being handed to the display (on the host's clock).
+        if let Some(captured) = captured.filter(|_| self.stats.best_rtt_us.load(Ordering::Relaxed) > 0) {
+            let shown = clock_us() as i64 + self.stats.clock_offset_us.load(Ordering::Relaxed);
+            let lat = (shown - captured as i64).max(0) as u64;
+            if lat < 5_000_000 {
+                self.stats.latency_sum_us.fetch_add(lat, Ordering::Relaxed);
+                self.stats.latency_n.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        result
+    }
+
+    /// Viewer hotkeys (always Ctrl+Alt+<key>). Returns true if handled.
+    fn hotkey(&mut self, code: KeyCode) -> bool {
+        if !(self.modifiers.control_key() && self.modifiers.alt_key()) {
+            return false;
+        }
+        let digit = match code {
+            KeyCode::Digit1 => Some(0),
+            KeyCode::Digit2 => Some(1),
+            KeyCode::Digit3 => Some(2),
+            KeyCode::Digit4 => Some(3),
+            KeyCode::Digit5 => Some(4),
+            KeyCode::Digit6 => Some(5),
+            KeyCode::Digit7 => Some(6),
+            KeyCode::Digit8 => Some(7),
+            KeyCode::Digit9 => Some(8),
+            _ => None,
+        };
+        match code {
+            KeyCode::End => self.ctrl_alt_del(),
+            KeyCode::KeyG => self.set_game_mode(!self.game_mode),
+            KeyCode::KeyO => {
+                let on = !self.overlay_visible;
+                if on && self.game_mode {
+                    self.set_game_mode(false);
+                }
+                self.set_overlay(on);
+            }
+            _ if digit.is_some() => self.select_monitor(digit.unwrap()),
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl ApplicationHandler<UiEvent> for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title("Odin's Mirror - connecting...")
+            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0))
+            .with_window_icon(crate::branding::winit_icon());
+        let window = Arc::new(el.create_window(attrs).expect("create window"));
+        match crate::render::Renderer::new(window.clone(), self.allow_tearing) {
+            Ok(r) => {
+                self.gpu_frames.store(r.supports_gpu_frames(), Ordering::Relaxed);
+                self.renderer = Some(r);
+            }
+            Err(e) => {
+                self.exit_reason = Some(format!("GPU renderer unavailable: {e:#}"));
+                el.exit();
+            }
+        }
+        let ctx = egui::Context::default();
+        crate::ui_theme::apply(&ctx);
+        let state = egui_winit::State::new(ctx.clone(), egui::ViewportId::ROOT, &window, Some(window.scale_factor() as f32), None, None);
+        let logo = crate::branding::logo_texture(&ctx);
+        self.overlay = Some(OverlayUi { ctx, state, logo });
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(h) = window.window_handle() {
+                if let RawWindowHandle::Win32(w) = h.as_raw() {
+                    syskeys::set_window(w.hwnd.get());
+                }
+            }
+        }
+        self.window = Some(window);
+    }
+
+    fn user_event(&mut self, el: &ActiveEventLoop, ev: UiEvent) {
+        match ev {
+            UiEvent::Waiting => {
+                self.waiting = true;
+                self.update_title();
+            }
+            UiEvent::Connected { host_name } => {
+                self.waiting = false;
+                self.host_name = host_name;
+                self.update_title();
+            }
+            UiEvent::Monitors(list) => {
+                self.monitors = list;
+                self.overlay_dirty = true;
+            }
+            UiEvent::Stream { monitor, codec, width, height, fps } => {
+                self.current_monitor = Some(monitor);
+                self.stream_size = (width.max(1), height.max(1));
+                self.stream_desc = format!("Monitor {} - {width}x{height} - {codec:?} - {fps} fps target", monitor + 1);
+                self.overlay_dirty = true;
+                self.update_title();
+            }
+            UiEvent::Audio(enabled) => {
+                self.audio_enabled = enabled;
+                self.overlay_dirty = true;
+            }
+            UiEvent::Frame => {
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            UiEvent::Access { system_keys, ctrl_alt_del } => {
+                self.ctrl_alt_del = ctrl_alt_del;
+                syskeys::set_enabled(system_keys && self.send_system_keys);
+                self.overlay_dirty = true;
+            }
+            UiEvent::Lock(locked) => {
+                self.locked = locked;
+                self.overlay_dirty = true;
+                self.update_title();
+            }
+            UiEvent::Closed(reason) => {
+                self.exit_reason = Some(reason);
+                el.exit();
+            }
+        }
+        if self.overlay_dirty && self.overlay_visible {
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        // Keep overlay stats ticking even when the host screen is static.
+        if self.overlay_visible {
+            el.set_control_flow(ControlFlow::WaitUntil(self.overlay_built + OVERLAY_TICK));
+            if self.overlay_built.elapsed() >= OVERLAY_TICK {
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+        } else {
+            el.set_control_flow(ControlFlow::Wait);
+        }
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        // Hotkeys first, so they work whatever has focus inside the window.
+        if let WindowEvent::KeyboardInput { event: k, is_synthetic: false, .. } = &event {
+            if let (PhysicalKey::Code(code), ElementState::Pressed, false) = (k.physical_key, k.state, k.repeat) {
+                if self.hotkey(code) {
+                    return;
+                }
+            }
+        }
+        // Let the overlay see events while it's open; it swallows the ones over it.
+        if self.overlay_visible {
+            if let (Some(w), Some(ov)) = (self.window.clone(), self.overlay.as_mut()) {
+                let resp = ov.state.on_window_event(&w, &event);
+                if resp.repaint {
+                    self.overlay_dirty = true;
+                    w.request_redraw();
+                }
+                if resp.consumed {
+                    return;
+                }
+            }
+        }
+        match event {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Resized(size) => {
+                if let Some(r) = self.renderer.as_mut() {
+                    r.resize(size.width, size.height);
+                }
+                self.overlay_dirty = true;
+            }
+            WindowEvent::RedrawRequested => {
+                if let Err(e) = self.redraw(el) {
+                    tracing::warn!("redraw: {e:#}");
+                }
+            }
+            WindowEvent::Focused(false) if self.game_mode => self.set_game_mode(false),
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::CursorMoved { position, .. } if !self.game_mode => {
+                if let Some((ox, oy, dw, dh)) = self.viewport() {
+                    let x = ((position.x - ox) / dw) as f32;
+                    let y = ((position.y - oy) / dh) as f32;
+                    if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
+                        self.send(InputEvent::MouseMoveAbs { x, y });
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let button = match button {
+                    winit::event::MouseButton::Left => MouseButton::Left,
+                    winit::event::MouseButton::Right => MouseButton::Right,
+                    winit::event::MouseButton::Middle => MouseButton::Middle,
+                    winit::event::MouseButton::Back => MouseButton::Back,
+                    winit::event::MouseButton::Forward => MouseButton::Forward,
+                    _ => return,
+                };
+                self.send(InputEvent::MouseButton { button, pressed: state == ElementState::Pressed });
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (dx, dy) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (x, y),
+                    MouseScrollDelta::PixelDelta(p) => ((p.x / 40.0) as f32, (p.y / 40.0) as f32),
+                };
+                self.send(InputEvent::Scroll { dx, dy });
+            }
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
+                let PhysicalKey::Code(code) = event.physical_key else { return };
+                // The host OS generates its own auto-repeat.
+                if event.repeat {
+                    return;
+                }
+                if let Some(key) = crate::keys::to_hid(code) {
+                    self.send(InputEvent::Key { key, pressed: event.state == ElementState::Pressed });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        if let (true, DeviceEvent::MouseMotion { delta: (dx, dy) }) = (self.game_mode, event) {
+            self.send(InputEvent::MouseMoveRel { dx: dx.round() as i32, dy: dy.round() as i32 });
+        }
+    }
+}

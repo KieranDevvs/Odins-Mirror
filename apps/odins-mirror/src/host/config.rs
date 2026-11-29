@@ -1,0 +1,159 @@
+//! Host settings, persisted as TOML in the config directory and edited live
+//! from the host GUI.
+
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use om_audio::AudioFilter;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct HostConfig {
+    pub network: NetworkConfig,
+    pub video: VideoConfig,
+    pub audio: AudioConfig,
+    pub input: InputConfig,
+    pub access: AccessConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkConfig {
+    pub port: u16,
+    /// Ask the router (UPnP) to forward the port while sharing.
+    pub upnp: bool,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self { port: 47800, upnp: true }
+    }
+}
+
+/// Applied live: bitrate at once, the rest by restarting the streams (viewers
+/// stay connected).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoConfig {
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    /// auto | nvenc | amf | qsv | vaapi | videotoolbox | software
+    pub encoder: String,
+    /// h264 | h265 | av1
+    pub codec: String,
+    /// auto | dxgi | xcap
+    pub capture: String,
+}
+
+impl Default for VideoConfig {
+    fn default() -> Self {
+        Self {
+            fps: 60,
+            bitrate_kbps: 20_000,
+            encoder: "auto".into(),
+            codec: "h264".into(),
+            capture: "auto".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioConfig {
+    pub enabled: bool,
+    pub bitrate_kbps: u32,
+    pub filter: AudioFilter,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self { enabled: true, bitrate_kbps: 128, filter: AudioFilter::default() }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InputConfig {
+    /// How long the host must leave the mouse alone before remote input resumes.
+    pub cooldown_ms: u64,
+    /// Also block remote keyboard input while the host is active.
+    pub block_keyboard: bool,
+}
+
+impl Default for InputConfig {
+    fn default() -> Self {
+        Self { cooldown_ms: 500, block_keyboard: false }
+    }
+}
+
+/// What viewers may reach beyond ordinary windows. All on by default; the
+/// last three need the system helper (Windows; see `helper`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccessConfig {
+    /// Everything below, whatever the individual settings say.
+    pub everything: bool,
+    /// Windows key, Alt+Tab, Ctrl+Esc, Alt+F4… pressed in the viewer.
+    pub system_keys: bool,
+    /// Programs running as administrator (Task Manager, installers…).
+    pub admin_windows: bool,
+    /// UAC prompts and the lock screen (the secure desktop).
+    pub secure_desktop: bool,
+    /// Ctrl+Alt+Del from the viewer.
+    pub ctrl_alt_del: bool,
+}
+
+impl Default for AccessConfig {
+    fn default() -> Self {
+        Self { everything: true, system_keys: true, admin_windows: true, secure_desktop: true, ctrl_alt_del: true }
+    }
+}
+
+impl AccessConfig {
+    /// The settings with `everything` applied.
+    pub fn effective(&self) -> Self {
+        if self.everything {
+            Self::default()
+        } else {
+            Self { everything: false, ..*self }
+        }
+    }
+}
+
+impl HostConfig {
+    pub fn load(path: &Path) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(s) => toml::from_str(&s).unwrap_or_else(|e| {
+                tracing::warn!("ignoring invalid {}: {e}", path.display());
+                Self::default()
+            }),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, toml::to_string_pretty(self)?).with_context(|| format!("write {}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toml_roundtrip_and_partial_files() {
+        let mut c = HostConfig::default();
+        c.audio.filter.mode = om_audio::FilterMode::Include;
+        c.audio.filter.apps = vec!["game.exe".into()];
+        let s = toml::to_string_pretty(&c).unwrap();
+        assert_eq!(toml::from_str::<HostConfig>(&s).unwrap(), c);
+        // Older/hand-edited files with missing sections fall back to defaults.
+        let partial: HostConfig = toml::from_str("[input]\ncooldown_ms = 900\n").unwrap();
+        assert_eq!(partial.input.cooldown_ms, 900);
+        assert_eq!(partial.audio, AudioConfig::default());
+    }
+}

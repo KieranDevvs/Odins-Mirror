@@ -1,0 +1,8 @@
+EXE Pixel Perfect
+Copyright Gazbriel.
+
+Distributed on Dafont as "100% Free": free for personal and commercial use.
+The font file itself carries no separate license text.
+
+Used here unmodified as the app's interface font (EXEPixelPerfect.ttf,
+version 001.000).

@@ -1,0 +1,402 @@
+<p align="center">
+  <img src="apps/odins-mirror/assets/odins_mirror_128.png" width="112" alt="Odin's Mirror icon">
+</p>
+
+<h1 align="center">Odin's Mirror</h1>
+
+<p align="center">
+  <strong>Low-latency remote desktop and game streaming, written in Rust.</strong><br>
+  Share one computer's screen, sound, mouse and keyboard with another, at high frame rates and bitrates.
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0-blue"></a>
+  <img alt="Written in Rust" src="https://img.shields.io/badge/rust-2021-orange?logo=rust">
+  <img alt="Platforms: Windows, macOS, Linux" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey">
+  <img alt="Transport: QUIC" src="https://img.shields.io/badge/transport-QUIC-7b42bc">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/viewer.png" width="860" alt="A viewer window with the Ctrl+Alt+O overlay open: 120 fps, 54 Mbit/s, under 1 ms round trip, 17 ms latency">
+  <br><sub>A viewer window with its overlay open (Ctrl+Alt+O). The streamed picture is replaced with a placeholder here.</sub>
+</p>
+
+## Highlights
+
+- **Your mouse always wins.** While the person at the shared computer moves, clicks or scrolls their own mouse,
+  viewers' mouse input is paused, until they've been still for a moment (500 ms by default). Buttons a viewer
+  was holding are released, so nothing gets stuck.
+- **GPU end to end on Windows.** DXGI capture, NVENC/AMF encoding straight from the captured texture, D3D11VA
+  decoding shown in place by a DX12 renderer. About 12 ms from the host's screen updating to the viewer
+  showing it (1440p, 60 fps, RTX 4080 SUPER).
+- **Nobody gets in without asking.** Every connection, friend or not, needs the host to click Allow, in the app
+  or in a notification in the corner of the screen.
+- **Per-app audio.** Choose which apps are streamed, so voice chat stays private and callers don't hear
+  themselves.
+- **Friends without IP addresses** (optional). Sign in to an identity server, add friends, connect with a click;
+  computers find each other through UDP hole punching and video never passes through the server.
+- **Full control when you allow it.** System shortcuts, admin windows, UAC prompts, the lock screen and
+  Ctrl+Alt+Del, each of which the host can turn off.
+
+Windows is the main platform and the only one tested so far. macOS and Linux (X11 and Wayland) build and have
+their own capture, input and audio backends, but haven't been run on real machines yet.
+
+## Screenshots
+
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="docs/screenshots/computers.png" alt="Computers tab: connect by address, friends' computers and recent computers"><br><sub><b>Computers</b>: connect by address, to a friend's computer or a recent one</sub></td>
+    <td align="center" width="50%"><img src="docs/screenshots/thispc.png" alt="This PC tab: sharing status, addresses and who's watching"><br><sub><b>This PC</b>: addresses to share, and who's watching</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/screenshots/stream.png" alt="Stream settings: frame rate, bitrate, codec and encoder"><br><sub><b>Settings › Stream</b>: changes apply while people watch</sub></td>
+    <td align="center"><img src="docs/screenshots/audio.png" alt="Audio settings: each app streamed or private"><br><sub><b>Settings › Audio</b>: each app streamed or kept private</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/screenshots/access.png" alt="Access settings and the system helper"><br><sub><b>Settings › Access</b>: shortcuts, admin windows, UAC, lock screen</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/request.png" alt="A connection request notification with Allow and Deny"><br><sub><b>Connection request</b>: appears in the corner of the screen, above games</sub></td>
+  </tr>
+</table>
+
+## Contents
+
+- [Screenshots](#screenshots)
+- [Install](#install)
+- [Using the app](#using-the-app)
+- [Viewer windows](#viewer-windows)
+- [Audio](#audio)
+- [Access: shortcuts, admin windows, UAC prompts, lock screen](#access-shortcuts-admin-windows-uac-prompts-lock-screen)
+- [Friends and the identity server](#friends-and-the-identity-server)
+- [Command line](#command-line)
+- [Scripting the app window](#scripting-the-app-window)
+- [How it works](#how-it-works)
+- [Building](#building)
+- [Project layout](#project-layout)
+- [Status](#status)
+- [License](#license)
+
+## Install
+
+Download the latest release from the
+[Releases page](https://github.com/KieranDevvs/Odins-Mirror/releases/latest).
+
+**Windows:** run `Odins-Mirror-Setup-windows-x86_64.exe`. It installs for your user only, into
+`%LOCALAPPDATA%\Programs\Odin's Mirror`, with no administrator rights needed. You choose Start menu and
+desktop shortcuts, starting when you sign in, and the [system helper](#access-shortcuts-admin-windows-uac-prompts-lock-screen),
+which asks for administrator permission once. The program isn't code-signed yet, so SmartScreen may warn about an
+unrecognised app: choose **More info**, then **Run anyway**.
+
+**Linux and macOS** (built automatically, not yet tested on real machines): download
+`odins-mirror-linux-x86_64` or `odins-mirror-macos-aarch64`, then run it with `install`:
+
+```sh
+chmod +x odins-mirror-linux-x86_64 && ./odins-mirror-linux-x86_64 install
+```
+
+On Linux this installs to `~/.local/share/odins-mirror`, links `~/.local/bin/odins-mirror` and adds a menu
+entry; on macOS it creates `~/Applications/Odin's Mirror.app`.
+
+**Updates.** The installed app checks for a new release when it starts and every few hours (Settings > About
+turns this off, or checks now). When there's one, a card offers **Update and restart**: it downloads the new
+version, checks it against the SHA-256 published with the release, replaces itself and restarts. Anyone
+watching has to reconnect. Copies that aren't installed (for example a build of your own) never update
+themselves. After an update, the app offers to update the system helper too, since it only works with the
+same version.
+
+**Uninstall** from Windows' Settings > Apps > Installed apps, or Settings > About > Uninstall in the app. It
+removes the program, shortcuts and the system helper, and can delete your settings too. From a terminal:
+`odins-mirror uninstall`.
+
+## Using the app
+
+Double-click `odins-mirror.exe` (or run it with no arguments). It's a single file with nothing to install. The
+computer is shared for as long as the app is open: there's no start button and no password, because nobody gets
+in unless you let them.
+
+| Tab | What it's for |
+|---|---|
+| **Computers** | Connect to another computer: type an address, or pick a friend's shared computer or a recent one. Each row shows its viewer window's state (connecting, waiting to be let in, connected) with the right button. |
+| **This PC** | Whether this computer is shared, its addresses (with Copy buttons and **Copy invite** to send to someone), and who's watching, each with **Disconnect**. |
+| **Friends** | Sign in, accept friend requests, add or remove friends. |
+| **Settings** | **Stream** (frame rate, bitrate, codec, encoder), **Audio**, **Input** (when your mouse takes over), **Access**, **Viewer** (your name, tearing, shortcuts) and **Network** (port, router forwarding). |
+
+- **Connection requests** appear at the top of the app and, when it isn't in front, as a notification in the
+  bottom-right corner of the screen, above games and other windows, without taking focus. Requests that aren't
+  answered are declined after 60 seconds.
+- **Settings apply straight away**, even while people watch. A bitrate change is instant; frame rate, encoder
+  and codec changes restart the stream, which shows as a brief pause. Only a new port waits until nobody is
+  watching.
+- **Known computers.** The first connection to a host remembers its fingerprint. From then on, a different
+  machine answering at that address is refused until you choose **Trust new identity**.
+- **Over the internet.** The app asks your router to forward its UDP port (UPnP) while it runs, and shows the
+  public address to share. If your router is behind your ISP's own NAT, it warns you; friends can still connect
+  through the identity server.
+
+Settings live in the config folder (`%APPDATA%\odins-mirror` on Windows): `host.toml` for sharing, `client.toml`
+for viewing and recent computers. Logs are in `logs\` there when the app runs without a terminal.
+
+## Viewer windows
+
+Each connection opens its own window and process, so one crashing never affects sharing or other viewers.
+
+| Shortcut | Does |
+|---|---|
+| **Ctrl+Alt+O** | Overlay: monitor picker, frame rate, bitrate, round trip and latency, volume, game mode, tearing, Ctrl+Alt+Del, disconnect. Drag it by its title bar. |
+| **Ctrl+Alt+1…9** | Watch that monitor. Each viewer can watch a different one, and stays on it if the host's monitors change. |
+| **Ctrl+Alt+G** | Game mode: captures the cursor and sends relative mouse movement, for first-person games. |
+| **Ctrl+Alt+End** | Ctrl+Alt+Del on the host (if allowed). |
+
+**Allow tearing** (Settings › Viewer, or the overlay) shows each frame the moment it arrives instead of at the
+next screen refresh: the lowest latency, at the cost of a visible seam in fast motion.
+
+**Copy-protected video** (Netflix, ITVX and other DRM streams played with hardware decoding) shows as a black box
+to viewers, as it does in every screen-capture app: Windows keeps protected video out of all capture paths.
+
+## Audio
+
+Settings › Audio picks what's streamed: **New apps are Streamed** (everything except the apps you make private,
+for example voice chat) or **New apps are Private** (only the apps you choose). Each app making sound is listed
+with a Streamed / Private switch; apps that aren't running can be added by name. Odin's Mirror never captures
+itself, including a viewer on the same PC, so the stream can't echo.
+
+Audio is 48 kHz Opus in 10 ms packets over QUIC datagrams, with a jitter buffer of about 30 ms on the viewer and
+Opus concealment for lost packets. The quality slider sets the Opus bitrate (64–320 kbit/s).
+
+| OS | How individual apps are captured |
+|---|---|
+| Windows 10 2004+ | WASAPI process loopback, one stream per app, mixed |
+| Linux (PipeWire) | `pw-dump` to find app streams, one `pw-record` each, mixed (needs PipeWire's tools) |
+| macOS 13+ | ScreenCaptureKit with an app filter (needs Screen Recording permission) |
+
+## Access: shortcuts, admin windows, UAC prompts, lock screen
+
+Settings › Access decides what people you let in can do beyond ordinary windows. **Everything** is allowed by
+default; untick it to choose:
+
+- **System shortcuts**: the Windows key, Alt+Tab, Alt+Esc, Ctrl+Esc, Ctrl+Shift+Esc, Alt+F4 and Windows-key
+  combinations pressed in a viewer go to the host. The viewer takes them with a keyboard hook while it's in
+  front; the host drops them when this is off. Viewers can keep them local in Settings › Viewer.
+- **Programs running as administrator** (Task Manager, installers).
+- **UAC prompts and the lock screen.**
+- **Ctrl+Alt+Del**, which no program can catch, so viewers press Ctrl+Alt+End or use the overlay button.
+
+Windows only lets SYSTEM reach the last three, so they need the **system helper**: Settings › Access › Install
+(one administrator prompt), or `odins-mirror service install` in an elevated terminal. It copies the program to
+`Program Files\Odins Mirror` and installs a service that keeps a small agent running as SYSTEM in your session.
+The agent injects input on whichever desktop is active and captures the UAC prompt or lock screen for the
+stream; the service sends Ctrl+Alt+Del. Only the same build of the program can talk to the helper (each side
+checks the other's file hash), so after updating the app, press **Reinstall**. `odins-mirror service check`
+shows whether it's reachable, and `odins-mirror service uninstall` removes it.
+
+## Friends and the identity server
+
+Connecting by address always works on its own. Signing in to an identity server adds friends: add people by
+username, and once they accept, each of you sees which of the other's computers are shared and can connect
+with one click. You still approve every request; the prompt marks them as a verified friend.
+
+The server only introduces computers to each other:
+
+1. Apps reach it over a WebSocket (`wss://<host>/v1`), so it can sit behind Cloudflare and never expose its own
+   address.
+2. While signed in, each computer learns its public UDP address by asking a STUN server from its streaming
+   socket (Cloudflare's, with Google's as a fallback).
+3. When a friend connects, the server gives each side the other's address and a one-time ticket. Addresses only
+   ever go to friends who connect.
+4. Both sides send packets at once, which opens both routers (UDP hole punching). This works through most home
+   routers; if both are strict (symmetric NAT), router forwarding on either side fixes it.
+
+### Running a server
+
+`apps/om-identity` (binary `odins-mirror-identity`) is built for a tiny VM: one thread, everything in memory, one
+database file, a 2.4 MB static Linux binary. Idle it uses about 1 MB of memory; with 2,000 signed-in users,
+about 27 MB and 0.5% of a CPU core. Passwords are hashed with Argon2id, only hashes of sign-in tokens are stored,
+and sign-ins and new accounts are rate-limited per IP address.
+
+```powershell
+.\scripts\build-identity-linux.ps1      # static x86_64 Linux binary, built on Windows (needs LLVM)
+```
+
+Install it with [deploy/odins-mirror-identity.service](deploy/odins-mirror-identity.service) (the steps are at
+the top of that file). It listens on `127.0.0.1:47900`; publish it with a Cloudflare Tunnel (free) pointing a
+hostname at `http://localhost:47900`, and the VM needs no open inbound ports. Apps sign in with just the
+hostname.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--bind` | `127.0.0.1:47900` | Address to listen on (plain `ws://`, behind the tunnel or a reverse proxy) |
+| `--data` | `identity-data` | Database folder |
+| `--trust-proxy` | off | Take client IPs from `CF-Connecting-IP` / `X-Forwarded-For` |
+| `--no-register` | off | Stop new accounts being created |
+| `--max-connections` | 5000 | Total connections |
+| `--max-per-ip` | 20 | Connections from one IP address |
+| `--min-cpu` | 0 (off) | Keep the machine at least this % busy with lowest-priority work, so cloud free tiers that stop idle VMs (Oracle: under 20%) don't stop it |
+
+## Command line
+
+The same exe works from a terminal:
+
+```sh
+odins-mirror                              # the app
+odins-mirror host --headless              # share without a window; asks in the terminal before letting anyone in
+odins-mirror connect 192.168.1.20:47800 --fingerprint <fingerprint>
+odins-mirror connect --friend bob         # through the identity server
+odins-mirror monitors                     # list monitors
+odins-mirror account login <server> <user>   # also: register, logout, friends, add, remove
+odins-mirror service install              # system helper (see Access); also uninstall, status, check
+```
+
+`host` options override the saved settings for that run: `--encoder auto|nvenc|amf|qsv|vaapi|videotoolbox|software`,
+`--codec h264|h265|av1`, `--fps`, `--bitrate` (kbit/s), `--capture auto|dxgi|xcap`, `--bind <ip:port>`,
+`--cooldown-ms`, `--block-keyboard`. `connect` takes `--monitor N`, `--show-overlay`, `--allow-tearing` and
+`--keep-system-keys`.
+
+On Windows the exe is a GUI program: run from a terminal it prints there, but the prompt returns straight away.
+
+## Scripting the app window
+
+For testing, the app window can be driven by scripts. Start the app with `ODINS_MIRROR_AUTOMATION=1`; it then
+listens on 127.0.0.1 for commands, guarded by a random token it writes to `<config dir>/automation.txt`. It's off
+by default, since anything that can control the window can also let people in.
+
+```sh
+odins-mirror ui list                           # every widget: window, kind, label, value, position
+odins-mirror ui click "This PC"
+odins-mirror ui click Connect --kind button --nth 2
+odins-mirror ui wait-for Allow --in popup      # the connection-request notification
+odins-mirror ui click Allow --in popup
+odins-mirror ui type 192.168.1.20
+odins-mirror ui key Enter
+odins-mirror ui screenshot app.png
+odins-mirror ui help
+```
+
+Commands become ordinary egui input for the window (never the real mouse or keyboard), so this works with the
+window in the background, though not while it's minimised. In PowerShell, use `scripts\ui.ps1 <command>`, since
+PowerShell doesn't wait for GUI programs. Set `ODINS_MIRROR_CONFIG_DIR` to run a separate test copy with its own
+settings; the scripts use the same variable to find it.
+
+## How it works
+
+**Transport.** QUIC (quinn) with TLS 1.3 and a pinned, self-signed host certificate, Cubic congestion control,
+one QUIC stream per video frame, audio in datagrams. Both sides exchange a fixed-layout version frame first, so
+any two versions can tell each other they're incompatible and say which side needs updating.
+
+**Slow connections.** The bitrate setting is a maximum. For each viewer the host tracks which frames have been
+acknowledged; when frames start queueing beyond the connection's normal delay, it skips frames rather than
+building up lag, resumes from a keyframe and lowers the bitrate, then climbs back as the connection keeps up.
+On an 8 Mbit/s link with a 30 Mbit/s setting (`crates/om-net/examples/throttle.rs`) that gives about 59 fps at
+7 Mbit/s with no added delay.
+
+**Video.** One capture-and-encode pipeline per monitor that someone is watching, shared by everyone watching it,
+started on demand and stopped when the last viewer leaves. The host tells viewers the encoder's colour matrix,
+since encoders don't label it reliably (NVENC uses BT.601, AMF BT.709); `crates/om-video/tests/color_roundtrip.rs`
+checks this against every GPU encoder present.
+
+**Input.** The host watches its own physical mouse and keyboard and tells them apart from injected input:
+
+| OS | Watching the host's input | Injecting viewers' input | Telling them apart |
+|---|---|---|---|
+| Windows | `WH_MOUSE_LL` / `WH_KEYBOARD_LL` | `SendInput` (or the SYSTEM agent) | `dwExtraInfo` marker |
+| macOS | `CGEventTap` (listen-only) | `CGEventPost` | event source user data |
+| Linux | evdev `/dev/input/event*` | uinput virtual devices | skip our own devices |
+
+**Look.** Both windows use a custom skinned control library, drawing
+code on egui's painter (`apps/odins-mirror/src/ui_theme.rs`): near-black surfaces, glossy controls with black
+outlines, and a title bar with angled corner tabs, cut to shape with a window region on Windows. Text uses the
+pixel font *EXE Pixel Perfect* by Gazbriel at 16 px, where each font pixel is exactly one screen pixel, so it
+stays sharp.
+
+## Building
+
+The Windows build is a **single self-contained exe**: FFmpeg and the C runtime are linked in statically, so it
+needs nothing but Windows (no DLLs, no Visual C++ redistributable).
+
+FFmpeg is built once from source into `third_party/ffmpeg-static` (git-ignored); after that `cargo build` only
+links it, so rebuilds take seconds (debug) to under a minute (release). One-time setup on Windows (Visual Studio
+with the C++ tools, git and CMake):
+
+1. Put these in `third_party/`:
+   - `msys64`: portable [MSYS2](https://repo.msys2.org/distrib/x86_64/), then
+     `msys64\usr\bin\bash -lc "pacman -Sy --needed make diffutils nasm pkgconf"`, and rename
+     `msys64\usr\bin\link.exe` (it shadows MSVC's linker).
+   - `src\ffmpeg-9.1` (the [release tarball](https://ffmpeg.org/releases/)), `src\nv-codec-headers`,
+     `src\libvpl`, and `src\AMF` (only `amf/public/include` is needed).
+   - `deps`: `make install PREFIX=…/deps` from nv-codec-headers, and the AMF headers copied to
+     `deps\include\AMF`.
+2. Run `scripts\build-ffmpeg-static.ps1` (a few minutes). It builds the oneVPL dispatcher and a trimmed,
+   LGPL-only FFmpeg: NVENC, AMF and Quick Sync encoders and D3D11VA/DXVA2 decoders for H.264, HEVC and AV1, plus
+   swscale.
+3. `cargo build --release`
+
+Other ways to build:
+- **Shared FFmpeg DLLs:** point `FFMPEG_DIR` at an FFmpeg 9.x dev package and build with
+  `--no-default-features --features ffmpeg`.
+- **Linux:** install FFmpeg 9 dev packages (`libavcodec-dev libavformat-dev libavutil-dev libswscale-dev`), set
+  `FFMPEG_DIR` (or remove the `[env]` line in `.cargo/config.toml` to use pkg-config), and build with
+  `--no-default-features --features ffmpeg`. `packaging/linux/install.sh` installs the binary, desktop entry,
+  icons and a udev rule, and adds you to the `input` group (log out and in afterwards).
+- **macOS:** `brew install ffmpeg`, set `FFMPEG_DIR=$(brew --prefix ffmpeg)`, and build the same way. Grant
+  *Accessibility* and *Screen Recording* permissions.
+
+FFmpeg is LGPL. Linking it statically is fine as long as this app's source is available, so users can relink
+against a modified FFmpeg; the build uses no GPL or non-free FFmpeg parts.
+
+### Releasing
+
+```powershell
+scripts\release.ps1 -Version 0.2.0              # draft release, to review on GitHub
+scripts\release.ps1 -Version 0.2.0 -Publish     # straight out to everyone
+```
+
+The script sets the version, builds and tests, writes `dist\Odins-Mirror-Setup-windows-x86_64.exe` and its
+`.sha256`, commits and pushes, and creates release `v0.2.0` with those files. Once the release is published,
+installed apps offer it, and the **Release builds** workflow (`.github/workflows/release.yml`) adds the Linux
+and macOS files with their checksums. The setup file and the update are the same file: run under a name
+containing "setup", the program shows the installer.
+
+## Project layout
+
+| Path | What it is |
+|---|---|
+| `apps/odins-mirror` | The app: host (settings window, per-monitor pipelines, approvals, system helper) and viewer (winit + wgpu, egui overlay) |
+| `apps/om-identity` | Identity server: accounts, friends, presence, introductions |
+| `crates/om-proto` | Wire messages (postcard), input events with HID key codes |
+| `crates/om-net` | QUIC transport, NAT helpers (STUN, hole punching) |
+| `crates/om-video` | Capture, encode and decode traits and backends (DXGI, xcap, FFmpeg) |
+| `crates/om-audio` | Per-app audio capture, Opus, playback with a jitter buffer |
+| `crates/om-input` | Host-priority arbiter, per-OS input monitors and injectors, key maps, system-shortcut filter |
+| `deploy/` | systemd unit for the identity server |
+| `packaging/linux` | Desktop entry, uinput udev rule, install script |
+| `scripts/` | FFmpeg and identity-server builds, `ui.ps1` |
+
+```sh
+cargo test --workspace
+```
+
+## Status
+
+Working and tested on Windows (over loopback and a throttled link): streaming with the GPU path, adaptive
+bitrate, host mouse priority, game mode, per-app audio, monitor switching, live settings, approvals and the
+corner notification, friends through the identity server, and the access settings. The system helper's SYSTEM
+paths (UAC prompts, lock screen, Ctrl+Alt+Del) need a real install to test.
+
+Next:
+1. HDR and 10-bit (P010) end to end.
+2. Native capture on macOS (ScreenCaptureKit) and Linux (PipeWire via xdg-desktop-portal); both use the slow
+   `xcap` for now. VAAPI encoding on Linux.
+3. Run the macOS and Linux backends on real machines, and package a macOS app bundle.
+4. Video over QUIC datagrams with forward error correction.
+
+## License
+
+Odin's Mirror is free software: you can redistribute it and/or modify it under the terms of the
+[GNU General Public License](LICENSE) as published by the Free Software Foundation, version 3 or (at your option)
+any later version.
+
+The identity server in `apps/om-identity` is under the [GNU Affero General Public License](apps/om-identity/LICENSE),
+version 3 or later: if you run a modified copy as a service for others, you must offer them its source.
+
+Both are distributed without any warranty; see the license files for details. The Windows build links
+FFmpeg (LGPL 2.1 or later) statically; FFmpeg's own licence applies to that part. The interface font,
+*EXE Pixel Perfect* by Gazbriel, is free for personal and commercial use; see
+[its notice](apps/odins-mirror/assets/fonts/EXEPixelPerfect-LICENSE.txt).

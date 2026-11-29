@@ -1,0 +1,18 @@
+# Build output
+/target
+# Release files (scripts/release.ps1)
+/dist
+
+# Static FFmpeg and its toolchain (see README › Building)
+/third_party
+
+# Host keys and certificates, if a config folder ever ends up here
+*.der
+
+# Editors and OS clutter
+.vs/
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

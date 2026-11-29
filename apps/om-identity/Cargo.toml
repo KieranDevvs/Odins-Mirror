@@ -1,0 +1,33 @@
+[package]
+name = "om-identity"
+description = "Odin's Mirror identity server: accounts, friends, presence and introductions"
+version.workspace = true
+edition.workspace = true
+# The server is AGPL: running a modified copy as a service means sharing its source.
+license = "AGPL-3.0-or-later"
+
+[[bin]]
+name = "odins-mirror-identity"
+path = "src/main.rs"
+
+[dependencies]
+om-proto.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+postcard.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "sync", "time", "net", "signal"] }
+clap = { version = "4", features = ["derive", "env"] }
+argon2 = "0.5"
+sha2 = "0.10"
+getrandom = "0.3"
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros", "time", "net"] }
+

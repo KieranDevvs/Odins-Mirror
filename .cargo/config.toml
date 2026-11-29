@@ -1,0 +1,11 @@
+# Static FFmpeg built once by scripts/build-ffmpeg-static.ps1 (cargo only links it).
+# To use shared DLLs instead: point FFMPEG_DIR at an FFmpeg dev package and build
+# with --no-default-features --features ffmpeg. An FFMPEG_DIR already set in
+# your environment takes precedence.
+[env]
+FFMPEG_DIR = { value = "third_party/ffmpeg-static", relative = true, force = false }
+
+# Link the C runtime statically, so the exe doesn't need the Visual C++
+# redistributable (VCRUNTIME140.dll) installed.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
