@@ -9,6 +9,7 @@ mod approval_popup;
 mod automation;
 mod helper;
 mod setup;
+mod signing;
 mod tray;
 mod update;
 mod branding;
@@ -66,6 +67,12 @@ enum Cmd {
     /// Started by the system helper service; not for running by hand.
     #[command(hide = true)]
     Agent,
+    /// Release signing (for releasing): keygen <file> | sign <file> | verify <file>.
+    #[command(hide = true)]
+    Release {
+        #[arg(trailing_var_arg = true)]
+        args: Vec<String>,
+    },
     /// Install this copy for your user (shows the installer window).
     Install,
     /// Remove the installed app (shows the uninstaller window).
@@ -296,6 +303,7 @@ fn main() -> anyhow::Result<()> {
         Some(Cmd::Account { cmd }) => account_command(cmd),
         Some(Cmd::Service { args }) => helper::command(&args),
         Some(Cmd::Agent) => helper::run_agent(),
+        Some(Cmd::Release { args }) => signing::command(&args),
         Some(Cmd::Install) => setup::run_window(false),
         Some(Cmd::Uninstall) => setup::run_window(true),
         Some(Cmd::Ui { args }) => {

@@ -37,6 +37,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 getrandom = "0.3"
+sha2 = "0.10"
+ed25519-dalek = "2"
 winit = "0.30"
 wgpu = "30"
 pollster = "1"
@@ -73,7 +75,6 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-service = "0.8"
-sha2 = "0.10"
 raw-window-handle = "0.6"
 
 [build-dependencies]

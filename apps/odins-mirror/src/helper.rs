@@ -13,12 +13,14 @@
 //! - **Agent** (`odins-mirror agent`, SYSTEM, in your session) follows the
 //!   active desktop (normal or secure) and, for the app, injects input there
 //!   and captures the screen while the secure desktop is up.
-//! - **App** talks to both over named pipes. Only the same build of this
-//!   program may connect: each side checks the other's executable is
-//!   byte-for-byte the same file (SHA-256). Install copies the program to
-//!   `Program Files\Odins Mirror` (admin-only), so rebuilding or moving the
-//!   app never fights a running service; a different build shows as such in
-//!   Settings › Access until it's reinstalled.
+//! - **App** talks to both over named pipes. Only this program may connect:
+//!   each side checks the other's executable is either a signed release
+//!   (`signing`) when it is one itself, or byte-for-byte the same file
+//!   (SHA-256, for development builds). Install copies the program to
+//!   `Program Files\Odins Mirror` (admin-only), so updating, rebuilding or
+//!   moving the app never fights a running service. Updating the app keeps
+//!   the helper working; only a new [`PROTOCOL`] (what the pipes carry), or
+//!   a development build, shows as needing a reinstall in Settings › Access.
 //!
 //! Whether any of it is used is up to the host's Access settings; the app
 //! falls back to its own input and capture when the helper isn't installed.
@@ -29,13 +31,18 @@ pub use imp::*;
 #[cfg(not(windows))]
 pub use stub::*;
 
+/// What the app, service and agent say to each other. Bump it when that
+/// changes: installed helpers then ask to be reinstalled.
+pub const PROTOCOL: u32 = 1;
+
 /// Is the helper installed / running (for the settings page)?
 #[derive(Clone, Debug, PartialEq)]
 pub enum HelperStatus {
     NotInstalled,
     Stopped,
     Running,
-    /// Installed from a different build of the app; reinstall to update it.
+    /// Installed from an older helper protocol or a different development
+    /// build; reinstall to update it.
     OtherBuild,
     Unknown(String),
 }
@@ -103,7 +110,7 @@ mod imp {
     };
     use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 
-    use super::HelperStatus;
+    use super::{HelperStatus, PROTOCOL};
 
     const SERVICE_NAME: &str = "OdinsMirrorHelper";
     const SERVICE_DISPLAY: &str = "Odin's Mirror system helper";
@@ -209,10 +216,21 @@ mod imp {
         matches!((file_hash(a), file_hash(b)), (Some(x), Some(y)) if x == y)
     }
 
-    /// Only the same build of this program may be on the other end of a pipe.
+    /// Whether `theirs` may talk to `ours`: both signed releases (any
+    /// versions), or the very same file.
+    fn trusted(theirs: &std::path::Path, ours: &std::path::Path) -> bool {
+        (crate::signing::is_signed(theirs) && crate::signing::is_signed(ours)) || same_build(theirs, ours)
+    }
+
+    /// Only this program may be on the other end of a pipe.
     fn is_us(pid: u32) -> bool {
         let (Some(theirs), Ok(ours)) = (process_path(pid), std::env::current_exe()) else { return false };
-        same_build(&theirs, &ours)
+        trusted(&theirs, &ours)
+    }
+
+    /// The helper protocol the installed helper speaks (written at install).
+    fn installed_protocol() -> Option<u32> {
+        std::fs::read_to_string(install_dir().join("protocol.txt")).ok()?.trim().parse().ok()
     }
 
     /// Where the service runs the program from.
@@ -278,11 +296,36 @@ mod imp {
         }
     }
 
-    /// Connect to a pipe served by this same program.
+    /// Whether the pipe was created by the helper: owned by LocalSystem, or
+    /// by Administrators (SYSTEM's default owner). An ordinary program
+    /// squatting on the name would be owned by its user instead.
+    fn owned_by_system(h: HANDLE) -> bool {
+        use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+        use windows::Win32::Security::{IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid, OWNER_SECURITY_INFORMATION, PSID};
+        unsafe {
+            let mut owner = PSID::default();
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            let err = GetSecurityInfo(h, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, Some(&mut owner), None, None, None, Some(&mut sd));
+            if err.is_err() {
+                return false;
+            }
+            let system = IsWellKnownSid(owner, WinLocalSystemSid).as_bool() || IsWellKnownSid(owner, WinBuiltinAdministratorsSid).as_bool();
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+            system
+        }
+    }
+
+    /// Connect to a pipe served by the helper. Its processes run as SYSTEM,
+    /// which ordinary users can't look inside, so it's recognised by the
+    /// pipe's owner (or, where the path can be read, by the program itself).
     fn connect_pipe(name: &str) -> Result<File> {
         let f = std::fs::OpenOptions::new().read(true).write(true).open(name).with_context(|| format!("open {name}"))?;
+        let h = HANDLE(f.as_raw_handle());
+        if owned_by_system(h) {
+            return Ok(f);
+        }
         let mut pid = 0u32;
-        unsafe { GetNamedPipeServerProcessId(HANDLE(f.as_raw_handle()), &mut pid)? };
+        unsafe { GetNamedPipeServerProcessId(h, &mut pid)? };
         if !is_us(pid) {
             bail!("{name} is served by another program ({:?}); not using it", process_path(pid));
         }
@@ -398,9 +441,11 @@ mod imp {
         match m.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG) {
             Err(_) => HelperStatus::NotInstalled,
             Ok(s) => {
-                let other_build = match (s.query_config(), std::env::current_exe()) {
-                    (Ok(cfg), Ok(ours)) => !same_build(&cfg.executable_path, &ours),
-                    _ => false,
+                // The service's configured command line includes its
+                // arguments, so look at the copy install put there.
+                let other_build = match std::env::current_exe() {
+                    Ok(ours) => !trusted(&install_dir().join("odins-mirror.exe"), &ours) || installed_protocol() != Some(PROTOCOL),
+                    Err(_) => false,
                 };
                 match s.query_status() {
                     Ok(_) if other_build => HelperStatus::OtherBuild,
@@ -465,14 +510,19 @@ mod imp {
     fn check() -> Result<()> {
         println!("service: {:?}", status());
         let pipe = agent_pipe(current_session());
-        match connect_pipe(&pipe) {
-            Ok(_) => println!("agent: reachable at {pipe}"),
-            Err(e) => println!("agent: not reachable ({e:#})"),
-        }
         let primary = om_video::list_monitors()?.into_iter().find(|m| m.primary).context("no primary monitor")?;
-        match secure_frame(primary.x, primary.y) {
-            Some(f) => println!("capture: {}x{} from the agent", f.width, f.height),
-            None => println!("capture: no frame from the agent"),
+        match connect_pipe(&pipe) {
+            Ok(mut f) => {
+                println!("agent: reachable at {pipe}");
+                // Ask it something, so a refused connection shows as such.
+                let reply = write_msg(&mut f, &ToAgent::Frame { x: primary.x, y: primary.y }).and_then(|_| read_msg::<FromAgent>(&mut f));
+                match reply {
+                    Ok(FromAgent::Frame { width, height, .. }) => println!("capture: {width}x{height} from the agent"),
+                    Ok(FromAgent::NoFrame) => println!("capture: the agent answered (nothing to capture on this desktop)"),
+                    Err(e) => println!("capture: no answer from the agent ({e:#})"),
+                }
+            }
+            Err(e) => println!("agent: not reachable ({e:#})"),
         }
         match connect_pipe(SERVICE_PIPE) {
             Ok(_) => println!("Ctrl+Alt+Del: service reachable"),
@@ -519,6 +569,7 @@ mod imp {
             }
             copied.with_context(|| format!("copy the program to {}", exe.display()))?;
         }
+        std::fs::write(dir.join("protocol.txt"), PROTOCOL.to_string()).context("record the helper version")?;
         let info = ServiceInfo {
             name: OsString::from(SERVICE_NAME),
             display_name: OsString::from(SERVICE_DISPLAY),
@@ -557,6 +608,7 @@ mod imp {
         s.delete().context("remove the service")?;
         std::thread::sleep(Duration::from_millis(500));
         let _ = std::fs::remove_file(install_dir().join("odins-mirror.exe"));
+        let _ = std::fs::remove_file(install_dir().join("protocol.txt"));
         let _ = std::fs::remove_dir(install_dir());
         tracing::info!("system helper removed");
         Ok(())

@@ -192,9 +192,11 @@ Windows only lets SYSTEM reach the last three, so they need the **system helper*
 (one administrator prompt), or `odins-mirror service install` in an elevated terminal. It copies the program to
 `Program Files\Odins Mirror` and installs a service that keeps a small agent running as SYSTEM in your session.
 The agent injects input on whichever desktop is active and captures the UAC prompt or lock screen for the
-stream; the service sends Ctrl+Alt+Del. Only the same build of the program can talk to the helper (each side
-checks the other's file hash), so after updating the app, press **Reinstall**. `odins-mirror service check`
-shows whether it's reachable, and `odins-mirror service uninstall` removes it.
+stream; the service sends Ctrl+Alt+Del. Only Odin's Mirror itself can talk to the helper: releases are signed
+(see [Releasing](#releasing)) and the helper accepts any signed release, so updating the app keeps it working.
+It only asks to be reinstalled when the helper itself changes, or for development builds, which must be the
+exact same file. `odins-mirror service check` shows whether it's reachable and answering, and
+`odins-mirror service uninstall` removes it.
 
 ### Sharing border
 
@@ -366,8 +368,14 @@ scripts\release.ps1 -Version 0.2.0              # draft release, to review on Gi
 scripts\release.ps1 -Version 0.2.0 -Publish     # straight out to everyone
 ```
 
-The script sets the version, builds and tests, writes `dist\Odins-Mirror-Setup-windows-x86_64.exe` and its
-`.sha256`, commits and pushes, and creates release `v0.2.0` with those files. Once the release is published,
+The script sets the version, builds and tests, writes and signs `dist\Odins-Mirror-Setup-windows-x86_64.exe`,
+writes its `.sha256`, commits and pushes, and creates release `v0.2.0` with those files.
+
+**Signing.** Each release carries an Ed25519 signature appended to the program; the public key is built in
+(`apps/odins-mirror/src/signing.rs`). The system helper trusts signed releases, and a signed copy only updates
+to another signed one. The private key is the repo's `ODINS_MIRROR_SIGNING_KEY` secret (the workflow signs the
+Linux build with it); locally the script reads `ODINS_MIRROR_SIGNING_KEY` or
+`%USERPROFILE%\.odins-mirror-release\signing-key.txt`. `odins-mirror release verify <file>` checks a file. Once the release is published,
 installed apps offer it, and the **Release builds** workflow (`.github/workflows/release.yml`) adds the Linux
 and macOS files with their checksums. The setup file and the update are the same file: run under a name
 containing "setup", the program shows the installer.

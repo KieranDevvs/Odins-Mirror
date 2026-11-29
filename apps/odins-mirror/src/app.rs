@@ -1129,7 +1129,7 @@ impl App {
                 _ if busy => (Some(WARN), "waiting for administrator permission...".to_string(), WARN),
                 HelperStatus::Running => (Some(GOOD), "installed and running".to_string(), GOOD),
                 HelperStatus::Stopped => (Some(WARN), "installed but not running".to_string(), WARN),
-                HelperStatus::OtherBuild => (Some(WARN), "from a different build of the app: reinstall to update it".to_string(), WARN),
+                HelperStatus::OtherBuild => (Some(WARN), "out of date: reinstall to update it".to_string(), WARN),
                 HelperStatus::NotInstalled if needed => (Some(WARN), "not installed: the options above that need it won't work".to_string(), WARN),
                 HelperStatus::NotInstalled => (None, "not installed".to_string(), MUTED),
                 HelperStatus::Unknown(e) => (Some(BAD), e.clone(), BAD),

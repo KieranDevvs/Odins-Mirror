@@ -5,7 +5,9 @@
 # These builds haven't been run on real Linux or macOS machines yet.
 #
 # Each file gets a .sha256 next to it: the app's updater refuses a download
-# that doesn't match.
+# that doesn't match. The Linux build is signed with the release key (the
+# ODINS_MIRROR_SIGNING_KEY secret); macOS isn't, since extra bytes after a
+# Mach-O program break its code signature.
 name: Release builds
 
 on:
@@ -62,7 +64,12 @@ jobs:
         run: cargo build --release -p odins-mirror --no-default-features --features ffmpeg
 
       - name: Attach to the release
+        env:
+          ODINS_MIRROR_SIGNING_KEY: ${{ secrets.ODINS_MIRROR_SIGNING_KEY }}
         run: |
           cp target/release/odins-mirror "${{ matrix.asset }}"
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            target/release/odins-mirror release sign "${{ matrix.asset }}"
+          fi
           shasum -a 256 "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
           gh release upload "$TAG" "${{ matrix.asset }}" "${{ matrix.asset }}.sha256" --clobber
