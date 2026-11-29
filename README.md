@@ -37,6 +37,9 @@
   computers find each other through UDP hole punching and video never passes through the server.
 - **Full control when you allow it.** System shortcuts, admin windows, UAC prompts, the lock screen and
   Ctrl+Alt+Del, each of which the host can turn off.
+- **Know when you're being watched** (optional). A coloured border around each screen someone is watching,
+  that viewers don't see.
+- **Runs in the tray.** Close the window and the computer stays shared; right-click the tray icon to quit.
 
 Windows is the main platform and the only one tested so far. macOS and Linux (X11 and Wayland) build and have
 their own capture, input and audio backends, but haven't been run on real machines yet.
@@ -53,8 +56,8 @@ their own capture, input and audio backends, but haven't been run on real machin
     <td align="center"><img src="docs/screenshots/audio.png" alt="Audio settings: each app streamed or private"><br><sub><b>Settings › Audio</b>: each app streamed or kept private</sub></td>
   </tr>
   <tr>
-    <td align="center"><img src="docs/screenshots/access.png" alt="Access settings and the system helper"><br><sub><b>Settings › Access</b>: shortcuts, admin windows, UAC, lock screen</sub></td>
-    <td align="center" valign="middle"><img src="docs/screenshots/request.png" alt="A connection request notification with Allow and Deny"><br><sub><b>Connection request</b>: appears in the corner of the screen, above games</sub></td>
+    <td align="center"><img src="docs/screenshots/access.png" alt="Access settings, the system helper and the sharing border"><br><sub><b>Settings › Access</b>: what viewers can reach, and the sharing border</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/request.png" alt="A connection request notification with Allow and Deny"><br><sub><b>Connection request</b>: appears in the corner of the screen, above games</sub><br><br><img src="docs/screenshots/tray.png" alt="The setting that keeps the app running in the notification area"><br><sub><b>Settings › About</b>: keep sharing from the tray when the window is closed</sub></td>
   </tr>
 </table>
 
@@ -110,15 +113,20 @@ removes the program, shortcuts and the system helper, and can delete your settin
 ## Using the app
 
 Double-click `odins-mirror.exe` (or run it with no arguments). It's a single file with nothing to install. The
-computer is shared for as long as the app is open: there's no start button and no password, because nobody gets
-in unless you let them.
+computer is shared for as long as the app is running: there's no start button and no password, because nobody
+gets in unless you let them.
+
+Closing the window leaves the app running in the notification area (tray), still shared, with viewers still
+connected and connection requests still popping up in the corner. Click the tray icon to open the window again,
+or right-click it and choose **Quit** to stop. Starting the app again also opens the running one. To have closing
+the window quit instead, untick Settings › About › **Keep running in the notification area**.
 
 | Tab | What it's for |
 |---|---|
 | **Computers** | Connect to another computer: type an address, or pick a friend's shared computer or a recent one. Each row shows its viewer window's state (connecting, waiting to be let in, connected) with the right button. |
 | **This PC** | Whether this computer is shared, its addresses (with Copy buttons and **Copy invite** to send to someone), and who's watching, each with **Disconnect**. |
 | **Friends** | Sign in, accept friend requests, add or remove friends. |
-| **Settings** | **Stream** (frame rate, bitrate, codec, encoder), **Audio**, **Input** (when your mouse takes over), **Access**, **Viewer** (your name, tearing, shortcuts) and **Network** (port, router forwarding). |
+| **Settings** | **Stream** (frame rate, bitrate, codec, encoder), **Audio**, **Input** (when your mouse takes over), **Access** (what viewers can reach, the sharing border), **Viewer** (your name, tearing, shortcuts), **Network** (port, router forwarding) and **About** (updates, the tray). |
 
 - **Connection requests** appear at the top of the app and, when it isn't in front, as a notification in the
   bottom-right corner of the screen, above games and other windows, without taking focus. Requests that aren't
@@ -187,6 +195,16 @@ The agent injects input on whichever desktop is active and captures the UAC prom
 stream; the service sends Ctrl+Alt+Del. Only the same build of the program can talk to the helper (each side
 checks the other's file hash), so after updating the app, press **Reinstall**. `odins-mirror service check`
 shows whether it's reachable, and `odins-mirror service uninstall` removes it.
+
+### Sharing border
+
+Turn on **Show a border around screens people are watching** (Settings › Access, off by default) to get a
+coloured frame around each monitor someone is watching, as a reminder that it can be seen. It appears when the
+first person starts watching that screen and goes when the last one leaves; with nobody watching there's none.
+Pick the colour (or type `#rrggbb`), thickness and opacity; changes show at once. The frame ignores clicks, never
+takes focus and is left out of screen capture (Windows 10 2004 or later), so viewers don't see it in the stream.
+It may not show over a game running in true exclusive fullscreen; most games today use borderless or
+flip-model fullscreen, where it does.
 
 ## Friends and the identity server
 
@@ -377,7 +395,8 @@ cargo test --workspace
 
 Working and tested on Windows (over loopback and a throttled link): streaming with the GPU path, adaptive
 bitrate, host mouse priority, game mode, per-app audio, monitor switching, live settings, approvals and the
-corner notification, friends through the identity server, and the access settings. The system helper's SYSTEM
+corner notification, friends through the identity server, the access settings, the sharing border and the
+tray icon. The system helper's SYSTEM
 paths (UAC prompts, lock screen, Ctrl+Alt+Del) need a real install to test.
 
 Next:
