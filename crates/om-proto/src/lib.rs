@@ -9,8 +9,9 @@
 //! - one bidirectional QUIC stream per clipboard fetch, opened by either side
 //!   when something the other copied is pasted: a `ClipRequest` up, then a
 //!   `ClipReply` header and the bytes down (see `ClipOffer`);
-//! - QUIC datagrams (unreliable, never held up by a lost packet): audio down,
-//!   the viewer's mouse position up (see `Pointer`).
+//! - QUIC datagrams (unreliable, never held up by a lost packet): audio and
+//!   video repair data down (see `FecHeader`), the viewer's mouse position up
+//!   (see `Pointer`).
 
 use serde::{Deserialize, Serialize};
 
@@ -192,6 +193,40 @@ pub fn pointer_datagram(p: &Pointer) -> Vec<u8> {
 pub fn parse_pointer_datagram(d: &[u8]) -> Option<Pointer> {
     match d.split_first() {
         Some((&DATAGRAM_POINTER, rest)) => decode(rest).ok(),
+        _ => None,
+    }
+}
+
+/// Repair data for one video frame, host -> viewer:
+/// `[DATAGRAM_FEC][postcard FecHeader][shard bytes]`. The frame's stream
+/// bytes, cut into `data` shards of `shard` bytes (the last zero-padded),
+/// have `recovery` Reed-Solomon recovery shards; this is number `index`.
+/// With any `data` of the shards (stream or recovery) the frame can be
+/// rebuilt without waiting for lost packets to be resent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FecHeader {
+    /// The frame's QUIC stream (its index among the host's unidirectional streams).
+    pub stream: u64,
+    /// Bytes on the stream.
+    pub len: u32,
+    pub shard: u16,
+    pub data: u16,
+    pub recovery: u16,
+    pub index: u16,
+}
+
+pub const DATAGRAM_FEC: u8 = 3;
+
+pub fn fec_datagram(h: &FecHeader, shard: &[u8]) -> Vec<u8> {
+    let mut v = vec![DATAGRAM_FEC];
+    v.extend_from_slice(&encode(h).unwrap_or_default());
+    v.extend_from_slice(shard);
+    v
+}
+
+pub fn parse_fec_datagram(d: &[u8]) -> Option<(FecHeader, &[u8])> {
+    match d.split_first() {
+        Some((&DATAGRAM_FEC, rest)) => postcard::take_from_bytes::<FecHeader>(rest).ok(),
         _ => None,
     }
 }
@@ -467,6 +502,15 @@ mod tests {
         assert_eq!(parse_pointer_datagram(&d), Some(p));
         assert_eq!(parse_pointer_datagram(&audio_datagram(1, &[1])), None);
         assert!(d.len() < 40, "small enough to send every millisecond");
+    }
+
+    #[test]
+    fn fec_datagram_roundtrip() {
+        let h = FecHeader { stream: 300, len: 5000, shard: 1100, data: 5, recovery: 1, index: 0 };
+        let d = fec_datagram(&h, &[7; 1100]);
+        let (back, shard) = parse_fec_datagram(&d).unwrap();
+        assert_eq!((back, shard.len()), (h, 1100));
+        assert!(parse_fec_datagram(&audio_datagram(1, &[1])).is_none());
     }
 
     #[test]

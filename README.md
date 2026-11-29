@@ -26,11 +26,11 @@
 - **Your mouse always wins.** While the person at the shared computer moves, clicks or scrolls their own mouse,
   viewers' mouse input is paused, until they've been still for a moment (500 ms by default). Buttons a viewer
   was holding are released, so nothing gets stuck.
-- **A mouse that holds up over the internet.** Movement travels as running totals in datagrams, so a lost packet
+- **Holds up over the internet.** Movement travels as running totals in datagrams, so a lost packet
   never freezes the mouse and then makes it jump; game mode reads the mouse straight from the device. The host's
   pointer is drawn by the viewer, so it moves the instant your hand does, and game mode switches itself on when
-  a game takes the mouse. The overlay shows how long your mouse takes to reach the host and whether anything
-  held it up.
+  a game takes the mouse. Video frames carry repair data, so a lost packet doesn't stall the picture, and random
+  loss no longer drags the bitrate down. The overlay shows how your mouse and video are getting through.
 - **GPU end to end on Windows.** DXGI capture, NVENC/AMF encoding straight from the captured texture, D3D11VA
   decoding shown in place by a DX12 renderer. About 12 ms from the host's screen updating to the viewer
   showing it (1440p, 60 fps, RTX 4080 SUPER).
@@ -82,7 +82,7 @@ their own capture, input and audio backends, but haven't been run on real machin
 - [Install](#install)
 - [Using the app](#using-the-app)
 - [Viewer windows](#viewer-windows)
-- [Mouse over the internet](#mouse-over-the-internet)
+- [Over the internet: mouse and video](#over-the-internet-mouse-and-video)
 - [Audio](#audio)
 - [Access: shortcuts, admin windows, UAC prompts, lock screen](#access-shortcuts-admin-windows-uac-prompts-lock-screen)
 - [Clipboard](#clipboard)
@@ -166,7 +166,7 @@ Each connection opens its own window and process, so one crashing never affects 
 
 | Shortcut | Does |
 |---|---|
-| **Ctrl+Alt+O** | Overlay: monitor picker, frame rate, bitrate, round trip and latency, how your mouse is reaching the host, volume, game mode, tearing, Ctrl+Alt+Del, disconnect. Drag it by its title bar. |
+| **Ctrl+Alt+O** | Overlay: monitor picker, frame rate, bitrate, round trip and latency, video hitches, how your mouse is reaching the host, volume, game mode, tearing, Ctrl+Alt+Del, disconnect. Drag it by its title bar. |
 | **Ctrl+Alt+1…9** | Watch that monitor. Each viewer can watch a different one, and stays on it if the host's monitors change. |
 | **Ctrl+Alt+G** | Game mode: captures the cursor and sends relative mouse movement, for first-person games. It switches on by itself when a game on the host takes the mouse, and off when the game shows its pointer again; Ctrl+Alt+G turns it off (or on) yourself. |
 | **Ctrl+Alt+End** | Ctrl+Alt+Del on the host (if allowed). |
@@ -177,11 +177,13 @@ next screen refresh: the lowest latency, at the cost of a visible seam in fast m
 **Copy-protected video** (Netflix, ITVX and other DRM streams played with hardware decoding) shows as a black box
 to viewers, as it does in every screen-capture app: Windows keeps protected video out of all capture paths.
 
-## Mouse over the internet
+## Over the internet: mouse and video
 
-On a home network almost nothing is lost or delayed, so any way of sending the mouse feels fine. Over the
-internet packets get lost and arrive unevenly, and that is what makes a remote mouse feel heavy, sticky or
-jumpy. Odin's Mirror is built for that:
+On a home network almost nothing is lost or delayed, so any way of sending the mouse and picture feels fine.
+Over the internet packets get lost and arrive unevenly, and that is what makes a remote mouse feel heavy,
+sticky or jumpy, and the picture stutter. Odin's Mirror is built for that.
+
+### Mouse
 
 - **Movement never waits for a lost packet.** The viewer sends where the mouse is as running totals (relative
   counts in game mode, the position otherwise) in QUIC datagrams, at most once a millisecond. A lost update
@@ -206,13 +208,38 @@ jumpy. Odin's Mirror is built for that:
 - **The host doesn't slow its own mouse down to watch it.** On Windows it tells its user's mouse apart from
   viewers' with Raw Input rather than a low-level hook, which every mouse event on the host would otherwise
   pass through. With the system helper, the agent no longer looks up the active desktop for every event.
-- **You can see it.** The overlay (Ctrl+Alt+O) shows how long your mouse movements take to reach the host, and
-  **hold-ups**: movements that arrived 25 ms or more later than their spacing when sent (lost packets, a
-  queue), with the worst one, over the last couple of seconds.
+
+### Video
+
+- **Repair data instead of waiting for resends.** Each frame still goes whole on its own QUIC stream, and with it
+  the host sends Reed-Solomon recovery data as datagrams (a tenth more, at least two pieces a frame). The
+  viewer reads the stream out of order and rebuilds the frame as soon as what has arrived plus the recovery
+  data is enough, instead of waiting a round trip or more for lost packets to be resent while every later frame
+  waits behind it. It then tells the host it has the frame, which stops the resends. Repair data is only sent
+  while datagrams aren't queueing, and is left off frames over 4 MB.
+- **Random loss isn't mistaken for a slow link.** Standard congestion control (Cubic) halves its sending rate for
+  every lost packet, as if a router queue had overflowed. Across the internet and on Wi-Fi packets are also
+  lost at random, with no queue anywhere: 1-3% random loss on a fast link used to push the host's bitrate down
+  to its 1.5 Mbit/s floor. A loss now only counts when the round trip has risen too (data really is queueing).
+- **Queueing is caught sooner.** The host skips frames once they're 80 ms past the connection's normal delay
+  (was 120 ms), so a congested link shows a brief skip instead of building up lag.
+
+Over a test link with a 40 ms round trip, 6 ms of jitter and 1% loss each way (30 fps), video hitches went from
+about 22 to under 4 every 5 seconds, and capture-to-display latency from 85 to 69 ms (64 ms with no loss).
+
+### Seeing it, and trying it
+
+The overlay (Ctrl+Alt+O) shows, over the last few seconds:
+
+- how long your mouse movements take to reach the host, and **mouse hold-ups**: movements that arrived 25 ms or
+  more later than their spacing when sent (lost packets, a queue), with the worst one;
+- **video hitches**: frames that arrived 40 ms or more later than their spacing when captured, and how many
+  frames were rebuilt from repair data.
 
 To try a bad connection on purpose, `crates/om-net/examples/throttle.rs` relays a viewer's traffic with a
 bandwidth limit, delay, jitter (`--jitter <ms>`) and random loss (`--loss <percent>`), in both directions
-(`--up <kbit/s>` limits the viewer's upload too).
+(`--up <kbit/s>` limits the viewer's upload too). `ODINS_MIRROR_NO_FEC=1` on the host leaves out the repair
+data, to compare.
 
 ## Audio
 
@@ -378,8 +405,10 @@ settings; the scripts use the same variable to find it.
 
 ## How it works
 
-**Transport.** QUIC (quinn) with TLS 1.3 and a pinned, self-signed host certificate, Cubic congestion control,
-one QUIC stream per video frame and per clipboard fetch, audio and mouse movement in datagrams. Both sides exchange a fixed-layout version frame first, so
+**Transport.** QUIC (quinn) with TLS 1.3 and a pinned, self-signed host certificate, Cubic congestion control that
+ignores random loss,
+one QUIC stream per video frame and per clipboard fetch, audio, mouse movement and video repair data in
+datagrams. Both sides exchange a fixed-layout version frame first, so
 any two versions can tell each other they're incompatible and say which side needs updating.
 
 **Slow connections.** The bitrate setting is a maximum. For each viewer the host tracks which frames have been
@@ -491,14 +520,16 @@ tray icon, and the shared clipboard (text, images, files pasted in Explorer or s
 paths (UAC prompts, lock screen, Ctrl+Alt+Del) need a real install to test. Mouse movement over datagrams, with
 its overlay figures, is new: tested over a throttled loopback link with loss and jitter, and with unit tests;
 it still needs trying over a real internet connection, as do the viewer-drawn pointer and automatic game mode
-with real games.
+with real games. Video repair data and the loss-tolerant congestion control were measured over the same
+throttled link (figures above).
 
 Next:
 1. HDR and 10-bit (P010) end to end.
 2. Native capture on macOS (ScreenCaptureKit) and Linux (PipeWire via xdg-desktop-portal); both use the slow
    `xcap` for now. VAAPI encoding on Linux.
 3. Run the macOS and Linux backends on real machines, and package a macOS app bundle.
-4. Video over QUIC datagrams with forward error correction.
+4. Recover from skipped frames without a keyframe (reference-frame invalidation or intra refresh), once it can
+   be checked by eye.
 
 ## License
 

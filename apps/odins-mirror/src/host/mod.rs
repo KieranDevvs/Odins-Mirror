@@ -965,6 +965,19 @@ impl Session {
     }
 }
 
+/// Send repair data with video frames (see `om_net::fec`).
+/// `ODINS_MIRROR_NO_FEC=1` turns it off, to compare.
+fn repair_data() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("ODINS_MIRROR_NO_FEC").is_none();
+        if !on {
+            tracing::info!("video repair data is off (ODINS_MIRROR_NO_FEC)");
+        }
+        on
+    })
+}
+
 /// Send one viewer the frames of `p`, never letting them fall more than about
 /// a round trip behind (see `congestion`).
 fn spawn_video_forwarder(
@@ -1024,7 +1037,7 @@ fn spawn_video_forwarder(
                         continue;
                     }
                     need_key = false;
-                    match om_net::send_frame(&conn, &pkt.header, &pkt.data).await {
+                    match om_net::send_frame(&conn, &pkt.header, &pkt.data, repair_data()).await {
                         Ok(stream) => flight.track(stream, pkt.header.seq, pkt.data.len()),
                         Err(e) => {
                             tracing::debug!("send frame: {e}");

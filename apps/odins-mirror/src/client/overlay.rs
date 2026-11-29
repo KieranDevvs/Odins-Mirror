@@ -15,6 +15,10 @@ pub struct View<'a> {
     pub rtt_ms: Option<f32>,
     /// Capture on the host to display here (5 s average).
     pub latency_ms: Option<f32>,
+    /// Over the last 5 s: frames rebuilt from repair data, and frames held up
+    /// on the way.
+    pub repaired: u32,
+    pub hitches: u32,
     /// The host's last report on this viewer's mouse.
     pub mouse: Option<MouseView>,
     pub audio: AudioView,
@@ -99,6 +103,18 @@ pub fn show(ctx: &egui::Context, v: &View) -> Vec<Action> {
                     if let Some(l) = v.latency_ms {
                         // Host capturing its screen -> this window showing it.
                         pill(ui, &format!("{l:.0} ms latency"), if l < 40.0 { GOOD } else { WARN });
+                    }
+                });
+                // Last 5 s: losses repaired from recovery data, and frames
+                // that still arrived late (the picture stuttered).
+                ui.horizontal(|ui| {
+                    let (txt, colour) = match v.hitches {
+                        0 => ("video smooth".to_string(), GOOD),
+                        n => (format!("{n} video hitches"), WARN),
+                    };
+                    pill(ui, &txt, colour);
+                    if v.repaired > 0 {
+                        pill(ui, &format!("{} frames rebuilt from repair data", v.repaired), MUTED);
                     }
                 });
                 if let Some(m) = &v.mouse {

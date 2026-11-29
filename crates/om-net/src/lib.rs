@@ -5,7 +5,8 @@
 //! - Control: one bidirectional stream, length-prefixed postcard messages.
 //! - Video: one unidirectional stream per frame, so a slow frame never delays
 //!   the next (no head-of-line blocking).
-//! - Cubic congestion control and large flow-control windows for high bitrates;
+//! - Cubic congestion control that ignores random loss (see [`cc`]) and large
+//!   flow-control windows for high bitrates;
 //!   the host adapts the video bitrate to the connection on top of that.
 
 use std::net::SocketAddr;
@@ -27,8 +28,15 @@ use sha2::{Digest, Sha256};
 pub use bytes::Bytes;
 pub use nat::Nat;
 
+pub mod cc;
+pub mod fec;
 pub mod nat;
 pub use quinn;
+
+/// Datagrams waiting to be sent, at most: room for the audio, video repair
+/// data and mouse updates of a busy moment. When the path is congested the
+/// oldest are dropped (Opus conceals lost audio) rather than queued up as delay.
+pub const DATAGRAM_BUFFER: usize = 512 * 1024;
 
 /// Largest single encoded video frame we accept (a 4K intra frame at very high
 /// bitrate can be several MB).
@@ -86,16 +94,15 @@ fn transport() -> Arc<TransportConfig> {
         .stream_receive_window(VarInt::from_u32(MAX_FRAME_BYTES as u32))
         .receive_window(VarInt::from_u32(128 * 1024 * 1024))
         .send_window(128 * 1024 * 1024)
-        // Audio: ~400 ms at most. When the path is congested, old audio is
-        // dropped (Opus conceals it) rather than queued up as delay.
-        .datagram_send_buffer_size(8 * 1024)
+        .datagram_send_buffer_size(DATAGRAM_BUFFER)
         .keep_alive_interval(Some(Duration::from_secs(2)))
         .max_idle_timeout(Some(Duration::from_secs(10).try_into().unwrap()))
         // Cubic, not BBR: video is bursty and the host skips frames when behind,
         // so most of BBR's bandwidth samples look like a slow link; its pacing
         // then spirals down to a fraction of what the link carries. Cubic grows
         // until real loss, and the host's own rate control keeps the queue short.
-        .congestion_controller_factory(Arc::new(quinn::congestion::CubicConfig::default()));
+        // Losses without a rising round trip (random loss) don't count (see `cc`).
+        .congestion_controller_factory(Arc::new(cc::LossTolerantConfig::default()));
     Arc::new(t)
 }
 
@@ -292,27 +299,31 @@ pub async fn read_msg<T: DeserializeOwned>(recv: &mut RecvStream) -> Result<Opti
 /// Send one encoded video frame on its own unidirectional stream. The stream
 /// is returned (finished) so the caller can tell when the viewer has it all:
 /// `stopped()` completes once every byte is acknowledged.
-pub async fn send_frame(conn: &Connection, header: &FrameHeader, data: &[u8]) -> Result<SendStream> {
+///
+/// Then, if `repair` and the connection has room, the frame's recovery
+/// shards go as datagrams (see [`fec`]).
+pub async fn send_frame(conn: &Connection, header: &FrameHeader, data: &[u8], repair: bool) -> Result<SendStream> {
     let mut s = conn.open_uni().await?;
     // Newer frames matter more than older ones when bandwidth is tight.
     s.set_priority(header.seq.min(i32::MAX as u64) as i32).ok();
     let h = om_proto::encode(header)?;
-    s.write_all(&(h.len() as u16).to_le_bytes()).await?;
-    s.write_all(&h).await?;
-    s.write_all(data).await?;
+    let mut bytes = Vec::with_capacity(2 + h.len() + data.len());
+    bytes.extend_from_slice(&(h.len() as u16).to_le_bytes());
+    bytes.extend_from_slice(&h);
+    bytes.extend_from_slice(data);
+    s.write_all(&bytes).await?;
     s.finish()?;
+    if let (true, Some(max)) = (repair, conn.max_datagram_size()) {
+        let dgrams = fec::recovery_datagrams(s.id().index(), &bytes, fec::shard_size(max));
+        let size: usize = dgrams.iter().map(|d| d.len()).sum();
+        // Only while datagrams aren't piling up: repair data that waits
+        // behind a queue is no use, and audio shares the queue.
+        let queued = DATAGRAM_BUFFER.saturating_sub(conn.datagram_send_buffer_space());
+        if queued + size <= DATAGRAM_BUFFER / 4 {
+            for d in dgrams {
+                let _ = conn.send_datagram(bytes::Bytes::from(d));
+            }
+        }
+    }
     Ok(s)
-}
-
-pub async fn recv_frame(mut s: RecvStream) -> Result<(FrameHeader, Vec<u8>)> {
-    let buf = s.read_to_end(MAX_FRAME_BYTES).await?;
-    if buf.len() < 2 {
-        bail!("short frame");
-    }
-    let hlen = u16::from_le_bytes([buf[0], buf[1]]) as usize;
-    if buf.len() < 2 + hlen {
-        bail!("truncated frame header");
-    }
-    let header: FrameHeader = om_proto::decode(&buf[2..2 + hlen])?;
-    Ok((header, buf[2 + hlen..].to_vec()))
 }

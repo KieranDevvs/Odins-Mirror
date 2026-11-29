@@ -84,7 +84,18 @@ struct Stats {
     decode_sum_us: AtomicU64,
     /// Last 5 s average capture-to-display latency, for the overlay (0 = unknown).
     latency_avg_us: AtomicU64,
+    /// Frames rebuilt from repair data instead of waiting for lost packets,
+    /// and frames held up on the way (see `HITCH_US`), since the start; and
+    /// both over the last 5 s, for the overlay.
+    repaired: AtomicU64,
+    hitches: AtomicU64,
+    repaired_5s: AtomicU64,
+    hitches_5s: AtomicU64,
 }
+
+/// A frame arriving this much later than its spacing when captured was held
+/// up on the way (a resend, a queue): a hitch you'd see.
+const HITCH_US: i64 = 40_000;
 
 pub fn run(args: ConnectArgs) -> Result<()> {
     let show_overlay = args.show_overlay;
@@ -481,22 +492,44 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
     let audio_tx = spawn_audio(net.audio_ctl.clone())?;
 
     // Frames arrive on one uni stream each. Read them concurrently, but hand
-    // them to the decoder strictly in stream order.
-    let (order_tx, mut order_rx) = mpsc::channel::<tokio::task::JoinHandle<Result<(u32, u64, Vec<u8>)>>>(64);
+    // them to the decoder strictly in stream order. Each can be rebuilt from
+    // repair datagrams as soon as enough has arrived (see `om_net::fec`).
+    let fec = om_net::fec::FecInbox::new();
+    let (order_tx, mut order_rx) = mpsc::channel::<tokio::task::JoinHandle<Result<(u32, u64, Vec<u8>, bool)>>>(64);
     let video_conn = conn.clone();
-    tokio::spawn(async move {
-        while let Ok(stream) = video_conn.accept_uni().await {
-            let h = tokio::spawn(async move { om_net::recv_frame(stream).await.map(|(h, d)| (h.stream_id, h.capture_us, d)) });
-            if order_tx.send(h).await.is_err() {
-                break;
+    {
+        let fec = fec.clone();
+        tokio::spawn(async move {
+            while let Ok(stream) = video_conn.accept_uni().await {
+                let fec = fec.clone();
+                let h = tokio::spawn(async move {
+                    om_net::fec::recv_frame(stream, fec).await.map(|(h, d, repaired)| (h.stream_id, h.capture_us, d, repaired))
+                });
+                if order_tx.send(h).await.is_err() {
+                    break;
+                }
             }
-        }
-    });
+        });
+    }
     {
         let (dec_tx, stats) = (dec_tx.clone(), net.stats.clone());
         tokio::spawn(async move {
+            // Frames that arrived much further apart than they were captured
+            // were held up on the way: a hitch you'd see.
+            let mut last: Option<(u64, Instant)> = None;
             while let Some(h) = order_rx.recv().await {
-                if let Ok(Ok((stream_id, capture_us, data))) = h.await {
+                if let Ok(Ok((stream_id, capture_us, data, repaired))) = h.await {
+                    let now = Instant::now();
+                    if let Some((cap, at)) = last {
+                        let late = now.duration_since(at).as_micros() as i64 - capture_us.saturating_sub(cap) as i64;
+                        if late > HITCH_US {
+                            stats.hitches.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    last = Some((capture_us, now));
+                    if repaired {
+                        stats.repaired.fetch_add(1, Ordering::Relaxed);
+                    }
                     stats.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
                     if dec_tx.send(DecodeMsg::Frame { stream_id, capture_us, data }).is_err() {
                         break;
@@ -506,12 +539,17 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
         });
     }
 
-    // Audio datagrams.
+    // Datagrams: audio, and repair data for video.
     let audio_conn = conn.clone();
     tokio::spawn(async move {
         while let Ok(d) = audio_conn.read_datagram().await {
-            if audio_tx.send(d.to_vec()).is_err() {
-                break;
+            match d.first() {
+                Some(&om_proto::DATAGRAM_FEC) => fec.add(&d),
+                _ => {
+                    if audio_tx.send(d.to_vec()).is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
@@ -522,7 +560,7 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
         let (tx, ping_sent, stats) = (net.tx.clone(), ping_sent.clone(), net.stats.clone());
         tokio::spawn(async move {
             let mut nonce = 0;
-            let (mut frames0, mut bytes0) = (0u64, 0u64);
+            let (mut frames0, mut bytes0, mut repaired0, mut hitches0) = (0u64, 0u64, 0u64, 0u64);
             loop {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 nonce += 1;
@@ -536,15 +574,20 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
                     let frames = (f - frames0).max(1);
                     let avg = if n > 0 { lat / n } else { 0 };
                     stats.latency_avg_us.store(avg, Ordering::Relaxed);
+                    let (rep, hit) = (stats.repaired.load(Ordering::Relaxed), stats.hitches.load(Ordering::Relaxed));
+                    stats.repaired_5s.store(rep - repaired0, Ordering::Relaxed);
+                    stats.hitches_5s.store(hit - hitches0, Ordering::Relaxed);
                     tracing::info!(
-                        "client: video {:.1} fps, {:.1} Mbit/s, round trip {} ms, capture to display {:.1} ms, decode {:.1} ms",
+                        "client: video {:.1} fps, {:.1} Mbit/s, round trip {} ms, capture to display {:.1} ms, decode {:.1} ms, {} frames rebuilt from repair data, {} hitches",
                         (f - frames0) as f64 / 5.0,
                         (b - bytes0) as f64 * 8.0 / 5.0 / 1e6,
                         stats.rtt_us.load(Ordering::Relaxed) / 1000,
                         avg as f64 / 1000.0,
-                        dec as f64 / frames as f64 / 1000.0
+                        dec as f64 / frames as f64 / 1000.0,
+                        rep - repaired0,
+                        hit - hitches0
                     );
-                    (frames0, bytes0) = (f, b);
+                    (frames0, bytes0, repaired0, hitches0) = (f, b, rep, hit);
                 }
                 *ping_sent.lock().unwrap() = (nonce, Instant::now());
                 if tx.send(ClientMsg::Ping { nonce }).is_err() {
@@ -1055,6 +1098,8 @@ impl App {
             mbps: self.rates.mbps,
             rtt_ms: (rtt > 0).then(|| rtt as f32 / 1000.0),
             latency_ms: Some(self.stats.latency_avg_us.load(Ordering::Relaxed)).filter(|l| *l > 0).map(|l| l as f32 / 1000.0),
+            repaired: self.stats.repaired_5s.load(Ordering::Relaxed) as u32,
+            hitches: self.stats.hitches_5s.load(Ordering::Relaxed) as u32,
             mouse: self.input_stats.map(|(d, stalls, worst)| overlay::MouseView {
                 delay_ms: (d > 0).then(|| d as f32 / 1000.0),
                 stalls,

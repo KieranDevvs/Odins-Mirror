@@ -19,8 +19,10 @@ use om_net::quinn::SendStream;
 
 /// Lowest bitrate we'll go to; below this the picture isn't worth watching.
 pub const MIN_KBPS: u32 = 1500;
-/// Queueing delay tolerated on top of the connection's normal ACK time.
-pub const SLACK: Duration = Duration::from_millis(120);
+/// Queueing delay tolerated on top of the connection's normal ACK time. (Was
+/// 120 ms; with lost packets repaired from recovery data, late frames are
+/// rarer, so queueing is caught sooner, before it shows as lag.)
+pub const SLACK: Duration = Duration::from_millis(80);
 /// How far back the normal ACK time is remembered.
 const BASELINE_WINDOW: Duration = Duration::from_secs(10);
 
@@ -40,7 +42,13 @@ impl InFlight {
         let me = self.clone();
         let stopped = stream.stopped();
         tokio::spawn(async move {
-            let acked = matches!(stopped.await, Ok(None));
+            // Stopped as REPAIRED: the viewer rebuilt it from repair data and
+            // has it all, which counts as delivered.
+            let acked = match stopped.await {
+                Ok(None) => true,
+                Ok(Some(code)) => code.into_inner() == om_net::fec::REPAIRED as u64,
+                Err(_) => false,
+            };
             me.pending.lock().unwrap().remove(&seq);
             if acked {
                 let now = Instant::now();
