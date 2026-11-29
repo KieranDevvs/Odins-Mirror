@@ -800,15 +800,31 @@ mod imp {
     /// (normal, or the secure one for UAC prompts and the lock screen).
     struct Follower {
         current: Option<(windows::Win32::System::StationsAndDesktops::HDESK, String)>,
+        /// When the input desktop was last looked up.
+        checked: Option<Instant>,
     }
 
+    /// How long a desktop lookup is trusted for input. Mouse updates come up
+    /// to a thousand times a second; looking the desktop up for each one cost
+    /// three system calls apiece. A failed injection looks again at once.
+    const DESKTOP_RECHECK: Duration = Duration::from_millis(100);
+
     impl Follower {
+        /// [`follow`](Self::follow), but trusting a recent lookup.
+        fn follow_recent(&mut self) -> Result<String> {
+            match (&self.current, self.checked) {
+                (Some((_, name)), Some(at)) if at.elapsed() < DESKTOP_RECHECK => Ok(name.clone()),
+                _ => self.follow(),
+            }
+        }
+
         /// Returns the input desktop's name ("Default", "Winlogon", ...).
         fn follow(&mut self) -> Result<String> {
             use windows::Win32::System::StationsAndDesktops::{
                 CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, SetThreadDesktop, DESKTOP_ACCESS_FLAGS,
                 DESKTOP_CONTROL_FLAGS, UOI_NAME,
             };
+            self.checked = Some(Instant::now());
             unsafe {
                 let h = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_ACCESS_FLAGS(0x1000_0000)).context("OpenInputDesktop")?;
                 let mut buf = [0u16; 128];
@@ -857,7 +873,7 @@ mod imp {
     }
 
     fn agent_conn(mut f: File) {
-        let mut desk = Follower { current: None };
+        let mut desk = Follower { current: None, checked: None };
         let mut injector = None;
         let mut capture: Option<(String, i32, i32, Box<dyn om_video::Capturer>)> = None;
         loop {
@@ -867,7 +883,7 @@ mod imp {
             };
             match msg {
                 ToAgent::Inject { events, map, allow_secure } => {
-                    let Ok(name) = desk.follow() else { continue };
+                    let Ok(name) = desk.follow_recent() else { continue };
                     if !name.eq_ignore_ascii_case("Default") && !allow_secure {
                         continue;
                     }
@@ -877,7 +893,17 @@ mod imp {
                     let map = map_from_wire(map);
                     if let Some(inj) = injector.as_mut() {
                         for ev in &events {
-                            if let Err(e) = inj.inject(ev, &map) {
+                            if inj.inject(ev, &map).is_ok() {
+                                continue;
+                            }
+                            // The input desktop may have just changed (a UAC
+                            // prompt, the lock screen): look again and retry.
+                            let again = match desk.follow() {
+                                Ok(n) if n.eq_ignore_ascii_case("Default") || allow_secure => inj.inject(ev, &map),
+                                Ok(_) => continue,
+                                Err(e) => Err(e),
+                            };
+                            if let Err(e) = again {
                                 tracing::debug!("agent inject {ev:?}: {e:#}");
                             }
                         }

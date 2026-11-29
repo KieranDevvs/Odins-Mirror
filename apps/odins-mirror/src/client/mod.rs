@@ -3,6 +3,7 @@
 
 mod syskeys;
 mod overlay;
+mod pointer;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
@@ -30,6 +31,8 @@ enum UiEvent {
     Audio(bool),
     Frame,
     Lock(bool),
+    /// How our mouse is reaching the host.
+    InputStats { delay_us: u32, stalls: u32, worst_stall_ms: u32 },
     /// What the host lets us do beyond ordinary input.
     Access { system_keys: bool, ctrl_alt_del: bool },
     /// Files offered by the host changed (or are being saved).
@@ -94,17 +97,33 @@ pub fn run(args: ConnectArgs) -> Result<()> {
     if send_system_keys {
         syskeys::start(net_tx.clone());
     }
+    // Mouse updates are stamped with the host's clock (once the pings have
+    // lined the clocks up), so the host can tell how long they took.
+    let pointer = {
+        let stats = stats.clone();
+        pointer::PointerOut::new(move || {
+            if stats.best_rtt_us.load(Ordering::Relaxed) == 0 {
+                return 0;
+            }
+            (clock_us() as i64 + stats.clock_offset_us.load(Ordering::Relaxed)).max(1) as u64
+        })
+    };
+    // Game mode's relative mouse: straight from the device on a thread of
+    // its own where we can (never waiting on the window drawing a frame).
+    let relative = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let raw_mouse = start_raw_mouse(&pointer, &relative);
 
     {
         let (slot, stats, audio_ctl, net_tx, recycled) = (slot.clone(), stats.clone(), audio_ctl.clone(), net_tx.clone(), recycled.clone());
-        let (gpu_frames, transfers) = (gpu_frames.clone(), transfers.clone());
+        let (gpu_frames, transfers, pointer) = (gpu_frames.clone(), transfers.clone(), pointer.clone());
         std::thread::Builder::new().name("om-net".into()).spawn(move || {
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-            let net = Net { proxy: proxy.clone(), slot, stats, audio_ctl, tx: net_tx, recycled, gpu_frames, transfers };
+            let net = Net { proxy: proxy.clone(), slot, stats, audio_ctl, tx: net_tx, recycled, gpu_frames, transfers, pointer: pointer.clone() };
             let reason = match rt.block_on(network(args, net, net_rx)) {
                 Ok(()) => "host closed the connection".to_string(),
                 Err(e) => format!("{e:#}"),
             };
+            pointer.close();
             let _ = proxy.send_event(UiEvent::Closed(reason));
             rt.shutdown_timeout(Duration::from_millis(200));
         })?;
@@ -139,6 +158,10 @@ pub fn run(args: ConnectArgs) -> Result<()> {
         modifiers: ModifiersState::empty(),
         exit_reason: None,
         transfers,
+        pointer,
+        relative,
+        raw_mouse,
+        input_stats: None,
     };
     event_loop.run_app(&mut app)?;
     let reason = app.exit_reason.unwrap_or_else(|| "closed".into());
@@ -150,6 +173,33 @@ pub fn run(args: ConnectArgs) -> Result<()> {
         eprintln!("disconnected: {reason}");
     }
     Ok(())
+}
+
+/// Windows: read the mouse with Raw Input on its own thread, feeding game
+/// mode's relative motion straight to the pointer sender. Elsewhere (or if
+/// that fails) winit's device events do it, on the window's thread.
+fn start_raw_mouse(pointer: &Arc<pointer::PointerOut>, relative: &Arc<std::sync::atomic::AtomicBool>) -> bool {
+    #[cfg(windows)]
+    {
+        use om_input::raw_input::{self, Devices, RawEvent};
+        let (pointer, relative) = (pointer.clone(), relative.clone());
+        let r = raw_input::spawn(
+            Devices { mouse: true, keyboard: false },
+            Box::new(move |ev, _injected| {
+                if let RawEvent::Motion { dx, dy, absolute: false } = ev {
+                    if relative.load(Ordering::Relaxed) {
+                        pointer.add_rel(dx as f64, dy as f64);
+                    }
+                }
+            }),
+        );
+        match r {
+            Ok(_) => return true,
+            Err(e) => tracing::warn!("raw mouse input unavailable ({e:#}); game mode reads the mouse on the window's thread"),
+        }
+    }
+    let _ = (pointer, relative);
+    false
 }
 
 /// Turn the errors an incompatible (older) host produces into a readable reason.
@@ -181,6 +231,7 @@ struct Net {
     audio_ctl: Arc<Mutex<Option<PlayerControls>>>,
     tx: mpsc::UnboundedSender<ClientMsg>,
     transfers: Arc<crate::transfers::Transfers>,
+    pointer: Arc<pointer::PointerOut>,
 }
 
 /// Direct: by address. The person at the host is asked whether to let us in.
@@ -377,6 +428,9 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
         }
     }
 
+    // Mouse movement: datagrams, from the pointer's own thread.
+    net.pointer.start(conn.clone());
+
     // Control writer.
     tokio::spawn(async move {
         while let Some(msg) = net_rx.recv().await {
@@ -508,6 +562,11 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
             HostMsg::InputLock { locked } => {
                 let _ = net.proxy.send_event(UiEvent::Lock(locked));
             }
+            HostMsg::InputStats { delay_us, stalls, worst_stall_ms } => {
+                tracing::info!("client: mouse reaches the host in {:.1} ms; {stalls} hold-ups, worst {worst_stall_ms} ms", delay_us as f64 / 1000.0);
+                let _ = net.proxy.send_event(UiEvent::InputStats { delay_us, stalls, worst_stall_ms });
+            }
+            HostMsg::CursorShape(_) | HostMsg::Cursor { .. } => {}
             HostMsg::Access { system_keys, ctrl_alt_del } => {
                 let _ = net.proxy.send_event(UiEvent::Access { system_keys, ctrl_alt_del });
             }
@@ -737,13 +796,25 @@ struct App {
     exit_reason: Option<String>,
     /// Files the host copied, shown as cards in a corner (overlay or not).
     transfers: Arc<crate::transfers::Transfers>,
+    /// Sends the mouse's position to the host.
+    pointer: Arc<pointer::PointerOut>,
+    /// Game mode is on and the window focused: the raw mouse thread sends
+    /// relative motion.
+    relative: Arc<std::sync::atomic::AtomicBool>,
+    /// That thread is running (else winit's device events stand in for it).
+    raw_mouse: bool,
+    /// The host's last report on our mouse.
+    input_stats: Option<(u32, u32, u32)>,
 }
 
 const OVERLAY_TICK: Duration = Duration::from_millis(250);
 
 impl App {
+    /// A key, click or wheel turn. In desktop mode clicks and wheel turns
+    /// carry where the mouse is, so they land exactly there.
     fn send(&self, ev: InputEvent) {
-        let _ = self.net.send(ClientMsg::Input(ev));
+        let pointer = (ev.is_mouse() && !self.game_mode).then(|| self.pointer.ordered());
+        let _ = self.net.send(ClientMsg::Input { ev, pointer });
     }
 
     /// Ask the host to press Ctrl+Alt+Del (it can't be captured locally).
@@ -786,6 +857,7 @@ impl App {
     fn set_game_mode(&mut self, on: bool) {
         let Some(w) = self.window.clone() else { return };
         self.game_mode = on;
+        self.relative.store(on, Ordering::Relaxed);
         if on {
             self.set_overlay(false);
             let _ = w.set_cursor_grab(CursorGrabMode::Locked).or_else(|_| w.set_cursor_grab(CursorGrabMode::Confined));
@@ -847,6 +919,11 @@ impl App {
             mbps: self.rates.mbps,
             rtt_ms: (rtt > 0).then(|| rtt as f32 / 1000.0),
             latency_ms: Some(self.stats.latency_avg_us.load(Ordering::Relaxed)).filter(|l| *l > 0).map(|l| l as f32 / 1000.0),
+            mouse: self.input_stats.map(|(d, stalls, worst)| overlay::MouseView {
+                delay_ms: (d > 0).then(|| d as f32 / 1000.0),
+                stalls,
+                worst_stall_ms: worst,
+            }),
             audio,
             game_mode: self.game_mode,
             tearing: self.renderer.as_ref().filter(|r| r.tearing_supported()).map(|r| r.tearing()),
@@ -1054,6 +1131,10 @@ impl ApplicationHandler<UiEvent> for App {
                 self.overlay_dirty = true;
                 self.update_title();
             }
+            UiEvent::InputStats { delay_us, stalls, worst_stall_ms } => {
+                self.input_stats = Some((delay_us, stalls, worst_stall_ms));
+                self.overlay_dirty = true;
+            }
             UiEvent::Closed(reason) => {
                 self.exit_reason = Some(reason);
                 el.exit();
@@ -1135,7 +1216,7 @@ impl ApplicationHandler<UiEvent> for App {
                     let x = ((position.x - ox) / dw) as f32;
                     let y = ((position.y - oy) / dh) as f32;
                     if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
-                        self.send(InputEvent::MouseMoveAbs { x, y });
+                        self.pointer.set_abs(x, y);
                     }
                 }
             }
@@ -1172,8 +1253,9 @@ impl ApplicationHandler<UiEvent> for App {
     }
 
     fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
-        if let (true, DeviceEvent::MouseMotion { delta: (dx, dy) }) = (self.game_mode, event) {
-            self.send(InputEvent::MouseMoveRel { dx: dx.round() as i32, dy: dy.round() as i32 });
+        // Only where the raw mouse thread isn't doing this already.
+        if let (true, false, DeviceEvent::MouseMotion { delta: (dx, dy) }) = (self.game_mode, self.raw_mouse, event) {
+            self.pointer.add_rel(dx, dy);
         }
     }
 }

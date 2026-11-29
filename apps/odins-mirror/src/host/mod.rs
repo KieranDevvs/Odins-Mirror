@@ -7,6 +7,7 @@
 
 mod border;
 mod congestion;
+mod input;
 pub mod config;
 pub mod presence;
 pub mod upnp;
@@ -22,9 +23,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use om_audio::CaptureControl;
-use om_input::{ArbiterConfig, Decision, HostActivity, InputArbiter, ScreenMap};
+use input::{input_loop, InputCmd};
+use om_input::{ArbiterConfig, ScreenMap};
 use om_net::quinn::{Connection, Endpoint};
-use om_proto::{Auth, ClientMsg, HostMsg, InputEvent, PROTOCOL_VERSION};
+use om_proto::{Auth, ClientMsg, HostMsg, PROTOCOL_VERSION};
 use om_video::{CaptureKind, EncoderKind, EncoderSettings};
 use tokio::sync::{broadcast, mpsc, watch};
 
@@ -46,12 +48,6 @@ pub struct ClientInfo {
     kick: Arc<tokio::sync::Notify>,
 }
 
-enum InputCmd {
-    Remote(InputEvent, ScreenMap),
-    Host(HostActivity),
-    ClientGone,
-    Config(ArbiterConfig),
-}
 
 pub struct HostState {
     pub fingerprint: String,
@@ -746,7 +742,7 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
     let _ = ctl_tx.send(clip_access_msg(*clip_tx.borrow()));
     let mut keys = om_input::shortcuts::SystemKeyFilter::default();
 
-    let mut session = Session { id, conn: conn.clone(), ctl: ctl_tx.clone(), video: None, pipeline: None };
+    let mut session = Session { id, conn: conn.clone(), ctl: ctl_tx.clone(), video: None, pipeline: None, map: watch::channel(None).0 };
     let initial = state.pipelines().default_monitor();
     let kick = Arc::new(tokio::sync::Notify::new());
     state.clients.lock().unwrap().push(ClientInfo {
@@ -764,6 +760,7 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
         let audio_task = spawn_audio_forwarder(&state, &conn, &ctl_tx);
         let lock_task = spawn_lock_forwarder(&state, &ctl_tx);
         let clip_tasks = state.clipboard.as_ref().map(|cb| spawn_clipboard(cb, &conn, &ctl_tx, clip_policy_rx.clone()));
+        let pointer_task = spawn_pointer_reader(&state, &conn, &ctl_tx, id, session.map.subscribe());
         // Read control messages on their own task: a partially read message
         // must never be cancelled by the select! below.
         let (msg_tx, mut msgs) = mpsc::unbounded_channel::<Result<ClientMsg>>();
@@ -789,14 +786,16 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
                     m = msgs.recv() => {
                         let Some(msg) = m else { break };
                         match msg? {
-                            ClientMsg::Input(ev) => {
+                            ClientMsg::Input { ev, pointer } => {
                                 // System shortcuts only if the host allows them
                                 // (the viewer only sends them then, but check).
-                                if !keys.allow(&ev, !access::get().system_keys) {
+                                // (Never an ordered mouse event: later mouse
+                                // updates would wait for it.)
+                                if pointer.is_none() && !keys.allow(&ev, !access::get().system_keys) {
                                     continue;
                                 }
                                 if let Some(p) = &session.pipeline {
-                                    let _ = state.input.send(InputCmd::Remote(ev, p.map));
+                                    let _ = state.input.send(InputCmd::Remote { client: id, ev, pointer, map: p.map });
                                 }
                             }
                             ClientMsg::RequestKeyframe => {
@@ -885,6 +884,7 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
         }
         .await;
         reader.abort();
+        pointer_task.abort();
         audio_task.abort();
         lock_task.abort();
         for t in clip_tasks.into_iter().flatten() {
@@ -894,7 +894,7 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
     }
     .await;
 
-    let _ = state.input.send(InputCmd::ClientGone);
+    let _ = state.input.send(InputCmd::ClientGone(id));
     if let Some(v) = session.video.take() {
         v.abort();
     }
@@ -921,6 +921,8 @@ struct Session {
     ctl: mpsc::UnboundedSender<HostMsg>,
     video: Option<tokio::task::JoinHandle<()>>,
     pipeline: Option<Arc<Pipeline>>,
+    /// Where the monitor this viewer watches is, for its mouse updates.
+    map: watch::Sender<Option<ScreenMap>>,
 }
 
 impl Session {
@@ -944,6 +946,7 @@ impl Session {
             fps: p.fps,
         });
         self.video = Some(spawn_video_forwarder(self.conn.clone(), rx, p.clone(), self.id));
+        self.map.send_replace(Some(p.map));
         self.pipeline = Some(p);
         if let Some(c) = state.clients.lock().unwrap().iter_mut().find(|c| c.id == self.id) {
             c.monitor = index;
@@ -1094,6 +1097,33 @@ fn spawn_clipboard(
     [serve, forward]
 }
 
+/// The viewer's mouse updates (datagrams) to the input thread, and reports
+/// on how they're arriving back to the viewer.
+fn spawn_pointer_reader(
+    state: &Arc<HostState>,
+    conn: &Connection,
+    ctl: &mpsc::UnboundedSender<HostMsg>,
+    client: u64,
+    map: watch::Receiver<Option<ScreenMap>>,
+) -> tokio::task::JoinHandle<()> {
+    let (input, conn, ctl) = (state.input.clone(), conn.clone(), ctl.clone());
+    tokio::spawn(async move {
+        let mut arrival = input::Arrival::default();
+        while let Ok(d) = conn.read_datagram().await {
+            let Some(p) = om_proto::parse_pointer_datagram(&d) else { continue };
+            arrival.add(&p, video::clock_us());
+            if let Some(map) = *map.borrow() {
+                if input.send(InputCmd::Pointer { client, p, map }).is_err() {
+                    break;
+                }
+            }
+            if let Some(report) = arrival.report(Instant::now()) {
+                let _ = ctl.send(report);
+            }
+        }
+    })
+}
+
 fn spawn_lock_forwarder(state: &Arc<HostState>, ctl: &mpsc::UnboundedSender<HostMsg>) -> tokio::task::JoinHandle<()> {
     let mut lock = state.lock.clone();
     let ctl = ctl.clone();
@@ -1106,72 +1136,6 @@ fn spawn_lock_forwarder(state: &Arc<HostState>, ctl: &mpsc::UnboundedSender<Host
             }
         }
     })
-}
-
-// ---------------------------------------------------------------- input
-
-fn input_loop(cfg: ArbiterConfig, rx: std_mpsc::Receiver<InputCmd>, lock_tx: watch::Sender<bool>) {
-    let mut injector = match om_input::create_injector() {
-        Ok(i) => Some(i),
-        Err(e) => {
-            tracing::error!("input injection unavailable, clients will be view-only: {e:#}");
-            None
-        }
-    };
-    // Releases are sent to the monitor the last remote event targeted.
-    let mut last_map: Option<ScreenMap> = None;
-    let mut inject = |ev: &InputEvent, map: Option<&ScreenMap>| {
-        let Some(map) = map else { return };
-        // Admin windows and the secure desktop are only reachable through the
-        // system helper (running as SYSTEM); everything else, or without it,
-        // is injected from here.
-        let a = access::get();
-        let secure = a.secure_desktop && access::secure_active();
-        if (a.admin_windows || secure) && crate::helper::inject(std::slice::from_ref(ev), map, a.secure_desktop) {
-            return;
-        }
-        if let Some(inj) = injector.as_mut() {
-            if let Err(e) = inj.inject(ev, map) {
-                tracing::debug!("inject {ev:?}: {e:#}");
-            }
-        }
-    };
-    let mut arbiter = InputArbiter::new(cfg);
-    loop {
-        let cmd = rx.recv_timeout(Duration::from_millis(20));
-        let now = Instant::now();
-        let mut changes = vec![arbiter.tick(now)];
-        match cmd {
-            Ok(InputCmd::Host(act)) => changes.push(arbiter.on_host_activity(act, now)),
-            Ok(InputCmd::Remote(ev, map)) => {
-                last_map = Some(map);
-                if arbiter.filter_remote(&ev) == Decision::Inject {
-                    inject(&ev, Some(&map));
-                }
-            }
-            Ok(InputCmd::ClientGone) => {
-                for ev in arbiter.release_all() {
-                    inject(&ev, last_map.as_ref());
-                }
-            }
-            Ok(InputCmd::Config(cfg)) => {
-                tracing::info!("input settings: cooldown {:?}, block keyboard {}", cfg.cooldown, cfg.block_keyboard);
-                arbiter.set_config(cfg);
-            }
-            Err(std_mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std_mpsc::RecvTimeoutError::Disconnected) => return,
-        }
-        for ch in changes.into_iter().flatten() {
-            for ev in &ch.release {
-                inject(ev, last_map.as_ref());
-            }
-            tracing::info!(
-                "{}",
-                if ch.locked { "host is using the mouse: remote mouse blocked" } else { "host idle: remote mouse resumed" }
-            );
-            let _ = lock_tx.send(ch.locked);
-        }
-    }
 }
 
 // ---------------------------------------------------------------- misc

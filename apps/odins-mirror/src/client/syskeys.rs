@@ -79,7 +79,7 @@ mod imp {
 
     fn send(hid: u16, pressed: bool) {
         if let Some(tx) = TX.get() {
-            let _ = tx.send(ClientMsg::Input(InputEvent::Key { key: HidKey(hid), pressed }));
+            let _ = tx.send(ClientMsg::Input { ev: InputEvent::Key { key: HidKey(hid), pressed }, pointer: None });
         }
     }
 

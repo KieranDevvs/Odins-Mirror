@@ -2,11 +2,12 @@
 //!
 //! | OS      | Host monitor (physical input)            | Injection                         |
 //! |---------|------------------------------------------|-----------------------------------|
-//! | Windows | WH_MOUSE_LL / WH_KEYBOARD_LL hooks       | SendInput                         |
+//! | Windows | Raw Input (hooks as a fallback)          | SendInput                         |
 //! | macOS   | CGEventTap (listen-only)                 | CGEventPost                       |
 //! | Linux   | evdev (/dev/input/event*, X11 + Wayland) | uinput virtual devices            |
 //!
-//! Our own injected events are tagged with [`crate::INJECTED_MARKER`] (Windows
+//! Our own injected events have no device in Raw Input and are tagged with
+//! [`crate::INJECTED_MARKER`] (Windows
 //! dwExtraInfo, macOS event user-data field) or come from a uinput device with
 //! a known name (Linux), so the monitor never mistakes them for the host user.
 
@@ -19,6 +20,9 @@ use crate::{HostActivity, Rect};
 mod windows;
 #[cfg(windows)]
 use self::windows as imp;
+/// Windows Raw Input on its own thread (see [`windows::raw`]).
+#[cfg(windows)]
+pub use self::windows::raw as raw_input;
 
 #[cfg(target_os = "macos")]
 mod macos;

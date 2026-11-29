@@ -264,8 +264,11 @@ pub const CLOSE_INCOMPATIBLE: u32 = 2;
 
 pub async fn write_msg<T: Serialize>(send: &mut SendStream, msg: &T) -> Result<()> {
     let body = om_proto::encode(msg)?;
-    send.write_all(&(body.len() as u32).to_le_bytes()).await?;
-    send.write_all(&body).await?;
+    // One write, so the length and the message go out in the same packet.
+    let mut buf = Vec::with_capacity(4 + body.len());
+    buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&body);
+    send.write_all(&buf).await?;
     Ok(())
 }
 

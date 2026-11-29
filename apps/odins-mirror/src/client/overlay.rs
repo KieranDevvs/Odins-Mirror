@@ -15,6 +15,8 @@ pub struct View<'a> {
     pub rtt_ms: Option<f32>,
     /// Capture on the host to display here (5 s average).
     pub latency_ms: Option<f32>,
+    /// The host's last report on this viewer's mouse.
+    pub mouse: Option<MouseView>,
     pub audio: AudioView,
     pub game_mode: bool,
     /// None: this display can't tear (no Immediate presentation).
@@ -23,6 +25,14 @@ pub struct View<'a> {
     /// The host takes Ctrl+Alt+Del from this viewer.
     pub ctrl_alt_del: bool,
     pub logo: Option<egui::TextureId>,
+}
+
+pub struct MouseView {
+    /// Viewer to host, one way.
+    pub delay_ms: Option<f32>,
+    /// Updates held up on the way in the last couple of seconds, and the worst.
+    pub stalls: u32,
+    pub worst_stall_ms: u32,
 }
 
 pub enum AudioView {
@@ -91,6 +101,18 @@ pub fn show(ctx: &egui::Context, v: &View) -> Vec<Action> {
                         pill(ui, &format!("{l:.0} ms latency"), if l < 40.0 { GOOD } else { WARN });
                     }
                 });
+                if let Some(m) = &v.mouse {
+                    ui.horizontal(|ui| {
+                        if let Some(d) = m.delay_ms {
+                            pill(ui, &format!("mouse {d:.0} ms to host"), if d < 25.0 { GOOD } else { WARN });
+                        }
+                        let (txt, colour) = match m.stalls {
+                            0 => ("mouse steady".to_string(), GOOD),
+                            n => (format!("{n} mouse hold-ups, worst {} ms", m.worst_stall_ms), WARN),
+                        };
+                        pill(ui, &txt, colour);
+                    });
+                }
                 // Always one line, so nothing below jumps when the host takes the mouse.
                 if v.host_locked {
                     ui.colored_label(WARN, "The host is using their mouse; yours is paused.");

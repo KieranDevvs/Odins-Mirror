@@ -26,6 +26,9 @@
 - **Your mouse always wins.** While the person at the shared computer moves, clicks or scrolls their own mouse,
   viewers' mouse input is paused, until they've been still for a moment (500 ms by default). Buttons a viewer
   was holding are released, so nothing gets stuck.
+- **A mouse that holds up over the internet.** Movement travels as running totals in datagrams, so a lost packet
+  never freezes the mouse and then makes it jump; game mode reads the mouse straight from the device. The
+  overlay shows how long your mouse takes to reach the host and whether anything held it up.
 - **GPU end to end on Windows.** DXGI capture, NVENC/AMF encoding straight from the captured texture, D3D11VA
   decoding shown in place by a DX12 renderer. About 12 ms from the host's screen updating to the viewer
   showing it (1440p, 60 fps, RTX 4080 SUPER).
@@ -77,6 +80,7 @@ their own capture, input and audio backends, but haven't been run on real machin
 - [Install](#install)
 - [Using the app](#using-the-app)
 - [Viewer windows](#viewer-windows)
+- [Mouse over the internet](#mouse-over-the-internet)
 - [Audio](#audio)
 - [Access: shortcuts, admin windows, UAC prompts, lock screen](#access-shortcuts-admin-windows-uac-prompts-lock-screen)
 - [Clipboard](#clipboard)
@@ -160,7 +164,7 @@ Each connection opens its own window and process, so one crashing never affects 
 
 | Shortcut | Does |
 |---|---|
-| **Ctrl+Alt+O** | Overlay: monitor picker, frame rate, bitrate, round trip and latency, volume, game mode, tearing, Ctrl+Alt+Del, disconnect. Drag it by its title bar. |
+| **Ctrl+Alt+O** | Overlay: monitor picker, frame rate, bitrate, round trip and latency, how your mouse is reaching the host, volume, game mode, tearing, Ctrl+Alt+Del, disconnect. Drag it by its title bar. |
 | **Ctrl+Alt+1…9** | Watch that monitor. Each viewer can watch a different one, and stays on it if the host's monitors change. |
 | **Ctrl+Alt+G** | Game mode: captures the cursor and sends relative mouse movement, for first-person games. |
 | **Ctrl+Alt+End** | Ctrl+Alt+Del on the host (if allowed). |
@@ -170,6 +174,33 @@ next screen refresh: the lowest latency, at the cost of a visible seam in fast m
 
 **Copy-protected video** (Netflix, ITVX and other DRM streams played with hardware decoding) shows as a black box
 to viewers, as it does in every screen-capture app: Windows keeps protected video out of all capture paths.
+
+## Mouse over the internet
+
+On a home network almost nothing is lost or delayed, so any way of sending the mouse feels fine. Over the
+internet packets get lost and arrive unevenly, and that is what makes a remote mouse feel heavy, sticky or
+jumpy. Odin's Mirror is built for that:
+
+- **Movement never waits for a lost packet.** The viewer sends where the mouse is as running totals (relative
+  counts in game mode, the position otherwise) in QUIC datagrams, at most once a millisecond. A lost update
+  costs nothing: the next one carries everything, and the host moves by the difference. When the mouse stops,
+  the last update is sent again a few times, so the host always ends up where your mouse did. (Before, every
+  movement went on one ordered stream, and one lost packet held all of the movement behind it until it was
+  resent, a round trip or more, then delivered it at once.)
+- **Clicks land where you clicked.** Clicks and wheel turns go reliably and carry where the mouse was; any
+  movement sent after a click waits on the host until the click has arrived.
+- **Game mode reads the mouse straight from the device** (Windows Raw Input on a thread of its own), so movement
+  goes out the moment it happens instead of when the window next draws a frame.
+- **The host doesn't slow its own mouse down to watch it.** On Windows it tells its user's mouse apart from
+  viewers' with Raw Input rather than a low-level hook, which every mouse event on the host would otherwise
+  pass through. With the system helper, the agent no longer looks up the active desktop for every event.
+- **You can see it.** The overlay (Ctrl+Alt+O) shows how long your mouse movements take to reach the host, and
+  **hold-ups**: movements that arrived 25 ms or more later than their spacing when sent (lost packets, a
+  queue), with the worst one, over the last couple of seconds.
+
+To try a bad connection on purpose, `crates/om-net/examples/throttle.rs` relays a viewer's traffic with a
+bandwidth limit, delay, jitter (`--jitter <ms>`) and random loss (`--loss <percent>`), in both directions
+(`--up <kbit/s>` limits the viewer's upload too).
 
 ## Audio
 
@@ -336,7 +367,7 @@ settings; the scripts use the same variable to find it.
 ## How it works
 
 **Transport.** QUIC (quinn) with TLS 1.3 and a pinned, self-signed host certificate, Cubic congestion control,
-one QUIC stream per video frame and per clipboard fetch, audio in datagrams. Both sides exchange a fixed-layout version frame first, so
+one QUIC stream per video frame and per clipboard fetch, audio and mouse movement in datagrams. Both sides exchange a fixed-layout version frame first, so
 any two versions can tell each other they're incompatible and say which side needs updating.
 
 **Slow connections.** The bitrate setting is a maximum. For each viewer the host tracks which frames have been
@@ -354,7 +385,7 @@ checks this against every GPU encoder present.
 
 | OS | Watching the host's input | Injecting viewers' input | Telling them apart |
 |---|---|---|---|
-| Windows | `WH_MOUSE_LL` / `WH_KEYBOARD_LL` | `SendInput` (or the SYSTEM agent) | `dwExtraInfo` marker |
+| Windows | Raw Input (`WH_MOUSE_LL` / `WH_KEYBOARD_LL` if that fails) | `SendInput` (or the SYSTEM agent) | injected input has no device (`dwExtraInfo` marker for hooks) |
 | macOS | `CGEventTap` (listen-only) | `CGEventPost` | event source user data |
 | Linux | evdev `/dev/input/event*` | uinput virtual devices | skip our own devices |
 
@@ -445,7 +476,8 @@ Working and tested on Windows (over loopback and a throttled link): streaming wi
 bitrate, host mouse priority, game mode, per-app audio, monitor switching, live settings, approvals and the
 corner notification, friends through the identity server, the access settings, the sharing border, the
 tray icon, and the shared clipboard (text, images, files pasted in Explorer or saved from the app). The system helper's SYSTEM
-paths (UAC prompts, lock screen, Ctrl+Alt+Del) need a real install to test.
+paths (UAC prompts, lock screen, Ctrl+Alt+Del) need a real install to test. Mouse movement over datagrams, with
+its overlay figures, is new and has unit tests; it still needs trying over a real internet connection.
 
 Next:
 1. HDR and 10-bit (P010) end to end.

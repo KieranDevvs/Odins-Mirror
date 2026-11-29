@@ -12,6 +12,8 @@ pub mod platform;
 pub mod shortcuts;
 
 pub use arbiter::{ArbiterConfig, Decision, HostActivity, InputArbiter, LockChange};
+#[cfg(windows)]
+pub use platform::raw_input;
 pub use platform::{create_injector, init_process, spawn_host_monitor, Injector, MonitorHandle, ScreenMap};
 
 /// Tag stamped on every event we inject, so the host monitor can tell our own

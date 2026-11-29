@@ -8,16 +8,18 @@
 //!   blocks the next one (no head-of-line blocking between frames);
 //! - one bidirectional QUIC stream per clipboard fetch, opened by either side
 //!   when something the other copied is pasted: a `ClipRequest` up, then a
-//!   `ClipReply` header and the bytes down (see `ClipOffer`).
+//!   `ClipReply` header and the bytes down (see `ClipOffer`);
+//! - QUIC datagrams (unreliable, never held up by a lost packet): audio down,
+//!   the viewer's mouse position up (see `Pointer`).
 
 use serde::{Deserialize, Serialize};
 
 pub mod identity;
 
 /// Wire protocol version. Bump it whenever messages change shape.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 /// Oldest client protocol a host still accepts (raise when dropping support).
-pub const MIN_PROTOCOL_VERSION: u32 = 11;
+pub const MIN_PROTOCOL_VERSION: u32 = 12;
 /// Stable across versions on purpose: version mismatches are reported by the
 /// handshake below, with a readable reason, instead of failing TLS.
 pub const ALPN: &[u8] = b"odins-mirror";
@@ -157,6 +159,57 @@ impl InputEvent {
     }
 }
 
+/// The viewer's mouse, as running totals rather than individual moves: sent
+/// as a datagram whenever it moves, so a lost update costs nothing (the next
+/// one carries everything) and nothing waits for a lost packet to be resent.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct Pointer {
+    /// Goes up with every update; older (reordered) updates are ignored.
+    pub seq: u32,
+    /// Relative motion (game mode) since connecting, in mouse counts.
+    pub rel_x: i64,
+    pub rel_y: i64,
+    /// The latest absolute position, normalised to the streamed monitor.
+    pub abs: Option<(f32, f32)>,
+    /// How many ordered events (`ClientMsg::Input` with a pointer) were sent
+    /// before this update: the host applies it only after those, so a click
+    /// never lands after the motion that followed it.
+    pub after: u32,
+    /// When the viewer sent it, on the host's clock as the viewer estimates
+    /// it (0 = not known yet).
+    pub sent_us: u64,
+}
+
+/// `[DATAGRAM_POINTER][postcard Pointer]`, viewer -> host.
+pub const DATAGRAM_POINTER: u8 = 2;
+
+pub fn pointer_datagram(p: &Pointer) -> Vec<u8> {
+    let mut v = vec![DATAGRAM_POINTER];
+    v.extend_from_slice(&encode(p).unwrap_or_default());
+    v
+}
+
+pub fn parse_pointer_datagram(d: &[u8]) -> Option<Pointer> {
+    match d.split_first() {
+        Some((&DATAGRAM_POINTER, rest)) => decode(rest).ok(),
+        _ => None,
+    }
+}
+
+/// The host's mouse pointer image, sent once per shape before a
+/// `HostMsg::Cursor` names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorShape {
+    /// Same image, same id.
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub hot_x: u32,
+    pub hot_y: u32,
+    /// width * height * 4 bytes, straight (not premultiplied) alpha.
+    pub rgba: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Codec {
     H264,
@@ -260,7 +313,10 @@ pub enum ClipReply {
 pub enum ClientMsg {
     /// First message on the control stream. Travels inside TLS.
     Hello { version: u32, name: String, auth: Auth },
-    Input(InputEvent),
+    /// A click, wheel turn or key. Mouse movement goes in `Pointer` datagrams;
+    /// `pointer` (desktop mode clicks and wheel turns) is where the mouse was,
+    /// applied first, and makes this an ordered event (see `Pointer::after`).
+    Input { ev: InputEvent, pointer: Option<Pointer> },
     /// Decoder lost sync (dropped or corrupt frame); ask for an IDR frame.
     RequestKeyframe,
     Ping { nonce: u64 },
@@ -320,6 +376,22 @@ pub enum HostMsg {
     /// `host_us`: the host's clock (same as `FrameHeader::capture_us`), so the
     /// viewer can line up the clocks and measure capture-to-display latency.
     Pong { nonce: u64, host_us: u64 },
+    /// How this viewer's mouse is arriving, every couple of seconds while it moves.
+    InputStats {
+        /// Average time from the viewer sending a mouse update to the host
+        /// getting it, in microseconds (0 = not known).
+        delay_us: u32,
+        /// Times mouse updates arrived 25+ ms further apart than they were
+        /// sent (held up on the way), and the worst such hold-up.
+        stalls: u32,
+        worst_stall_ms: u32,
+    },
+    /// The host's pointer image (sent before the first `Cursor` that uses it).
+    CursorShape(CursorShape),
+    /// The host's pointer. Hidden means a game (or app) has taken the mouse:
+    /// the viewer switches to relative mouse (game mode). (x, y) is normalised
+    /// to the streamed monitor and may lie outside it.
+    Cursor { visible: bool, shape: u64, x: f32, y: f32 },
     Bye { reason: String },
 }
 
@@ -383,9 +455,18 @@ mod tests {
 
     #[test]
     fn roundtrip_client_msg() {
-        let m = ClientMsg::Input(InputEvent::MouseMoveAbs { x: 0.25, y: 0.75 });
+        let m = ClientMsg::Input { ev: InputEvent::Scroll { dx: 0.0, dy: 1.0 }, pointer: Some(Pointer::default()) };
         let b = encode(&m).unwrap();
         assert_eq!(decode::<ClientMsg>(&b).unwrap(), m);
+    }
+
+    #[test]
+    fn pointer_datagram_roundtrip() {
+        let p = Pointer { seq: 7, rel_x: -12, rel_y: 99_000, abs: Some((0.5, 0.25)), after: 3, sent_us: 1234 };
+        let d = pointer_datagram(&p);
+        assert_eq!(parse_pointer_datagram(&d), Some(p));
+        assert_eq!(parse_pointer_datagram(&audio_datagram(1, &[1])), None);
+        assert!(d.len() < 40, "small enough to send every millisecond");
     }
 
     #[test]
