@@ -7,6 +7,7 @@
 
 mod border;
 mod congestion;
+mod cursor;
 mod input;
 pub mod config;
 pub mod presence;
@@ -81,6 +82,9 @@ pub struct HostState {
     clipboard: Option<Arc<crate::clipboard::Clipboard>>,
     /// Files viewers copied, to save from the app.
     pub transfers: Arc<crate::transfers::Transfers>,
+    /// The mouse pointer, for viewers to draw themselves (None where
+    /// unsupported: it stays in the video then).
+    cursor: Option<Arc<cursor::CursorWatch>>,
 }
 
 /// The clipboard policy for one viewer, from the host's side.
@@ -347,9 +351,11 @@ impl HostService {
             clipboard: crate::clipboard::Clipboard::start(),
             // The app window checks for offers twice a second anyway.
             transfers: crate::transfers::Transfers::new(|| {}),
+            cursor: cursor::spawn(),
         });
 
         rt.spawn(apply_config_changes(state.clone()));
+        rt.spawn(cursor_in_video(state.clone()));
         // Settings given on the command line stay fixed.
         if overrides.video.is_none() {
             rt.spawn(apply_video_changes(state.clone(), video_cfg));
@@ -761,6 +767,7 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
         let lock_task = spawn_lock_forwarder(&state, &ctl_tx);
         let clip_tasks = state.clipboard.as_ref().map(|cb| spawn_clipboard(cb, &conn, &ctl_tx, clip_policy_rx.clone()));
         let pointer_task = spawn_pointer_reader(&state, &conn, &ctl_tx, id, session.map.subscribe());
+        let cursor_task = state.cursor.clone().map(|c| spawn_cursor_forwarder(c, &ctl_tx, session.map.subscribe()));
         // Read control messages on their own task: a partially read message
         // must never be cancelled by the select! below.
         let (msg_tx, mut msgs) = mpsc::unbounded_channel::<Result<ClientMsg>>();
@@ -885,6 +892,9 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
         .await;
         reader.abort();
         pointer_task.abort();
+        if let Some(t) = cursor_task {
+            t.abort();
+        }
         audio_task.abort();
         lock_task.abort();
         for t in clip_tasks.into_iter().flatten() {
@@ -1119,6 +1129,69 @@ fn spawn_pointer_reader(
             }
             if let Some(report) = arrival.report(Instant::now()) {
                 let _ = ctl.send(report);
+            }
+        }
+    })
+}
+
+/// Viewers draw the host's pointer themselves, so the video leaves it out,
+/// except while the host's own user has the mouse: then it's drawn in, so
+/// viewers can watch them.
+async fn cursor_in_video(state: Arc<HostState>) {
+    let mut lock = state.lock.clone();
+    loop {
+        let on = state.cursor.is_none() || *lock.borrow_and_update();
+        om_video::set_cursor_in_video(on);
+        if lock.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Tell one viewer about the host's pointer: its image (each once), whether
+/// it's shown, and where it is relative to the monitor they watch. Position
+/// changes alone go at most every 50 ms; the viewer only needs them when it
+/// leaves game mode.
+fn spawn_cursor_forwarder(
+    cursor: Arc<cursor::CursorWatch>,
+    ctl: &mpsc::UnboundedSender<HostMsg>,
+    map: watch::Receiver<Option<ScreenMap>>,
+) -> tokio::task::JoinHandle<()> {
+    let ctl = ctl.clone();
+    tokio::spawn(async move {
+        let mut now = cursor.now.clone();
+        let mut sent_shapes = std::collections::HashSet::new();
+        let mut last: Option<(cursor::CursorNow, Instant)> = None;
+        loop {
+            let c = *now.borrow_and_update();
+            let Some(m) = *map.borrow() else {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            };
+            let only_moved = last.is_some_and(|(l, _)| l.visible == c.visible && l.shape == c.shape);
+            if let Some((_, at)) = last.filter(|_| only_moved) {
+                let wait = Duration::from_millis(50).saturating_sub(at.elapsed());
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                    continue; // look again: it may have moved on
+                }
+            }
+            if last.is_none_or(|(l, _)| l != c) {
+                if c.shape != 0 && sent_shapes.insert(c.shape) {
+                    if let Some(s) = cursor.shape(c.shape) {
+                        if ctl.send(HostMsg::CursorShape((*s).clone())).is_err() {
+                            return;
+                        }
+                    }
+                }
+                let (x, y) = ((c.x as f64 - m.monitor.x) / m.monitor.w.max(1.0), (c.y as f64 - m.monitor.y) / m.monitor.h.max(1.0));
+                if ctl.send(HostMsg::Cursor { visible: c.visible, shape: c.shape, x: x as f32, y: y as f32 }).is_err() {
+                    return;
+                }
+                last = Some((c, Instant::now()));
+            }
+            if now.changed().await.is_err() {
+                return;
             }
         }
     })

@@ -27,8 +27,10 @@
   viewers' mouse input is paused, until they've been still for a moment (500 ms by default). Buttons a viewer
   was holding are released, so nothing gets stuck.
 - **A mouse that holds up over the internet.** Movement travels as running totals in datagrams, so a lost packet
-  never freezes the mouse and then makes it jump; game mode reads the mouse straight from the device. The
-  overlay shows how long your mouse takes to reach the host and whether anything held it up.
+  never freezes the mouse and then makes it jump; game mode reads the mouse straight from the device. The host's
+  pointer is drawn by the viewer, so it moves the instant your hand does, and game mode switches itself on when
+  a game takes the mouse. The overlay shows how long your mouse takes to reach the host and whether anything
+  held it up.
 - **GPU end to end on Windows.** DXGI capture, NVENC/AMF encoding straight from the captured texture, D3D11VA
   decoding shown in place by a DX12 renderer. About 12 ms from the host's screen updating to the viewer
   showing it (1440p, 60 fps, RTX 4080 SUPER).
@@ -166,7 +168,7 @@ Each connection opens its own window and process, so one crashing never affects 
 |---|---|
 | **Ctrl+Alt+O** | Overlay: monitor picker, frame rate, bitrate, round trip and latency, how your mouse is reaching the host, volume, game mode, tearing, Ctrl+Alt+Del, disconnect. Drag it by its title bar. |
 | **Ctrl+Alt+1…9** | Watch that monitor. Each viewer can watch a different one, and stays on it if the host's monitors change. |
-| **Ctrl+Alt+G** | Game mode: captures the cursor and sends relative mouse movement, for first-person games. |
+| **Ctrl+Alt+G** | Game mode: captures the cursor and sends relative mouse movement, for first-person games. It switches on by itself when a game on the host takes the mouse, and off when the game shows its pointer again; Ctrl+Alt+G turns it off (or on) yourself. |
 | **Ctrl+Alt+End** | Ctrl+Alt+Del on the host (if allowed). |
 
 **Allow tearing** (Settings › Viewer, or the overlay) shows each frame the moment it arrives instead of at the
@@ -187,6 +189,16 @@ jumpy. Odin's Mirror is built for that:
   the last update is sent again a few times, so the host always ends up where your mouse did. (Before, every
   movement went on one ordered stream, and one lost packet held all of the movement behind it until it was
   resent, a round trip or more, then delivered it at once.)
+- **The pointer is drawn on your side** (Windows hosts). A pointer drawn into the video trails your hand by the
+  whole round trip: to the host, captured, encoded, back, decoded, shown. Instead the host sends its pointer's
+  image (each one once) and the viewer's own cursor takes it, at the size the stream is drawn, so it moves the
+  moment your mouse does. The video leaves the pointer out, except while the person at the host is using their
+  own mouse, so you can watch them.
+- **Game mode switches itself on.** When a game on the host takes the mouse (its pointer is hidden and confined,
+  or the game fills the screen), the viewer goes into game mode while your mouse is over its window, and back
+  out when the game shows its pointer again, with your cursor where the host's pointer is. Clicking into the
+  window takes the mouse again after you've switched away. Ctrl+Alt+G overrides it until the game next shows
+  its pointer. (Windows hiding the pointer while you type doesn't count.)
 - **Clicks land where you clicked.** Clicks and wheel turns go reliably and carry where the mouse was; any
   movement sent after a click waits on the host until the click has arrived.
 - **Game mode reads the mouse straight from the device** (Windows Raw Input on a thread of its own), so movement
@@ -477,7 +489,9 @@ bitrate, host mouse priority, game mode, per-app audio, monitor switching, live 
 corner notification, friends through the identity server, the access settings, the sharing border, the
 tray icon, and the shared clipboard (text, images, files pasted in Explorer or saved from the app). The system helper's SYSTEM
 paths (UAC prompts, lock screen, Ctrl+Alt+Del) need a real install to test. Mouse movement over datagrams, with
-its overlay figures, is new and has unit tests; it still needs trying over a real internet connection.
+its overlay figures, is new: tested over a throttled loopback link with loss and jitter, and with unit tests;
+it still needs trying over a real internet connection, as do the viewer-drawn pointer and automatic game mode
+with real games.
 
 Next:
 1. HDR and 10-bit (P010) end to end.

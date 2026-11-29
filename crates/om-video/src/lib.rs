@@ -19,7 +19,9 @@ pub mod encode;
 #[cfg(feature = "ffmpeg")]
 mod ffmpeg;
 
-pub use capture::{list_monitors, open_capturer, CaptureKind, Captured, Capturer, Frame, MonitorInfo, PixelFormat};
+pub use capture::{
+    cursor_in_video, list_monitors, open_capturer, set_cursor_in_video, CaptureKind, Captured, Capturer, Frame, MonitorInfo, PixelFormat,
+};
 pub use decode::{open_decoder, ColorMatrix, DecodedFrame, GpuFrame, VideoDecoder};
 pub use encode::{open_encoder, EncodedFrame, EncoderKind, EncoderSettings, VideoEncoder};
 #[cfg(windows)]

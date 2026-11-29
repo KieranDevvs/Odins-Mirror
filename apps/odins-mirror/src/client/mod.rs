@@ -33,11 +33,24 @@ enum UiEvent {
     Lock(bool),
     /// How our mouse is reaching the host.
     InputStats { delay_us: u32, stalls: u32, worst_stall_ms: u32 },
+    /// The host's pointer image, and its state.
+    CursorShape(om_proto::CursorShape),
+    Cursor(HostCursor),
     /// What the host lets us do beyond ordinary input.
     Access { system_keys: bool, ctrl_alt_del: bool },
     /// Files offered by the host changed (or are being saved).
     Transfers,
     Closed(String),
+}
+
+/// The host's pointer (see `HostMsg::Cursor`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HostCursor {
+    visible: bool,
+    shape: u64,
+    /// Normalised to the stream; may be outside 0..1 (another monitor).
+    x: f32,
+    y: f32,
 }
 
 enum DecodeMsg {
@@ -162,6 +175,9 @@ pub fn run(args: ConnectArgs) -> Result<()> {
         relative,
         raw_mouse,
         input_stats: None,
+        cursor: CursorState::default(),
+        focused: true,
+        inside: false,
     };
     event_loop.run_app(&mut app)?;
     let reason = app.exit_reason.unwrap_or_else(|| "closed".into());
@@ -566,7 +582,12 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
                 tracing::info!("client: mouse reaches the host in {:.1} ms; {stalls} hold-ups, worst {worst_stall_ms} ms", delay_us as f64 / 1000.0);
                 let _ = net.proxy.send_event(UiEvent::InputStats { delay_us, stalls, worst_stall_ms });
             }
-            HostMsg::CursorShape(_) | HostMsg::Cursor { .. } => {}
+            HostMsg::CursorShape(s) => {
+                let _ = net.proxy.send_event(UiEvent::CursorShape(s));
+            }
+            HostMsg::Cursor { visible, shape, x, y } => {
+                let _ = net.proxy.send_event(UiEvent::Cursor(HostCursor { visible, shape, x, y }));
+            }
             HostMsg::Access { system_keys, ctrl_alt_del } => {
                 let _ = net.proxy.send_event(UiEvent::Access { system_keys, ctrl_alt_del });
             }
@@ -805,6 +826,30 @@ struct App {
     raw_mouse: bool,
     /// The host's last report on our mouse.
     input_stats: Option<(u32, u32, u32)>,
+    /// The host's pointer, shown as this window's cursor.
+    cursor: CursorState,
+    /// The window has focus / the mouse is over it.
+    focused: bool,
+    inside: bool,
+}
+
+/// The host's pointer on this side: hosts that send it leave it out of the
+/// video, and this window's own cursor takes its image, so it moves the
+/// moment the mouse does.
+#[derive(Default)]
+struct CursorState {
+    shapes: std::collections::HashMap<u64, om_proto::CursorShape>,
+    /// Made for the window, per shape and size (percent of its own).
+    icons: std::collections::HashMap<(u64, u32), winit::window::CustomCursor>,
+    host: Option<HostCursor>,
+    /// Game mode was switched on because the host hid its pointer (and goes
+    /// off again when it comes back).
+    auto_game: bool,
+    /// Ctrl+Alt+G turned automatic game mode off until the host shows its
+    /// pointer again.
+    auto_off: bool,
+    /// The window's cursor needs setting again.
+    dirty: bool,
 }
 
 const OVERLAY_TICK: Duration = Duration::from_millis(250);
@@ -854,9 +899,99 @@ impl App {
         self.renderer.as_ref().map(|r| r.viewport(fw, fh))
     }
 
+    /// Ctrl+Alt+G or the overlay button.
+    fn toggle_game_mode(&mut self) {
+        let on = !self.game_mode;
+        if !on && self.cursor.host.is_some_and(|h| !h.visible) {
+            // The host's pointer is still hidden: don't switch straight back.
+            self.cursor.auto_off = true;
+        }
+        self.set_game_mode(on);
+    }
+
+    /// The host hid its pointer (a game took the mouse): game mode, if the
+    /// mouse is on this window and the user hasn't said otherwise.
+    fn auto_game_mode(&mut self) {
+        let hidden = self.cursor.host.is_some_and(|h| !h.visible);
+        if hidden && !self.game_mode && !self.cursor.auto_off && self.focused && self.inside && !self.overlay_visible {
+            tracing::info!("the host hid its pointer: game mode");
+            self.set_game_mode(true);
+            self.cursor.auto_game = true;
+        }
+    }
+
+    fn on_host_cursor(&mut self, c: HostCursor) {
+        let before = self.cursor.host.replace(c);
+        if before.is_none_or(|b| b.shape != c.shape || b.visible != c.visible) {
+            self.cursor.dirty = true;
+        }
+        if c.visible {
+            self.cursor.auto_off = false;
+            if self.game_mode && self.cursor.auto_game {
+                tracing::info!("the host shows its pointer again: game mode off");
+                self.set_game_mode(false);
+                // Carry on from where the host's pointer is now.
+                if let (Some(w), Some((ox, oy, dw, dh))) = (&self.window, self.viewport()) {
+                    if (0.0..=1.0).contains(&c.x) && (0.0..=1.0).contains(&c.y) {
+                        let at = winit::dpi::PhysicalPosition::new(ox + c.x as f64 * dw, oy + c.y as f64 * dh);
+                        let _ = w.set_cursor_position(at);
+                    }
+                }
+            }
+        } else {
+            self.auto_game_mode();
+        }
+    }
+
+    /// Give the window's cursor the host pointer's image, at the size the
+    /// stream is drawn at.
+    fn apply_cursor(&mut self, el: &ActiveEventLoop) {
+        self.cursor.dirty = false;
+        let Some(w) = self.window.clone() else { return };
+        if self.egui_on() {
+            return; // the overlay sets the cursor while it's up
+        }
+        let Some(shape) = self.cursor.host.and_then(|h| self.cursor.shapes.get(&h.shape)) else {
+            w.set_cursor(winit::window::CursorIcon::Default);
+            return;
+        };
+        let scale = match (self.viewport(), self.stream_size) {
+            (Some((_, _, dw, _)), (sw, _)) if sw > 0 => (dw / sw as f64).clamp(0.5, 2.0),
+            _ => 1.0,
+        };
+        // In 5% steps, so resizing the window doesn't make a cursor per pixel.
+        let pct = ((scale * 20.0).round() * 5.0) as u32;
+        let key = (shape.id, pct);
+        if !self.cursor.icons.contains_key(&key) {
+            let (nw, nh) = (((shape.width * pct) / 100).max(1), ((shape.height * pct) / 100).max(1));
+            let rgba = match image::RgbaImage::from_raw(shape.width, shape.height, shape.rgba.clone()) {
+                Some(img) if pct != 100 => image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle).into_raw(),
+                Some(img) => img.into_raw(),
+                None => return,
+            };
+            let (hx, hy) = ((shape.hot_x * pct / 100).min(nw - 1), (shape.hot_y * pct / 100).min(nh - 1));
+            match winit::window::CustomCursor::from_rgba(rgba, nw as u16, nh as u16, hx as u16, hy as u16) {
+                Ok(src) => {
+                    if self.cursor.icons.len() > 64 {
+                        self.cursor.icons.clear();
+                    }
+                    self.cursor.icons.insert(key, el.create_custom_cursor(src));
+                }
+                Err(e) => {
+                    tracing::debug!("host pointer image: {e}");
+                    return;
+                }
+            }
+        }
+        if let Some(icon) = self.cursor.icons.get(&key) {
+            w.set_cursor(icon.clone());
+        }
+    }
+
     fn set_game_mode(&mut self, on: bool) {
         let Some(w) = self.window.clone() else { return };
         self.game_mode = on;
+        self.cursor.auto_game = false;
         self.relative.store(on, Ordering::Relaxed);
         if on {
             self.set_overlay(false);
@@ -876,6 +1011,7 @@ impl App {
     fn set_overlay(&mut self, on: bool) {
         self.overlay_visible = on;
         self.overlay_dirty = self.egui_on();
+        self.cursor.dirty = true;
         if !self.egui_on() {
             if let Some(r) = self.renderer.as_mut() {
                 r.clear_overlay();
@@ -968,7 +1104,7 @@ impl App {
                         c.set_muted(m)
                     }
                 }
-                overlay::Action::ToggleGameMode => self.set_game_mode(!self.game_mode),
+                overlay::Action::ToggleGameMode => self.toggle_game_mode(),
                 overlay::Action::CtrlAltDel => self.ctrl_alt_del(),
                 overlay::Action::ToggleTearing => {
                     if let Some(r) = self.renderer.as_mut() {
@@ -1039,7 +1175,7 @@ impl App {
         };
         match code {
             KeyCode::End => self.ctrl_alt_del(),
-            KeyCode::KeyG => self.set_game_mode(!self.game_mode),
+            KeyCode::KeyG => self.toggle_game_mode(),
             KeyCode::KeyO => {
                 let on = !self.overlay_visible;
                 if on && self.game_mode {
@@ -1135,6 +1271,16 @@ impl ApplicationHandler<UiEvent> for App {
                 self.input_stats = Some((delay_us, stalls, worst_stall_ms));
                 self.overlay_dirty = true;
             }
+            UiEvent::CursorShape(s) => {
+                if self.cursor.shapes.len() > 64 {
+                    self.cursor.shapes.clear();
+                }
+                self.cursor.shapes.insert(s.id, s);
+            }
+            UiEvent::Cursor(c) => {
+                self.on_host_cursor(c);
+                self.update_title();
+            }
             UiEvent::Closed(reason) => {
                 self.exit_reason = Some(reason);
                 el.exit();
@@ -1159,6 +1305,9 @@ impl ApplicationHandler<UiEvent> for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if self.cursor.dirty {
+            self.apply_cursor(el);
+        }
         // Keep overlay stats (and a save's progress) ticking even when the
         // host screen is static.
         if self.overlay_visible || self.transfers.busy() {
@@ -1203,13 +1352,25 @@ impl ApplicationHandler<UiEvent> for App {
                     r.resize(size.width, size.height);
                 }
                 self.overlay_dirty = true;
+                // The pointer follows the size the stream is drawn at.
+                self.cursor.dirty = true;
             }
             WindowEvent::RedrawRequested => {
                 if let Err(e) = self.redraw(el) {
                     tracing::warn!("redraw: {e:#}");
                 }
             }
-            WindowEvent::Focused(false) if self.game_mode => self.set_game_mode(false),
+            WindowEvent::Focused(focused) => {
+                self.focused = focused;
+                if !focused && self.game_mode {
+                    self.set_game_mode(false);
+                }
+            }
+            WindowEvent::CursorEntered { .. } => {
+                self.inside = true;
+                self.auto_game_mode();
+            }
+            WindowEvent::CursorLeft { .. } => self.inside = false,
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::CursorMoved { position, .. } if !self.game_mode => {
                 if let Some((ox, oy, dw, dh)) = self.viewport() {
@@ -1230,6 +1391,12 @@ impl ApplicationHandler<UiEvent> for App {
                     _ => return,
                 };
                 self.send(InputEvent::MouseButton { button, pressed: state == ElementState::Pressed });
+                // Clicking into the window while a game has the host's mouse
+                // takes the mouse again (focus loss gave it back).
+                if state == ElementState::Pressed {
+                    self.inside = true;
+                    self.auto_game_mode();
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let (dx, dy) = match delta {

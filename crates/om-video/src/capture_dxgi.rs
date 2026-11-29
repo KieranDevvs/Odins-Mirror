@@ -10,7 +10,8 @@
 //!
 //! Desktop Duplication does not include the mouse cursor; we composite it
 //! ourselves so the client sees the host's pointer (important for the
-//! host-priority feature: you can watch the host take over).
+//! host-priority feature: you can watch the host take over), unless viewers
+//! draw it themselves (`set_cursor_in_video(false)`).
 
 use anyhow::{anyhow, bail, Context, Result};
 use windows::core::Interface;
@@ -46,6 +47,8 @@ pub struct DxgiCapturer {
     /// Small readback texture for the area under the cursor.
     cursor_staging: Option<(ID3D11Texture2D, u32, u32)>,
     cursor_buf: Frame,
+    /// Whether the last frame handed out had the pointer in it.
+    drew_pointer: bool,
 }
 
 #[derive(Default)]
@@ -112,6 +115,7 @@ impl DxgiCapturer {
                 gpu_out: None,
                 cursor_staging: None,
                 cursor_buf: Frame { width: 0, height: 0, stride: 0, format: PixelFormat::Bgra, data: Vec::new() },
+                drew_pointer: true,
             };
             me.duplicate()?;
             Ok(me)
@@ -228,7 +232,7 @@ impl DxgiCapturer {
         unsafe {
             self.ctx.CopyResource(out, desk);
             let p = &self.pointer;
-            if !p.visible || p.shape.is_empty() {
+            if !p.visible || p.shape.is_empty() || !self.drew_pointer {
                 return Ok(());
             }
             let mono = p.info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32;
@@ -316,7 +320,7 @@ impl DxgiCapturer {
         out.stride = desk.stride;
         out.data.clear();
         out.data.extend_from_slice(&desk.data);
-        if self.pointer.visible && !self.pointer.shape.is_empty() {
+        if self.pointer.visible && !self.pointer.shape.is_empty() && self.drew_pointer {
             draw_pointer(out, &self.pointer, 0, 0);
         }
     }
@@ -382,8 +386,13 @@ impl DxgiCapturer {
         // Nothing captured yet: take the desktop image even if nothing new was
         // presented (a still screen, e.g. a UAC prompt, presents nothing).
         let first = if self.gpu { self.gpu_desktop.is_none() } else { self.desktop.is_none() };
+        // Pointer in or out of the picture: a change is a new frame, and
+        // while it's out, pointer moves alone aren't.
+        let draw = super::cursor_in_video();
+        let toggled = draw != self.drew_pointer;
+        self.drew_pointer = draw;
         let result = (|| {
-            let mut changed = false;
+            let mut changed = toggled;
             if info.LastPresentTime != 0 || (first && resource.is_some()) {
                 // How long ago the OS presented it, on the performance counter.
                 let mut now = 0i64;
@@ -401,11 +410,11 @@ impl DxgiCapturer {
                 changed = true;
             }
             if info.LastMouseUpdateTime != 0 {
-                if info.LastPresentTime == 0 {
+                if info.LastPresentTime == 0 && draw {
                     self.presented = Some(std::time::Instant::now());
                 }
                 self.update_pointer(&dup, &info)?;
-                changed = true;
+                changed |= draw;
             }
             let have = if self.gpu { self.gpu_desktop.is_some() } else { self.desktop.is_some() };
             anyhow::Ok(changed && have)

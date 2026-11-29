@@ -6,6 +6,18 @@ use anyhow::{anyhow, Context, Result};
 #[path = "capture_dxgi.rs"]
 mod dxgi;
 
+static CURSOR_IN_VIDEO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether capturers that draw the mouse pointer themselves (DXGI) put it in
+/// the picture. Off while viewers draw the host's pointer on their side.
+pub fn set_cursor_in_video(on: bool) {
+    CURSOR_IN_VIDEO.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn cursor_in_video() -> bool {
+    CURSOR_IN_VIDEO.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
     Rgba,
