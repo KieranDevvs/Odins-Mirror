@@ -51,6 +51,7 @@ pub fn spawn() -> Option<Arc<CursorWatch>> {
 }
 
 /// Same image, same id.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn shape_id(s: &CursorShape) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -61,6 +62,7 @@ fn shape_id(s: &CursorShape) -> u64 {
 /// Monochrome cursors can invert what's under them, which an RGBA image
 /// can't: draw those pixels white with a soft dark edge, so they show on any
 /// background (the text I-beam is one of these).
+#[cfg_attr(not(windows), allow(dead_code))]
 fn outline_inverted(rgba: &mut [u8], w: usize, h: usize, inverted: &[bool]) {
     let src = rgba.to_vec();
     for y in 0..h {
@@ -80,6 +82,7 @@ fn outline_inverted(rgba: &mut [u8], w: usize, h: usize, inverted: &[bool]) {
 /// RGBA from the colour and mask planes of a cursor (both top-down, 4 bytes
 /// a pixel as GDI returns them: B, G, R, A). `color` is None for monochrome
 /// cursors, whose mask is twice as tall (AND above XOR).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn to_rgba(w: usize, h: usize, color: Option<&[u8]>, mask: &[u8]) -> Vec<u8> {
     let bit = |plane: &[u8], i: usize| plane.get(i * 4..i * 4 + 3).is_some_and(|p| p.iter().any(|&c| c != 0));
     let mut out = vec![0u8; w * h * 4];
