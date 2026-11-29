@@ -287,9 +287,13 @@ impl FfEncoder {
             PixelFormat::Bgra => Pixel::BGRZ,
             PixelFormat::Rgba => Pixel::RGBZ,
         };
-        if want != self.src_fmt {
-            bail!("frame format changed after encoder open");
-        }
+        // RGBA into a BGRA encoder or the other way round (xcap gives RGBA on
+        // every system): swap red and blue on the way.
+        let swap = match (want, self.src_fmt) {
+            (a, b) if a == b => false,
+            (Pixel::BGRZ, Pixel::RGBZ) | (Pixel::RGBZ, Pixel::BGRZ) => true,
+            _ => bail!("frame format changed after encoder open"),
+        };
         let target = match &mut self.convert {
             Some((packed, _)) => packed,
             None => &mut self.frame,
@@ -298,7 +302,13 @@ impl FfEncoder {
         let row = self.width as usize * 4;
         let data = target.data_mut(0);
         for y in 0..self.height as usize {
-            data[y * stride..y * stride + row].copy_from_slice(&src.row(y)[..row]);
+            let dst = &mut data[y * stride..y * stride + row];
+            dst.copy_from_slice(&src.row(y)[..row]);
+            if swap {
+                for px in dst.chunks_exact_mut(4) {
+                    px.swap(0, 2);
+                }
+            }
         }
         if let Some((packed, ctx)) = &mut self.convert {
             ctx.run(packed, &mut self.frame)?;
