@@ -18,9 +18,9 @@ use serde::{Deserialize, Serialize};
 pub mod identity;
 
 /// Wire protocol version. Bump it whenever messages change shape.
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 /// Oldest client protocol a host still accepts (raise when dropping support).
-pub const MIN_PROTOCOL_VERSION: u32 = 12;
+pub const MIN_PROTOCOL_VERSION: u32 = 13;
 /// Stable across versions on purpose: version mismatches are reported by the
 /// handshake below, with a readable reason, instead of failing TLS.
 pub const ALPN: &[u8] = b"odins-mirror";
@@ -427,6 +427,9 @@ pub enum HostMsg {
     /// the viewer switches to relative mouse (game mode). (x, y) is normalised
     /// to the streamed monitor and may lie outside it.
     Cursor { visible: bool, shape: u64, x: f32, y: f32 },
+    /// What the host lets this viewer control (switched per viewer at the
+    /// host; both on when connecting). Input that isn't allowed is ignored.
+    InputAccess { keyboard: bool, mouse: bool },
     Bye { reason: String },
 }
 

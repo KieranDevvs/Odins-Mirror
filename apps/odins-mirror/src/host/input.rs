@@ -10,6 +10,10 @@
 //! With smoothing on (Settings › Input), updates are replayed spaced as the
 //! viewer sent them, a few milliseconds late (see [`Playout`]), so a game sees
 //! steady motion rather than the bunches the network delivers.
+//!
+//! The host's user can take the keyboard or the mouse away from any viewer
+//! (the Sharing tab): that viewer's input of that kind is dropped here, and
+//! anything they held down is let go.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc as std_mpsc;
@@ -31,6 +35,21 @@ pub enum InputCmd {
     Config(ArbiterConfig),
     /// Replay viewers' mouse movement evenly spaced (see [`Playout`]).
     Smooth(bool),
+    /// What one viewer may control.
+    Allow { client: u64, allowed: Allowed },
+}
+
+/// What the host lets one viewer control. Both on when they connect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Allowed {
+    pub keyboard: bool,
+    pub mouse: bool,
+}
+
+impl Default for Allowed {
+    fn default() -> Self {
+        Self { keyboard: true, mouse: true }
+    }
 }
 
 /// What has been applied of one viewer's mouse.
@@ -44,6 +63,7 @@ struct Remote {
     /// The newest update that has to wait for an ordered event, and since when.
     held: Option<(Pointer, ScreenMap, Instant)>,
     playout: Playout,
+    allowed: Allowed,
 }
 
 /// `a` comes after `b` (sequence numbers wrap).
@@ -142,8 +162,11 @@ impl Inputs<'_> {
     /// (so nothing jumps when it's handed back).
     fn apply(&mut self, client: u64, p: &Pointer, map: &ScreenMap) {
         let Some(r) = self.remotes.get_mut(&client) else { return };
+        // Movement while the mouse is taken away still counts as applied, so
+        // the pointer doesn't jump when it's given back.
+        let allowed = r.allowed.mouse;
         for ev in r.advance(p) {
-            if self.arbiter.filter_remote(&ev) == Decision::Inject {
+            if allowed && self.arbiter.filter_remote(&ev) == Decision::Inject {
                 (self.inject)(&ev, Some(map));
             }
         }
@@ -176,6 +199,40 @@ impl Inputs<'_> {
         }
         self.play(client, None);
         self.apply(client, &p, &map);
+    }
+
+    /// A key, click or wheel turn (`pointer`: where the mouse was, for ordered events).
+    fn remote(&mut self, client: u64, ev: InputEvent, pointer: Option<Pointer>, map: ScreenMap, now: Instant) {
+        let allowed = self.remotes.entry(client).or_default().allowed;
+        if let Some(p) = pointer {
+            // Everything before the click first, then where it was.
+            self.play(client, None);
+            self.apply(client, &p, &map);
+        }
+        let ok = if ev.is_mouse() { allowed.mouse } else { allowed.keyboard };
+        if ok && self.arbiter.filter_remote(&ev) == Decision::Inject {
+            (self.inject)(&ev, Some(&map));
+        }
+        if pointer.is_some() {
+            let r = self.remotes.get_mut(&client).unwrap();
+            r.events = r.events.wrapping_add(1);
+            if let Some((held, hmap, since)) = r.held.take() {
+                if r.ready(&held) {
+                    self.pointer(client, held, hmap, now);
+                } else {
+                    r.held = Some((held, hmap, since));
+                }
+            }
+        }
+    }
+
+    /// Change what a viewer may control; let go of what they held of what's taken away.
+    fn allow(&mut self, client: u64, allowed: Allowed, map: Option<&ScreenMap>) {
+        let r = self.remotes.entry(client).or_default();
+        let was = std::mem::replace(&mut r.allowed, allowed);
+        for ev in self.arbiter.release(was.mouse && !allowed.mouse, was.keyboard && !allowed.keyboard) {
+            (self.inject)(&ev, map);
+        }
     }
 
     fn next_due(&self) -> Option<Instant> {
@@ -241,26 +298,11 @@ pub fn input_loop(cfg: ArbiterConfig, smooth: bool, rx: std_mpsc::Receiver<Input
             }
             Ok(InputCmd::Remote { client, ev, pointer, map }) => {
                 last_map = Some(map);
-                s.remotes.entry(client).or_default();
-                if let Some(p) = pointer {
-                    // Everything before the click first, then where it was.
-                    s.play(client, None);
-                    s.apply(client, &p, &map);
-                }
-                if s.arbiter.filter_remote(&ev) == Decision::Inject {
-                    (s.inject)(&ev, Some(&map));
-                }
-                if pointer.is_some() {
-                    let r = s.remotes.get_mut(&client).unwrap();
-                    r.events = r.events.wrapping_add(1);
-                    if let Some((held, hmap, since)) = r.held.take() {
-                        if r.ready(&held) {
-                            s.pointer(client, held, hmap, now);
-                        } else {
-                            r.held = Some((held, hmap, since));
-                        }
-                    }
-                }
+                s.remote(client, ev, pointer, map, now);
+            }
+            Ok(InputCmd::Allow { client, allowed }) => {
+                tracing::info!("viewer {client}: keyboard {}, mouse {}", on_off(allowed.keyboard), on_off(allowed.mouse));
+                s.allow(client, allowed, last_map.as_ref());
             }
             Ok(InputCmd::ClientGone(client)) => {
                 s.remotes.remove(&client);
@@ -308,6 +350,14 @@ pub fn input_loop(cfg: ArbiterConfig, smooth: bool, rx: std_mpsc::Receiver<Input
             );
             let _ = lock_tx.send(ch.locked);
         }
+    }
+}
+
+fn on_off(on: bool) -> &'static str {
+    if on {
+        "on"
+    } else {
+        "off"
     }
 }
 
@@ -435,6 +485,46 @@ mod tests {
         let b = po.due(sent + 1000, arrive, now_us);
         assert!(b > a, "spaced apart again, in order");
         assert!(b <= arrive + PLAYOUT_MAX);
+    }
+
+    #[test]
+    fn input_the_host_took_away_is_dropped_and_let_go() {
+        use om_proto::{HidKey, MouseButton};
+        use std::{cell::RefCell, rc::Rc};
+        let injected: Rc<RefCell<Vec<InputEvent>>> = Rc::default();
+        let log = injected.clone();
+        let mut s = Inputs {
+            arbiter: InputArbiter::new(ArbiterConfig::default()),
+            remotes: HashMap::new(),
+            smooth: false,
+            inject: Box::new(move |ev: &InputEvent, _: Option<&ScreenMap>| log.borrow_mut().push(*ev)),
+        };
+        let (map, now) = (dummy_map(), Instant::now());
+        let key = |pressed| InputEvent::Key { key: HidKey(0x04), pressed };
+        let click = |pressed| InputEvent::MouseButton { button: MouseButton::Left, pressed };
+        let take = |v: &Rc<RefCell<Vec<InputEvent>>>| std::mem::take(&mut *v.borrow_mut());
+
+        // Allowed by default.
+        s.remote(1, key(true), None, map, now);
+        s.remote(1, click(true), None, map, now);
+        assert_eq!(take(&injected), vec![key(true), click(true)]);
+
+        // Keyboard taken away: the held key is let go, the mouse button isn't.
+        s.allow(1, Allowed { keyboard: false, mouse: true }, Some(&map));
+        assert_eq!(take(&injected), vec![key(false)]);
+        s.remote(1, key(true), None, map, now);
+        assert!(take(&injected).is_empty(), "keys are dropped");
+        s.remote(1, click(false), None, map, now);
+        assert_eq!(take(&injected), vec![click(false)], "the mouse still works");
+
+        // Mouse taken away: movement counts as applied but isn't injected.
+        s.allow(1, Allowed { keyboard: false, mouse: false }, Some(&map));
+        s.pointer(1, p(1, (5, 5), None, 0), map, now);
+        assert!(take(&injected).is_empty());
+        // Given back: only movement after this point is applied.
+        s.allow(1, Allowed::default(), Some(&map));
+        s.pointer(1, p(2, (7, 5), None, 0), map, now);
+        assert_eq!(take(&injected), vec![InputEvent::MouseMoveRel { dx: 2, dy: 0 }]);
     }
 
     fn dummy_map() -> ScreenMap {

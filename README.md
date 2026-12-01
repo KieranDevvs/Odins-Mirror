@@ -41,7 +41,8 @@
 - **Friends without IP addresses** (optional). Sign in to an identity server, add friends, connect with a click;
   computers find each other through UDP hole punching and video never passes through the server.
 - **Full control when you allow it.** System shortcuts, admin windows, UAC prompts, the lock screen and
-  Ctrl+Alt+Del, each of which the host can turn off.
+  Ctrl+Alt+Del, each of which the host can turn off. Each viewer's keyboard and mouse can be switched off on
+  their own, at any time, from the This PC tab.
 - **Know when you're being watched** (optional). A coloured border around each screen someone is watching,
   that viewers don't see.
 - **Runs in the tray.** Close the window and the computer stays shared; right-click the tray icon to quit.
@@ -57,7 +58,7 @@ their own capture, input and audio backends, but haven't been run on real machin
 <table>
   <tr>
     <td align="center" width="50%"><img src="docs/screenshots/computers.png" alt="Computers tab: connect by address, friends' computers and recent computers"><br><sub><b>Computers</b>: connect by address, to a friend's computer or a recent one</sub></td>
-    <td align="center" width="50%"><img src="docs/screenshots/thispc.png" alt="This PC tab: sharing status, addresses and who's watching"><br><sub><b>This PC</b>: addresses to share, and who's watching</sub></td>
+    <td align="center" width="50%"><img src="docs/screenshots/thispc.png" alt="This PC tab: sharing status, addresses and who's watching"><br><sub><b>This PC</b>: addresses to share, and who's watching, with their keyboard and mouse</sub></td>
   </tr>
   <tr>
     <td align="center"><img src="docs/screenshots/stream.png" alt="Stream settings: frame rate, bitrate, codec and encoder"><br><sub><b>Settings › Stream</b>: changes apply while people watch</sub></td>
@@ -142,10 +143,14 @@ the window quit instead, untick Settings › About › **Keep running in the not
 | Tab | What it's for |
 |---|---|
 | **Computers** | Connect to another computer: type an address, or pick a friend's shared computer or a recent one. Each row shows its viewer window's state (connecting, waiting to be let in, connected) with the right button. |
-| **This PC** | Whether this computer is shared, its addresses (with Copy buttons and **Copy invite** to send to someone), and who's watching, each with **Disconnect**. |
+| **This PC** | Whether this computer is shared, its addresses (with Copy buttons and **Copy invite** to send to someone), and who's watching, each with **Keyboard** and **Mouse** switches and **Disconnect**. |
 | **Friends** | Sign in, accept friend requests, add or remove friends. |
 | **Settings** | **Stream** (frame rate, bitrate, codec, encoder), **Audio**, **Input** (when your mouse takes over, smoothing viewers' mouse), **Access** (what viewers can reach, the clipboard, the sharing border), **Viewer** (your name, tearing, smooth video, shortcuts), **Network** (port, router forwarding) and **About** (updates, the tray). |
 
+- **Keyboard and mouse per viewer.** In This PC › Watching now, each viewer has a **Keyboard** and a **Mouse**
+  switch, both on when they connect. Click one to take that away from them (lit means allowed); anything they
+  were holding down is let go, and their overlay says what you've turned off. Ctrl+Alt+Del goes with the
+  keyboard. Mouse movement made while it's off is ignored, so the pointer doesn't jump when you give it back.
 - **Connection requests** appear at the top of the app and, when it isn't in front, as a notification in the
   bottom-right corner of the screen, above games and other windows, without taking focus. Requests that aren't
   answered are declined after 60 seconds.
@@ -531,7 +536,8 @@ cargo test --workspace
 Working and tested on Windows (over loopback and a throttled link): streaming with the GPU path, adaptive
 bitrate, host mouse priority, game mode, per-app audio, monitor switching, live settings, approvals and the
 corner notification, friends through the identity server, the access settings, the sharing border, the
-tray icon, and the shared clipboard (text, images, files pasted in Explorer or saved from the app). The system helper's SYSTEM
+tray icon, the shared clipboard (text, images, files pasted in Explorer or saved from the app), and switching
+each viewer's keyboard and mouse off and on (tested over loopback, and with unit tests). The system helper's SYSTEM
 paths (UAC prompts, lock screen, Ctrl+Alt+Del) need a real install to test. Mouse movement over datagrams, with
 its overlay figures, is new: tested over a throttled loopback link with loss and jitter, and with unit tests;
 it still needs trying over a real internet connection, as do the viewer-drawn pointer and automatic game mode

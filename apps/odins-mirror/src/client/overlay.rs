@@ -28,6 +28,8 @@ pub struct View<'a> {
     /// Smooth frame pacing is on.
     pub smooth: bool,
     pub host_locked: bool,
+    /// What the host has turned off for us ("keyboard", "mouse"...).
+    pub input_off: Option<&'static str>,
     /// The host takes Ctrl+Alt+Del from this viewer.
     pub ctrl_alt_del: bool,
     pub logo: Option<egui::TextureId>,
@@ -133,7 +135,9 @@ pub fn show(ctx: &egui::Context, v: &View) -> Vec<Action> {
                     });
                 }
                 // Always one line, so nothing below jumps when the host takes the mouse.
-                if v.host_locked {
+                if let Some(off) = v.input_off {
+                    ui.colored_label(WARN, format!("The host has turned off your {off}."));
+                } else if v.host_locked {
                     ui.colored_label(WARN, "The host is using their mouse; yours is paused.");
                 } else {
                     ui.label(RichText::new("Your mouse is in control.").color(MUTED));

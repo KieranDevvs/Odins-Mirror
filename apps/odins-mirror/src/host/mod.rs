@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use om_audio::CaptureControl;
 use input::{input_loop, InputCmd};
+pub use input::Allowed;
 use om_input::{ArbiterConfig, ScreenMap};
 use om_net::quinn::{Connection, Endpoint};
 use om_proto::{Auth, ClientMsg, HostMsg, PROTOCOL_VERSION};
@@ -47,6 +48,14 @@ pub struct ClientInfo {
     pub since: Instant,
     /// Wakes the session to disconnect this viewer (see `HostState::disconnect`).
     kick: Arc<tokio::sync::Notify>,
+    /// What this viewer may control (see `HostState::allow`).
+    allowed: watch::Sender<Allowed>,
+}
+
+impl ClientInfo {
+    pub fn allowed(&self) -> Allowed {
+        *self.allowed.borrow()
+    }
 }
 
 
@@ -175,6 +184,13 @@ impl HostState {
     pub fn disconnect(&self, id: u64) {
         if let Some(c) = self.clients.lock().unwrap().iter().find(|c| c.id == id) {
             c.kick.notify_one();
+        }
+    }
+
+    /// Give a watching viewer the keyboard and mouse, or take either away.
+    pub fn allow(&self, id: u64, allowed: Allowed) {
+        if let Some(c) = self.clients.lock().unwrap().iter().find(|c| c.id == id) {
+            c.allowed.send_replace(allowed);
         }
     }
 
@@ -753,6 +769,7 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
     let mut session = Session { id, conn: conn.clone(), ctl: ctl_tx.clone(), video: None, pipeline: None, map: watch::channel(None).0 };
     let initial = state.pipelines().default_monitor();
     let kick = Arc::new(tokio::sync::Notify::new());
+    let (allowed_tx, mut allowed) = watch::channel(Allowed::default());
     state.clients.lock().unwrap().push(ClientInfo {
         id,
         name: name.clone(),
@@ -760,6 +777,7 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
         monitor: initial,
         since: Instant::now(),
         kick: kick.clone(),
+        allowed: allowed_tx,
     });
     state.update_audio_active();
 
@@ -821,7 +839,9 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
                                 }
                             }
                             ClientMsg::SecureAttention => {
-                                if access::get().ctrl_alt_del {
+                                if !allowed.borrow().keyboard {
+                                    tracing::info!("'{name}' asked for Ctrl+Alt+Del, but their keyboard is turned off");
+                                } else if access::get().ctrl_alt_del {
                                     let who = name.clone();
                                     tokio::task::spawn_blocking(move || match crate::helper::ctrl_alt_del() {
                                         Ok(()) => tracing::info!("Ctrl+Alt+Del for '{who}'"),
@@ -862,6 +882,15 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
                             clip_tx.send_replace(clip_now);
                             let _ = ctl_tx.send(clip_access_msg(clip_now));
                         }
+                    }
+                    changed = allowed.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let a = *allowed.borrow_and_update();
+                        tracing::info!("'{name}': keyboard {}, mouse {}", if a.keyboard { "on" } else { "off" }, if a.mouse { "on" } else { "off" });
+                        let _ = state.input.send(InputCmd::Allow { client: id, allowed: a });
+                        let _ = ctl_tx.send(HostMsg::InputAccess { keyboard: a.keyboard, mouse: a.mouse });
                     }
                     _ = kick.notified() => {
                         tracing::info!("disconnecting '{name}' (host's choice)");

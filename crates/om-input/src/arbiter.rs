@@ -171,6 +171,19 @@ impl InputArbiter {
         out
     }
 
+    /// Release the remote side's held mouse buttons (`mouse`) and/or keys
+    /// (`keys`), e.g. when the host takes that kind of input away from a viewer.
+    pub fn release(&mut self, mouse: bool, keys: bool) -> Vec<InputEvent> {
+        let mut out = Vec::new();
+        if mouse {
+            out.extend(self.remote_buttons.drain().map(|button| InputEvent::MouseButton { button, pressed: false }));
+        }
+        if keys {
+            out.extend(self.remote_keys.drain().map(|key| InputEvent::Key { key, pressed: false }));
+        }
+        out
+    }
+
     fn take_held_releases(&mut self) -> Vec<InputEvent> {
         let mut out: Vec<_> = self
             .remote_buttons

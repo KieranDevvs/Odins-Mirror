@@ -31,6 +31,8 @@ enum UiEvent {
     Audio(bool),
     Frame,
     Lock(bool),
+    /// What the host lets us control: (keyboard, mouse).
+    InputAccess(bool, bool),
     /// How our mouse is reaching the host.
     InputStats { delay_us: u32, stalls: u32, worst_stall_ms: u32 },
     /// The host's pointer image, and its state.
@@ -234,6 +236,7 @@ pub fn run(args: ConnectArgs) -> Result<()> {
         stream_desc: String::new(),
         stream_size: (16, 9),
         locked: false,
+        allowed: (true, true),
         send_system_keys,
         ctrl_alt_del: false,
         game_mode: false,
@@ -290,6 +293,16 @@ fn start_raw_mouse(pointer: &Arc<pointer::PointerOut>, relative: &Arc<std::sync:
 }
 
 /// Turn the errors an incompatible (older) host produces into a readable reason.
+/// What the host has turned off for us, given (keyboard, mouse) allowed.
+fn input_off(allowed: (bool, bool)) -> Option<&'static str> {
+    match allowed {
+        (true, true) => None,
+        (false, true) => Some("keyboard"),
+        (true, false) => Some("mouse"),
+        (false, false) => Some("keyboard and mouse"),
+    }
+}
+
 fn incompatible_or(e: anyhow::Error) -> anyhow::Error {
     let s = format!("{e:#}");
     // An older host rejects our ALPN during TLS, or closes with its own reason.
@@ -681,6 +694,10 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
             HostMsg::InputLock { locked } => {
                 let _ = net.proxy.send_event(UiEvent::Lock(locked));
             }
+            HostMsg::InputAccess { keyboard, mouse } => {
+                tracing::info!("client: the host lets us use the keyboard {keyboard}, the mouse {mouse}");
+                let _ = net.proxy.send_event(UiEvent::InputAccess(keyboard, mouse));
+            }
             HostMsg::InputStats { delay_us, stalls, worst_stall_ms } => {
                 tracing::info!("client: mouse reaches the host in {:.1} ms; {stalls} hold-ups, worst {worst_stall_ms} ms", delay_us as f64 / 1000.0);
                 let _ = net.proxy.send_event(UiEvent::InputStats { delay_us, stalls, worst_stall_ms });
@@ -909,6 +926,8 @@ struct App {
     stream_desc: String,
     stream_size: (u32, u32),
     locked: bool,
+    /// The host lets us use the keyboard and the mouse.
+    allowed: (bool, bool),
     /// Send the Windows key, Alt+Tab… to the host (when it allows it).
     send_system_keys: bool,
     /// The host takes Ctrl+Alt+Del from us (Ctrl+Alt+End, or the overlay).
@@ -995,7 +1014,9 @@ impl App {
         if self.game_mode {
             t.push_str("  [game mode: Ctrl+Alt+G to release]");
         }
-        if self.locked {
+        if let Some(off) = input_off(self.allowed) {
+            t.push_str(&format!("  ⛔ the host turned off your {off}"));
+        } else if self.locked {
             t.push_str("  ⛔ host is using the mouse");
         }
         w.set_title(&t);
@@ -1175,6 +1196,7 @@ impl App {
             tearing: self.renderer.as_ref().filter(|r| r.tearing_supported()).map(|r| r.tearing()),
             smooth: self.slot.lock().unwrap().pacing,
             host_locked: self.locked,
+            input_off: input_off(self.allowed),
             ctrl_alt_del: self.ctrl_alt_del,
             logo: ov.logo.as_ref().map(|t| t.id()),
         };
@@ -1389,6 +1411,11 @@ impl ApplicationHandler<UiEvent> for App {
                 self.ctrl_alt_del = ctrl_alt_del;
                 syskeys::set_enabled(system_keys && self.send_system_keys);
                 self.overlay_dirty = true;
+            }
+            UiEvent::InputAccess(keyboard, mouse) => {
+                self.allowed = (keyboard, mouse);
+                self.overlay_dirty = true;
+                self.update_title();
             }
             UiEvent::Lock(locked) => {
                 self.locked = locked;

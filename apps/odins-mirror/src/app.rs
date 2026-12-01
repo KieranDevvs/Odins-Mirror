@@ -834,8 +834,14 @@ impl App {
 
         let Some(s) = self.service.clone() else { return };
         card(ui, "Watching now", |ui| {
-            let clients: Vec<(u64, String, std::net::SocketAddr, usize, std::time::Instant)> =
-                s.state.clients.lock().unwrap().iter().map(|c| (c.id, c.name.clone(), c.addr, c.monitor, c.since)).collect();
+            let clients: Vec<(u64, String, std::net::SocketAddr, usize, std::time::Instant, crate::host::Allowed)> = s
+                .state
+                .clients
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|c| (c.id, c.name.clone(), c.addr, c.monitor, c.since, c.allowed()))
+                .collect();
             if clients.is_empty() {
                 ui.label(RichText::new("Nobody is watching.").color(MUTED));
             } else if *s.state.lock.borrow() {
@@ -846,9 +852,34 @@ impl App {
                 ui.label(RichText::new("Viewers can use the mouse and keyboard. Touch yours to take over.").color(MUTED));
             }
             let streams = s.state.streams.lock().unwrap().clone();
-            for (id, name, addr, monitor, since) in clients {
+            for (id, name, addr, monitor, since, allowed) in clients {
                 let detail = format!("monitor {} - {} - {}", monitor + 1, how_long(since.elapsed()), addr.ip());
-                let (row, kick) = t::list_row(ui, Some(GOOD), &name, &detail, MUTED, |ui| t::small_button(ui, "Disconnect").clicked());
+                // Lit while the viewer may use it; click to take it away or give it back.
+                let switch = |ui: &mut egui::Ui, on: bool, what: &str| {
+                    t::small_toggle(ui, on, what)
+                        .on_hover_text(if on {
+                            format!("{name} can use the {}. Click to turn it off.", what.to_lowercase())
+                        } else {
+                            format!("{name} can't use the {}. Click to give it back.", what.to_lowercase())
+                        })
+                        .clicked()
+                };
+                let (row, (kick, mouse, keyboard)) = t::list_row(ui, Some(GOOD), &name, &detail, MUTED, |ui| {
+                    // Right to left.
+                    let kick = t::small_button(ui, "Disconnect").clicked();
+                    let mouse = switch(ui, allowed.mouse, "Mouse");
+                    let keyboard = switch(ui, allowed.keyboard, "Keyboard");
+                    (kick, mouse, keyboard)
+                });
+                if mouse || keyboard {
+                    s.state.allow(
+                        id,
+                        crate::host::Allowed {
+                            keyboard: allowed.keyboard != keyboard,
+                            mouse: allowed.mouse != mouse,
+                        },
+                    );
+                }
                 if let Some(st) = streams.iter().find(|st| st.monitor == monitor) {
                     row.on_hover_text(format!(
                         "{} {}x{} - {} - {} - {} watching this screen",
