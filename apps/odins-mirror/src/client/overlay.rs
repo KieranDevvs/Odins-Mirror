@@ -112,7 +112,7 @@ pub fn show(ctx: &egui::Context, v: &View) -> Vec<Action> {
                 // that still arrived late (the picture stuttered).
                 ui.horizontal(|ui| {
                     let (txt, colour) = match v.hitches {
-                        0 => ("video smooth".to_string(), GOOD),
+                        0 => ("Video smooth".to_string(), GOOD),
                         n => (format!("{n} video hitches"), WARN),
                     };
                     pill(ui, &txt, colour);
@@ -123,10 +123,10 @@ pub fn show(ctx: &egui::Context, v: &View) -> Vec<Action> {
                 if let Some(m) = &v.mouse {
                     ui.horizontal(|ui| {
                         if let Some(d) = m.delay_ms {
-                            pill(ui, &format!("mouse {d:.0} ms to host"), if d < 25.0 { GOOD } else { WARN });
+                            pill(ui, &format!("Mouse {d:.0} ms to host"), if d < 25.0 { GOOD } else { WARN });
                         }
                         let (txt, colour) = match m.stalls {
-                            0 => ("mouse steady".to_string(), GOOD),
+                            0 => ("Mouse steady".to_string(), GOOD),
                             n => (format!("{n} mouse hold-ups, worst {} ms", m.worst_stall_ms), WARN),
                         };
                         pill(ui, &txt, colour);

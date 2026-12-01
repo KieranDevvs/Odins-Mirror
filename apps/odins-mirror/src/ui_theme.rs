@@ -1162,8 +1162,18 @@ pub fn small_toggle(ui: &mut Ui, on: bool, text: &str) -> Response {
     button_impl(ui, text, vec2(8.0, 3.0), BODY, on)
 }
 
+/// Pill text starts with a capital letter, always ("Mouse steady", "60 fps").
+fn pill_text(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(c) if c.is_lowercase() => c.to_uppercase().chain(chars).collect::<String>().into(),
+        _ => text.into(),
+    }
+}
+
 /// A status chip that can be clicked (it takes you to the details).
 pub fn pill_link(ui: &mut Ui, text: &str, color: Color32) -> Response {
+    let text = &*pill_text(text);
     let tsize = layout(ui, text, SMALL, color).size();
     let (r, resp) = ui.allocate_exact_size(tsize + vec2(14.0, 5.0), Sense::click());
     auto::record(ui, "status", text, "", r);
@@ -1184,6 +1194,7 @@ pub fn pill_link(ui: &mut Ui, text: &str, color: Color32) -> Response {
 
 /// Status chip in the theme's style, with coloured text.
 pub fn pill(ui: &mut Ui, text: &str, color: Color32) {
+    let text = &*pill_text(text);
     let tsize = layout(ui, text, SMALL, color).size();
     let (r, _) = ui.allocate_exact_size(tsize + vec2(14.0, 5.0), Sense::hover());
     auto::record(ui, "status", text, "", r);
