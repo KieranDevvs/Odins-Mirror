@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the Android app into dist/Odins-Mirror-Android.apk. Runs in Git Bash on
 # Windows, and on Linux and macOS. Needs the Android SDK (build-tools, a
-# platform, the NDK), a JDK, and:
+# platform, the NDK), a JDK, CMake and Ninja or Make (Opus is C), and:
 #   rustup target add aarch64-linux-android x86_64-linux-android
 #
 #   scripts/build-android.sh [abi...]     default: arm64-v8a (phones)
@@ -26,6 +26,13 @@ case "$(uname -s)" in
 esac
 BIN="$NDK/toolchains/llvm/prebuilt/$host/bin"
 API=26
+# Opus is built with CMake, which on Windows needs the SDK's Ninja.
+export ANDROID_NDK_HOME="$NDK" ANDROID_PLATFORM="android-$API"
+if ! command -v ninja >/dev/null; then
+  cmake_bin="$(ls -d "$SDK"/cmake/*/bin 2>/dev/null | sort -V | tail -1 || true)"
+  [ "$host" != windows-x86_64 ] || cmake_bin="$(cygpath "$cmake_bin")"
+  [ -z "$cmake_bin" ] || export PATH="$PATH:$cmake_bin"
+fi
 APP=apps/odins-mirror-android
 OUT=target/android
 VERSION="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)"

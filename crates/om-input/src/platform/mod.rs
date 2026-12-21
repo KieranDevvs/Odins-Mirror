@@ -60,6 +60,27 @@ pub fn init_process() {
     imp::ensure_dpi_aware();
 }
 
+/// Scrolling in whole lines, for systems that take nothing finer: parts of a
+/// line (touch screens, touchpads) add up instead of being rounded away.
+#[cfg_attr(windows, allow(dead_code))]
+#[derive(Default)]
+struct Lines {
+    x: f32,
+    y: f32,
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+impl Lines {
+    fn add(&mut self, dx: f32, dy: f32) -> (i32, i32) {
+        self.x += dx;
+        self.y += dy;
+        let whole = (self.x.trunc(), self.y.trunc());
+        self.x -= whole.0;
+        self.y -= whole.1;
+        (whole.0 as i32, whole.1 as i32)
+    }
+}
+
 pub trait Injector {
     /// map says which monitor the event's normalised coordinates refer to
     /// (each client may be viewing a different monitor).
@@ -90,3 +111,17 @@ where
 }
 
 pub(crate) type ActivityFn = std::sync::Arc<dyn Fn(HostActivity) + Send + Sync>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn part_lines_add_up() {
+        let mut l = Lines::default();
+        assert_eq!(l.add(0.0, 0.4), (0, 0));
+        assert_eq!(l.add(0.0, 0.4), (0, 0));
+        assert_eq!(l.add(0.0, 0.4), (0, 1));
+        assert_eq!(l.add(-2.0, 0.0), (-2, 0));
+    }
+}

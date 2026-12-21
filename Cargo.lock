@@ -3607,6 +3607,7 @@ dependencies = [
  "om-input",
  "om-net",
  "om-proto",
+ "om-remote",
  "om-sign",
  "om-ui",
  "om-video",
@@ -3643,14 +3644,21 @@ dependencies = [
  "eframe",
  "egui",
  "image",
+ "jni",
  "log",
+ "ndk",
+ "om-audio",
+ "om-input",
  "om-net",
  "om-proto",
  "om-remote",
  "om-ui",
+ "om-video",
  "serde",
  "tokio",
  "toml",
+ "tracing",
+ "tracing-subscriber",
  "winit",
 ]
 
@@ -3758,6 +3766,7 @@ dependencies = [
  "om-proto",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

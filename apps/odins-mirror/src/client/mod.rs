@@ -3,15 +3,16 @@
 
 mod syskeys;
 mod overlay;
-mod pointer;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use om_audio::playback::{Player, PlayerControls};
+use om_audio::playback::PlayerControls;
 use om_proto::{Auth, ClientMsg, Codec, ColorInfo, HostMsg, InputEvent, MonitorDesc, MouseButton, PROTOCOL_VERSION};
+use om_remote::media::{self, HostClock};
+use om_remote::pointer::PointerOut;
 use om_video::DecodedFrame;
 use tokio::sync::mpsc;
 use winit::application::ApplicationHandler;
@@ -124,21 +125,11 @@ impl Pacer {
 /// Displayed frames going back to the decoder for their buffers to be reused.
 type Recycled = Arc<Mutex<Vec<DecodedFrame>>>;
 
-/// The viewer's clock, in microseconds (see `Stats::clock_offset_us`).
-fn clock_us() -> u64 {
-    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
-}
-
 #[derive(Default)]
 struct Stats {
     decoded: AtomicU64,
     bytes: AtomicU64,
-    rtt_us: AtomicU64,
-    /// Host clock minus viewer clock, from the ping with the shortest round
-    /// trip (the most accurate); `best_rtt_us` is that round trip.
-    clock_offset_us: std::sync::atomic::AtomicI64,
-    best_rtt_us: AtomicU64,
+    clock: HostClock,
     /// Capture-to-display latency and decode time, summed since the last report.
     latency_sum_us: AtomicU64,
     latency_n: AtomicU64,
@@ -186,12 +177,7 @@ pub fn run(args: ConnectArgs) -> Result<()> {
     // lined the clocks up), so the host can tell how long they took.
     let pointer = {
         let stats = stats.clone();
-        pointer::PointerOut::new(move || {
-            if stats.best_rtt_us.load(Ordering::Relaxed) == 0 {
-                return 0;
-            }
-            (clock_us() as i64 + stats.clock_offset_us.load(Ordering::Relaxed)).max(1) as u64
-        })
+        PointerOut::new(move || stats.clock.now_us().unwrap_or(0))
     };
     // Game mode's relative mouse: straight from the device on a thread of
     // its own where we can (never waiting on the window drawing a frame).
@@ -269,7 +255,7 @@ pub fn run(args: ConnectArgs) -> Result<()> {
 /// Windows: read the mouse with Raw Input on its own thread, feeding game
 /// mode's relative motion straight to the pointer sender. Elsewhere (or if
 /// that fails) winit's device events do it, on the window's thread.
-fn start_raw_mouse(pointer: &Arc<pointer::PointerOut>, relative: &Arc<std::sync::atomic::AtomicBool>) -> bool {
+fn start_raw_mouse(pointer: &Arc<PointerOut>, relative: &Arc<std::sync::atomic::AtomicBool>) -> bool {
     #[cfg(windows)]
     {
         use om_input::raw_input::{self, Devices, RawEvent};
@@ -332,7 +318,7 @@ struct Net {
     audio_ctl: Arc<Mutex<Option<PlayerControls>>>,
     tx: mpsc::UnboundedSender<ClientMsg>,
     transfers: Arc<crate::transfers::Transfers>,
-    pointer: Arc<pointer::PointerOut>,
+    pointer: Arc<PointerOut>,
 }
 
 /// This device's own key, which hosts know it by.
@@ -571,75 +557,35 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
     }
 
     let dec_tx = spawn_decoder(net.proxy.clone(), net.slot.clone(), net.recycled.clone(), net.gpu_frames.clone(), net.stats.clone(), net.tx.clone())?;
-    let audio_tx = spawn_audio(net.audio_ctl.clone())?;
+    let audio_tx = om_audio::playback::spawn(net.audio_ctl.clone())?;
 
-    // Frames arrive on one uni stream each. Read them concurrently, but hand
-    // them to the decoder strictly in stream order. Each can be rebuilt from
-    // repair datagrams as soon as enough has arrived (see `om_net::fec`).
-    let fec = om_net::fec::FecInbox::new();
-    let (order_tx, mut order_rx) = mpsc::channel::<tokio::task::JoinHandle<Result<(u32, u64, Vec<u8>, bool)>>>(64);
-    let video_conn = conn.clone();
-    {
-        let fec = fec.clone();
-        tokio::spawn(async move {
-            while let Ok(stream) = video_conn.accept_uni().await {
-                let fec = fec.clone();
-                let h = tokio::spawn(async move {
-                    om_net::fec::recv_frame(stream, fec).await.map(|(h, d, repaired)| (h.stream_id, h.capture_us, d, repaired))
-                });
-                if order_tx.send(h).await.is_err() {
-                    break;
+    let stats = net.stats.clone();
+    // Frames that arrived much further apart than they were captured were
+    // held up on the way: a hitch you'd see.
+    let mut last: Option<(u64, Instant)> = None;
+    let on_frame = {
+        let dec_tx = dec_tx.clone();
+        move |f: media::Frame| {
+            let now = Instant::now();
+            if let Some((cap, at)) = last {
+                let late = now.duration_since(at).as_micros() as i64 - f.capture_us.saturating_sub(cap) as i64;
+                if late > HITCH_US {
+                    stats.hitches.fetch_add(1, Ordering::Relaxed);
                 }
             }
-        });
-    }
-    {
-        let (dec_tx, stats) = (dec_tx.clone(), net.stats.clone());
-        tokio::spawn(async move {
-            // Frames that arrived much further apart than they were captured
-            // were held up on the way: a hitch you'd see.
-            let mut last: Option<(u64, Instant)> = None;
-            while let Some(h) = order_rx.recv().await {
-                if let Ok(Ok((stream_id, capture_us, data, repaired))) = h.await {
-                    let now = Instant::now();
-                    if let Some((cap, at)) = last {
-                        let late = now.duration_since(at).as_micros() as i64 - capture_us.saturating_sub(cap) as i64;
-                        if late > HITCH_US {
-                            stats.hitches.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    last = Some((capture_us, now));
-                    if repaired {
-                        stats.repaired.fetch_add(1, Ordering::Relaxed);
-                    }
-                    stats.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
-                    if dec_tx.send(DecodeMsg::Frame { stream_id, capture_us, data }).is_err() {
-                        break;
-                    }
-                }
+            last = Some((f.capture_us, now));
+            if f.repaired {
+                stats.repaired.fetch_add(1, Ordering::Relaxed);
             }
-        });
-    }
-
-    // Datagrams: audio, and repair data for video.
-    let audio_conn = conn.clone();
-    tokio::spawn(async move {
-        while let Ok(d) = audio_conn.read_datagram().await {
-            match d.first() {
-                Some(&om_proto::DATAGRAM_FEC) => fec.add(&d),
-                _ => {
-                    if audio_tx.send(d.to_vec()).is_err() {
-                        break;
-                    }
-                }
-            }
+            stats.bytes.fetch_add(f.data.len() as u64, Ordering::Relaxed);
+            dec_tx.send(DecodeMsg::Frame { stream_id: f.stream_id, capture_us: f.capture_us, data: f.data }).is_ok()
         }
-    });
+    };
+    media::receive(&conn, on_frame, move |d| audio_tx.send(d.to_vec()).is_ok());
 
     // Keepalive / RTT.
-    let ping_sent: Arc<Mutex<(u64, Instant)>> = Arc::new(Mutex::new((0, Instant::now())));
     {
-        let (tx, ping_sent, stats) = (net.tx.clone(), ping_sent.clone(), net.stats.clone());
+        let (tx, stats) = (net.tx.clone(), net.stats.clone());
         tokio::spawn(async move {
             let mut nonce = 0;
             let (mut frames0, mut bytes0, mut repaired0, mut hitches0) = (0u64, 0u64, 0u64, 0u64);
@@ -663,7 +609,7 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
                         "client: video {:.1} fps, {:.1} Mbit/s, round trip {} ms, capture to display {:.1} ms, decode {:.1} ms, {} frames rebuilt from repair data, {} hitches",
                         (f - frames0) as f64 / 5.0,
                         (b - bytes0) as f64 * 8.0 / 5.0 / 1e6,
-                        stats.rtt_us.load(Ordering::Relaxed) / 1000,
+                        stats.clock.rtt_us() / 1000,
                         avg as f64 / 1000.0,
                         dec as f64 / frames as f64 / 1000.0,
                         rep - repaired0,
@@ -671,7 +617,7 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
                     );
                     (frames0, bytes0, repaired0, hitches0) = (f, b, rep, hit);
                 }
-                *ping_sent.lock().unwrap() = (nonce, Instant::now());
+                stats.clock.sent(nonce);
                 if tx.send(ClientMsg::Ping { nonce }).is_err() {
                     break;
                 }
@@ -736,25 +682,7 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
                     }
                 }
             }
-            HostMsg::Pong { nonce, host_us } => {
-                let (n, at) = *ping_sent.lock().unwrap();
-                if n == nonce {
-                    let now = clock_us();
-                    let rtt = at.elapsed().as_micros() as u64;
-                    net.stats.rtt_us.store(rtt, Ordering::Relaxed);
-                    // Line up the clocks: the host stamped its time about half
-                    // way through the round trip. Trust the quickest round trips
-                    // most, but let the best one age so drift is followed.
-                    let best = net.stats.best_rtt_us.load(Ordering::Relaxed);
-                    if best == 0 || rtt <= best + best / 10 + 500 {
-                        let mid = now - rtt / 2;
-                        net.stats.clock_offset_us.store(host_us as i64 - mid as i64, Ordering::Relaxed);
-                        net.stats.best_rtt_us.store(rtt.max(1), Ordering::Relaxed);
-                    } else {
-                        net.stats.best_rtt_us.store(best + best / 50 + 1, Ordering::Relaxed);
-                    }
-                }
-            }
+            HostMsg::Pong { nonce, host_us } => net.stats.clock.answered(nonce, host_us),
             HostMsg::Bye { reason } => bail!("host closed: {reason}"),
             HostMsg::Welcome { .. }
             | HostMsg::AwaitingApproval
@@ -842,63 +770,6 @@ fn spawn_decoder(
     Ok(tx)
 }
 
-/// Opus decode + playback. The output device opens on the first packet.
-fn spawn_audio(ctl_out: Arc<Mutex<Option<PlayerControls>>>) -> Result<std_mpsc::Sender<Vec<u8>>> {
-    let (tx, rx) = std_mpsc::channel::<Vec<u8>>();
-    std::thread::Builder::new().name("om-audio".into()).spawn(move || {
-        let mut player: Option<Player> = None;
-        let mut dec = match om_audio::codec::OpusDecoder::new() {
-            Ok(d) => d,
-            Err(e) => return tracing::warn!("opus decoder: {e:#}"),
-        };
-        let mut expected: Option<u32> = None;
-        let (mut since, mut packets, mut concealed) = (Instant::now(), 0u32, 0u32);
-        while let Ok(d) = rx.recv() {
-            let Some((seq, payload)) = om_proto::parse_audio_datagram(&d) else { continue };
-            if player.is_none() {
-                match Player::start() {
-                    Ok(p) => {
-                        *ctl_out.lock().unwrap() = Some(p.controls());
-                        player = Some(p);
-                    }
-                    Err(e) => {
-                        tracing::warn!("audio output unavailable: {e:#}");
-                        return;
-                    }
-                }
-            }
-            let p = player.as_ref().unwrap();
-            if let Some(exp) = expected {
-                let gap = seq.wrapping_sub(exp);
-                if gap > u32::MAX / 2 {
-                    continue; // late/duplicate packet
-                }
-                // Conceal a few lost packets; after a long gap just resync.
-                if (1..=5).contains(&gap) {
-                    concealed += gap;
-                    for _ in 0..gap {
-                        if let Ok(pcm) = dec.decode(None) {
-                            p.push(pcm);
-                        }
-                    }
-                }
-            }
-            expected = Some(seq.wrapping_add(1));
-            packets += 1;
-            if since.elapsed() >= Duration::from_secs(5) {
-                let c = p.controls();
-                tracing::info!("client: audio {packets} packets, {concealed} concealed, buffer {:.0} ms", c.buffered_ms());
-                (since, packets, concealed) = (Instant::now(), 0, 0);
-            }
-            match dec.decode(Some(payload)) {
-                Ok(pcm) => p.push(pcm),
-                Err(e) => tracing::debug!("opus decode: {e}"),
-            }
-        }
-    })?;
-    Ok(tx)
-}
-
 // ---------------------------------------------------------------- UI
 
 #[derive(Default)]
@@ -954,7 +825,7 @@ struct App {
     /// Files the host copied, shown as cards in a corner (overlay or not).
     transfers: Arc<crate::transfers::Transfers>,
     /// Sends the mouse's position to the host.
-    pointer: Arc<pointer::PointerOut>,
+    pointer: Arc<PointerOut>,
     /// Game mode is on and the window focused: the raw mouse thread sends
     /// relative motion.
     relative: Arc<std::sync::atomic::AtomicBool>,
@@ -1190,7 +1061,7 @@ impl App {
             (true, Some(c)) => overlay::AudioView::Playing { volume: c.volume(), muted: c.muted(), buffered_ms: c.buffered_ms() },
             _ => overlay::AudioView::Disabled,
         };
-        let rtt = self.stats.rtt_us.load(Ordering::Relaxed);
+        let rtt = self.stats.clock.rtt_us();
         let view = overlay::View {
             host_name: &self.host_name,
             monitors: &self.monitors,
@@ -1310,9 +1181,8 @@ impl App {
         let result = r.render();
         // Capture-to-display: from the host grabbing the screen to this frame
         // being handed to the display (on the host's clock).
-        if let Some(captured) = captured.filter(|_| self.stats.best_rtt_us.load(Ordering::Relaxed) > 0) {
-            let shown = clock_us() as i64 + self.stats.clock_offset_us.load(Ordering::Relaxed);
-            let lat = (shown - captured as i64).max(0) as u64;
+        if let Some((captured, shown)) = captured.zip(self.stats.clock.now_us()) {
+            let lat = shown.saturating_sub(captured);
             if lat < 5_000_000 {
                 self.stats.latency_sum_us.fetch_add(lat, Ordering::Relaxed);
                 self.stats.latency_n.fetch_add(1, Ordering::Relaxed);

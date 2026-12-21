@@ -1,0 +1,279 @@
+//! One open connection to a computer's screen: what it has told us, and the
+//! threads that decode its video and play its sound.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use om_audio::playback::PlayerControls;
+use om_net::Identity;
+use om_proto::{ClientMsg, CursorShape, InputEvent, MonitorDesc};
+use om_remote::media::Frame;
+use om_remote::view::{self, Controls, Event};
+use om_remote::Error;
+
+use crate::decode::{Decoder, Format};
+use crate::model::Computer;
+use crate::picture::Slot;
+
+/// Not drawn for this long: the app isn't on screen, so stop the video.
+const AWAY: Duration = Duration::from_secs(4);
+/// Undecoded frames that may wait before skipping to a fresh keyframe.
+const BACKLOG: usize = 12;
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Phase {
+    #[default]
+    Connecting,
+    /// The computer is asking its user; the code to compare.
+    Waiting(String),
+    On,
+    /// The app went into the background.
+    Away,
+    Ended(Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pointer {
+    pub visible: bool,
+    pub shape: u64,
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Default)]
+pub struct State {
+    pub phase: Phase,
+    pub monitors: Vec<MonitorDesc>,
+    /// The monitor being shown and the video's size.
+    pub stream: Option<(u32, u32, u32)>,
+    pub sound: bool,
+    pub locked: bool,
+    /// What the computer lets us use: (keyboard, mouse).
+    pub allowed: Option<(bool, bool)>,
+    pub system_keys: bool,
+    pub ctrl_alt_del: bool,
+    pub shapes: HashMap<u64, CursorShape>,
+    pub pointer: Option<Pointer>,
+    /// Why there's no picture.
+    pub problem: Option<String>,
+}
+
+pub struct Viewer {
+    pub computer: Computer,
+    state: Arc<Mutex<State>>,
+    controls: Controls,
+    pub slot: Arc<Slot>,
+    audio: Arc<Mutex<Option<PlayerControls>>>,
+    drawn: Arc<Mutex<Instant>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+enum Job {
+    Stream(u32, Format),
+    Frame(Frame),
+}
+
+impl Viewer {
+    pub fn open(rt: &tokio::runtime::Runtime, id: Arc<Identity>, computer: Computer, name: String, ctx: egui::Context) -> Self {
+        let (controls, outbox) = Controls::new();
+        let state: Arc<Mutex<State>> = Arc::default();
+        let slot: Arc<Slot> = Arc::default();
+        let audio: Arc<Mutex<Option<PlayerControls>>> = Arc::default();
+        let drawn = Arc::new(Mutex::new(Instant::now()));
+
+        let queued = Arc::new(AtomicUsize::new(0));
+        let jobs = decoder_thread(controls.clone(), state.clone(), slot.clone(), queued.clone(), ctx.clone());
+        let sound = om_audio::playback::spawn(audio.clone()).ok();
+        let on = {
+            let (state, ctx) = (state.clone(), ctx.clone());
+            move |e: Event| {
+                // The busy ones first, without waiting on the screen's lock.
+                let e = match e {
+                    Event::Frame(f) => {
+                        queued.fetch_add(1, Ordering::Relaxed);
+                        let _ = jobs.send(Job::Frame(f));
+                        return;
+                    }
+                    Event::Sound(d) => {
+                        if let Some(tx) = &sound {
+                            let _ = tx.send(d.to_vec());
+                        }
+                        return;
+                    }
+                    e => e,
+                };
+                let mut s = state.lock().unwrap();
+                match e {
+                    Event::Frame(_) | Event::Sound(_) => {}
+                    Event::Stream { stream_id, monitor, codec, color, width, height } => {
+                        tracing::info!("stream {stream_id}: monitor {monitor}, {width}x{height}, {codec:?}, {color:?}");
+                        s.stream = Some((monitor, width, height));
+                        s.problem = None;
+                        let _ = jobs.send(Job::Stream(stream_id, Format { codec, color, width, height }));
+                    }
+                    Event::Waiting(code) => s.phase = Phase::Waiting(code),
+                    Event::Connected { host_name } => {
+                        tracing::info!("watching {host_name}");
+                        s.phase = Phase::On;
+                    }
+                    Event::Monitors(m) => s.monitors = m,
+                    Event::Audio(on) => s.sound = on,
+                    Event::Locked(l) => s.locked = l,
+                    Event::Allowed { keyboard, mouse } => s.allowed = Some((keyboard, mouse)),
+                    Event::Access { system_keys, ctrl_alt_del } => {
+                        (s.system_keys, s.ctrl_alt_del) = (system_keys, ctrl_alt_del);
+                    }
+                    Event::CursorShape(c) => {
+                        if s.shapes.len() > 64 {
+                            s.shapes.clear();
+                        }
+                        s.shapes.insert(c.id, c);
+                    }
+                    Event::Cursor { visible, shape, x, y } => s.pointer = Some(Pointer { visible, shape, x, y }),
+                }
+                drop(s);
+                ctx.request_repaint();
+            }
+        };
+        let task = {
+            let (computer, state, drawn) = (computer.clone(), state.clone(), drawn.clone());
+            rt.spawn(async move {
+                let away = async {
+                    while drawn.lock().unwrap().elapsed() < AWAY {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                };
+                let phase = tokio::select! {
+                    e = view::run(&id, &computer.address, &computer.fingerprint, &name, outbox, on) => Phase::Ended(e),
+                    _ = away => Phase::Away,
+                };
+                tracing::info!("stopped watching: {phase:?}");
+                state.lock().unwrap().phase = phase;
+                ctx.request_repaint();
+            })
+        };
+        Self { computer, state, controls, slot, audio, drawn, task }
+    }
+
+    pub fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    /// The screen is being drawn: keep the video coming.
+    pub fn drawing(&self) {
+        *self.drawn.lock().unwrap() = Instant::now();
+    }
+
+    pub fn input(&self, ev: InputEvent) {
+        self.controls.input(ev);
+    }
+
+    /// Put the pointer at a place on the picture (0..1).
+    pub fn move_to(&self, x: f32, y: f32) {
+        self.controls.pointer.set_abs(x, y);
+    }
+
+    /// Move the mouse, for games that have taken the pointer.
+    pub fn move_by(&self, dx: f32, dy: f32) {
+        self.controls.pointer.add_rel(dx as f64, dy as f64);
+    }
+
+    pub fn select_monitor(&self, index: u32) {
+        self.controls.send(ClientMsg::SelectMonitor { index });
+    }
+
+    pub fn ctrl_alt_del(&self) {
+        self.controls.send(ClientMsg::SecureAttention);
+    }
+
+    pub fn round_trip_ms(&self) -> Option<u64> {
+        Some(self.controls.clock.rtt_us()).filter(|r| *r > 0).map(|r| r.div_ceil(1000))
+    }
+
+    /// Call every time it's drawn: the player only starts with the first sound.
+    pub fn set_muted(&self, muted: bool) {
+        if let Some(a) = self.audio.lock().unwrap().as_ref() {
+            a.set_muted(muted);
+        }
+    }
+}
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        // Disconnects; the computer lets go of anything still held down.
+        self.task.abort();
+    }
+}
+
+/// Decodes on its own thread until the connection is gone.
+fn decoder_thread(
+    controls: Controls,
+    state: Arc<Mutex<State>>,
+    slot: Arc<Slot>,
+    queued: Arc<AtomicUsize>,
+    ctx: egui::Context,
+) -> mpsc::Sender<Job> {
+    let (tx, rx) = mpsc::channel::<Job>();
+    let work = move || {
+        let mut now: Option<(u32, Format, Decoder)> = None;
+        // Skipping everything until a keyframe, last asked for at this time.
+        let mut need_key = true;
+        let mut asked: Option<Instant> = None;
+        let (mut since, mut shown0) = (Instant::now(), 0);
+        let shown: Arc<dyn Fn() + Send + Sync> = {
+            let ctx = ctx.clone();
+            Arc::new(move || ctx.request_repaint())
+        };
+        let open = |f: Format| {
+            Decoder::open(f, slot.clone(), shown.clone())
+                .map_err(|e| {
+                    tracing::warn!("{e:#}");
+                    state.lock().unwrap().problem = Some(e.to_string());
+                    ctx.request_repaint();
+                })
+                .ok()
+        };
+        while let Ok(job) = rx.recv() {
+            let frame = match job {
+                Job::Stream(id, f) => {
+                    // The old one first: phones have few decoders.
+                    drop(now.take());
+                    now = open(f).map(|d| (id, f, d));
+                    (need_key, asked) = (true, None);
+                    continue;
+                }
+                Job::Frame(f) => f,
+            };
+            let waiting = queued.fetch_sub(1, Ordering::Relaxed) - 1;
+            let Some((id, format, dec)) = now.as_mut().filter(|n| n.0 == frame.stream_id) else { continue };
+            need_key |= waiting > BACKLOG;
+            need_key &= !frame.keyframe;
+            if need_key {
+                if asked.is_none_or(|t| t.elapsed() > Duration::from_millis(500)) {
+                    asked = Some(Instant::now());
+                    controls.send(ClientMsg::RequestKeyframe);
+                }
+                continue;
+            }
+            if let Err(e) = dec.decode(&frame.data, frame.capture_us) {
+                tracing::warn!("decoding: {e:#}; starting over");
+                let (id, f) = (*id, *format);
+                drop(now.take());
+                now = open(f).map(|d| (id, f, d));
+                (need_key, asked) = (true, None);
+            }
+            if since.elapsed() > Duration::from_secs(5) {
+                let n = slot.count();
+                let fps = (n - shown0) as f32 / since.elapsed().as_secs_f32();
+                tracing::info!("video {fps:.1} fps, round trip {} ms", controls.clock.rtt_us() / 1000);
+                (since, shown0) = (Instant::now(), n);
+            }
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("om-decode".into()).spawn(work) {
+        tracing::error!("decoder thread: {e}");
+    }
+    tx
+}

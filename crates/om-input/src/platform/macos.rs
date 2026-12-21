@@ -11,7 +11,7 @@ use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
 use om_proto::{InputEvent, MouseButton};
 
-use super::{ActivityFn, Injector, ScreenMap};
+use super::{ActivityFn, Injector, Lines, ScreenMap};
 use crate::{keymap, HostActivity, INJECTED_MARKER};
 
 // ---------------------------------------------------------------- monitor
@@ -92,13 +92,14 @@ struct MacInjector {
     source: CGEventSource,
     held: [bool; 3],
     pos: CGPoint,
+    lines: Lines,
 }
 
 pub fn create_injector() -> Result<Box<dyn Injector>> {
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| anyhow!("CGEventSourceCreate failed"))?;
     let pos = CGEvent::new(source.clone()).map(|e| e.location()).unwrap_or(CGPoint::new(0.0, 0.0));
-    Ok(Box::new(MacInjector { source, held: [false; 3], pos }))
+    Ok(Box::new(MacInjector { source, held: [false; 3], pos, lines: Lines::default() }))
 }
 
 fn button_index(b: MouseButton) -> (usize, CGMouseButton) {
@@ -177,16 +178,28 @@ impl Injector for MacInjector {
                 self.post(e);
             }
             InputEvent::Scroll { dx, dy } => {
+                let (dx, dy) = self.lines.add(dx, dy);
+                if (dx, dy) == (0, 0) {
+                    return Ok(());
+                }
                 let e = CGEvent::new_scroll_event(
                     self.source.clone(),
                     ScrollEventUnit::LINE,
                     2,
-                    dy.round() as i32,
-                    dx.round() as i32,
+                    dy,
+                    dx,
                     0,
                 )
                 .map_err(|_| anyhow!("CGEventCreateScrollWheelEvent failed"))?;
                 self.post(e);
+            }
+            InputEvent::Text(c) => {
+                for pressed in [true, false] {
+                    let e = CGEvent::new_keyboard_event(self.source.clone(), 0, pressed)
+                        .map_err(|_| anyhow!("CGEventCreateKeyboardEvent failed"))?;
+                    e.set_string(c.encode_utf8(&mut [0; 4]));
+                    self.post(e);
+                }
             }
             InputEvent::Key { key, pressed } => {
                 let Some(code) = keymap::hid_to_macos(key.0) else {

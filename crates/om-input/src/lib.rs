@@ -8,12 +8,15 @@
 
 pub mod arbiter;
 pub mod keymap;
+// A phone only sends input; there's nothing to inject into.
+#[cfg(not(target_os = "android"))]
 pub mod platform;
 pub mod shortcuts;
 
 pub use arbiter::{ArbiterConfig, Decision, HostActivity, InputArbiter, LockChange};
 #[cfg(windows)]
 pub use platform::raw_input;
+#[cfg(not(target_os = "android"))]
 pub use platform::{create_injector, init_process, spawn_host_monitor, Injector, MonitorHandle, ScreenMap};
 
 /// Tag stamped on every event we inject, so the host monitor can tell our own

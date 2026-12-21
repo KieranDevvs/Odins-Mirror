@@ -241,7 +241,9 @@ impl Inputs<'_> {
 }
 
 pub fn input_loop(cfg: ArbiterConfig, smooth: bool, rx: std_mpsc::Receiver<InputCmd>, lock_tx: watch::Sender<bool>) {
-    let mut injector = match om_input::create_injector() {
+    let test = om_video::test_screen::enabled();
+    let create = || if test { Ok(Box::new(super::test_input::TestInjector) as Box<dyn om_input::Injector>) } else { om_input::create_injector() };
+    let mut injector = match create() {
         Ok(i) => Some(i),
         Err(e) => {
             tracing::error!("input injection unavailable, clients will be view-only: {e:#}");
@@ -255,7 +257,7 @@ pub fn input_loop(cfg: ArbiterConfig, smooth: bool, rx: std_mpsc::Receiver<Input
         // is injected from here.
         let a = access::get();
         let secure = a.secure_desktop && access::secure_active();
-        if (a.admin_windows || secure) && crate::helper::inject(std::slice::from_ref(ev), map, a.secure_desktop) {
+        if !test && (a.admin_windows || secure) && crate::helper::inject(std::slice::from_ref(ev), map, a.secure_desktop) {
             return;
         }
         if let Some(inj) = injector.as_mut() {

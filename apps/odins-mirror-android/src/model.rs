@@ -256,6 +256,12 @@ impl Model {
         s.pairing = None;
     }
 
+    /// Show its screen and control it.
+    pub fn watch(&self, c: &Computer) -> crate::viewer::Viewer {
+        let name = self.get().device_name.clone();
+        crate::viewer::Viewer::open(&self.rt, self.id.clone(), c.clone(), name, self.ctx.clone())
+    }
+
     /// Take a computer off this phone's list. (The computer still trusts the
     /// phone until it's revoked there.)
     pub fn forget(&self, fingerprint: &str) {

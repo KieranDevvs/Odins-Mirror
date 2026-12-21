@@ -152,11 +152,14 @@ pub enum InputEvent {
     /// Scroll in "lines"; positive y = away from user, positive x = right.
     Scroll { dx: f32, dy: f32 },
     Key { key: HidKey, pressed: bool },
+    /// Type this character, whatever the host's keyboard layout (for viewers
+    /// with an on-screen keyboard, which has characters rather than keys).
+    Text(char),
 }
 
 impl InputEvent {
     pub fn is_mouse(&self) -> bool {
-        !matches!(self, InputEvent::Key { .. })
+        !matches!(self, InputEvent::Key { .. } | InputEvent::Text(_))
     }
 }
 

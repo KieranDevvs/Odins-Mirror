@@ -3,10 +3,12 @@
 //! it never mixes with the real app's settings.
 
 fn main() -> eframe::Result {
+    tracing_subscriber::fmt().with_env_filter("info,wgpu=warn,naga=warn").init();
     let dir = std::env::var_os("ODINS_MIRROR_CONFIG_DIR").expect("set ODINS_MIRROR_CONFIG_DIR to a scratch folder");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([400.0, 800.0]),
         ..Default::default()
     };
-    odins_mirror_android::run(dir.into(), "Desktop test".into(), options, Box::new(|| [0; 4]))
+    let system = odins_mirror_android::System { insets: Box::new(|| [0; 4]), stay_on: Box::new(|_| {}) };
+    odins_mirror_android::run(dir.into(), "Desktop test".into(), options, system)
 }

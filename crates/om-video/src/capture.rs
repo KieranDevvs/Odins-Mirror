@@ -113,6 +113,9 @@ impl FromStr for CaptureKind {
 }
 
 pub fn list_monitors() -> Result<Vec<MonitorInfo>> {
+    if crate::test_screen::enabled() {
+        return Ok(crate::test_screen::monitors());
+    }
     let monitors = xcap::Monitor::all().context("enumerate monitors")?;
     monitors
         .iter()
@@ -147,6 +150,9 @@ pub fn open_capturer(
             .cloned()
             .ok_or_else(|| anyhow!("no monitors found"))?,
     };
+    if crate::test_screen::enabled() {
+        return Ok((Box::new(crate::test_screen::TestCapturer::new(&info, fps)), info));
+    }
     let timeout_ms = (1000 / fps.max(1)).max(1);
 
     #[cfg(windows)]

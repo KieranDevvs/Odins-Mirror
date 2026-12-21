@@ -378,6 +378,27 @@ impl Injector for WinInjector {
                 }
                 if v.is_empty() { Ok(()) } else { send(&v) }
             }
+            InputEvent::Text(c) => {
+                let mut units = [0u16; 2];
+                let mut v = Vec::with_capacity(4);
+                for &unit in c.encode_utf16(&mut units).iter() {
+                    for up in [KEYBD_EVENT_FLAGS(0), KEYEVENTF_KEYUP] {
+                        v.push(INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: VIRTUAL_KEY(0),
+                                    wScan: unit,
+                                    dwFlags: KEYEVENTF_UNICODE | up,
+                                    time: 0,
+                                    dwExtraInfo: INJECTED_MARKER,
+                                },
+                            },
+                        });
+                    }
+                }
+                send(&v)
+            }
             InputEvent::Key { key, pressed } => {
                 let Some(sc) = keymap::hid_to_windows_scancode(key.0) else {
                     tracing::debug!("no Windows scancode for HID {:#x}", key.0);

@@ -12,7 +12,8 @@ use evdev::{
 };
 use om_proto::{InputEvent, MouseButton};
 
-use super::{ActivityFn, Injector, ScreenMap};
+use super::{ActivityFn, Injector, Lines, ScreenMap};
+use crate::shortcuts::HID_LSHIFT;
 use crate::{keymap, HostActivity};
 
 /// Name prefix of our virtual devices; the monitor skips devices with it.
@@ -123,6 +124,7 @@ struct LinuxInjector {
     abs: VirtualDevice,
     /// Relative mouse + keyboard for everything else.
     rel: VirtualDevice,
+    lines: Lines,
 }
 
 pub fn create_injector() -> Result<Box<dyn Injector>> {
@@ -152,7 +154,7 @@ pub fn create_injector() -> Result<Box<dyn Injector>> {
         .with_keys(&keys)?
         .with_relative_axes(&rel_axes)?
         .build()?;
-    Ok(Box::new(LinuxInjector { abs, rel }))
+    Ok(Box::new(LinuxInjector { abs, rel, lines: Lines::default() }))
 }
 
 fn syn() -> EvEvent {
@@ -198,16 +200,34 @@ impl Injector for LinuxInjector {
                 ])?;
             }
             InputEvent::Scroll { dx, dy } => {
+                let (dx, dy) = self.lines.add(dx, dy);
                 let mut evs = Vec::new();
-                if dy != 0.0 {
-                    evs.push(EvEvent::new(EventType::RELATIVE.0, RelativeAxisCode::REL_WHEEL.0, dy.round() as i32));
+                if dy != 0 {
+                    evs.push(EvEvent::new(EventType::RELATIVE.0, RelativeAxisCode::REL_WHEEL.0, dy));
                 }
-                if dx != 0.0 {
-                    evs.push(EvEvent::new(EventType::RELATIVE.0, RelativeAxisCode::REL_HWHEEL.0, dx.round() as i32));
+                if dx != 0 {
+                    evs.push(EvEvent::new(EventType::RELATIVE.0, RelativeAxisCode::REL_HWHEEL.0, dx));
                 }
                 if !evs.is_empty() {
                     evs.push(syn());
                     self.rel.emit(&evs)?;
+                }
+            }
+            InputEvent::Text(c) => {
+                // uinput only has keys: the ones that type it on a US layout.
+                let Some((key, shift)) = keymap::char_to_hid(c) else {
+                    tracing::debug!("no key types {c:?}");
+                    return Ok(());
+                };
+                let mut keys = vec![(key.0, true), (key.0, false)];
+                if shift {
+                    keys.insert(0, (HID_LSHIFT, true));
+                    keys.push((HID_LSHIFT, false));
+                }
+                for (k, pressed) in keys {
+                    if let Some(code) = keymap::hid_to_evdev(k) {
+                        self.rel.emit(&[EvEvent::new(EventType::KEY.0, code, pressed as i32), syn()])?;
+                    }
                 }
             }
             InputEvent::Key { key, pressed } => {

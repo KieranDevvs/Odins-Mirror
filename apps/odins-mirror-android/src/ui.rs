@@ -1,4 +1,5 @@
 //! The screens: the list of computers, one computer's controls, and pairing.
+//! (Watching a computer is in `watch`.)
 
 use egui::{Color32, RichText, Ui};
 use om_proto::{DisplayMode, HostCommand, HostStatus};
@@ -6,9 +7,15 @@ use om_remote::Error;
 use om_ui::{self as t, card, pill, BACK, BAD, GOOD, MUTED, WARN};
 
 use crate::model::{Computer, Live, Model, Pairing};
+use crate::watch::Watch;
 
-/// Left, top, right, bottom: pixels covered by the system's bars.
-pub type Insets = Box<dyn Fn() -> [i32; 4]>;
+/// What the app needs from the phone it runs on.
+pub struct System {
+    /// Left, top, right, bottom: pixels covered by its bars and keyboard.
+    pub insets: Box<dyn Fn() -> [i32; 4]>,
+    /// Keep the screen from turning itself off, or stop doing so.
+    pub stay_on: Box<dyn Fn(bool)>,
+}
 
 enum Screen {
     List,
@@ -26,7 +33,9 @@ enum Ask {
 
 pub struct App {
     model: Model,
-    insets: Insets,
+    system: System,
+    /// Watching a computer; covers everything else.
+    watch: Option<Watch>,
     icon: Option<egui::TextureHandle>,
     screen: Screen,
     address: String,
@@ -79,8 +88,8 @@ fn state_of(l: &Live) -> (&'static str, Color32) {
 }
 
 impl App {
-    pub fn new(model: Model, insets: Insets, icon: Option<egui::TextureHandle>) -> Self {
-        Self { model, insets, icon, screen: Screen::List, address: String::new(), ask: None, force: false }
+    pub fn new(model: Model, system: System, icon: Option<egui::TextureHandle>) -> Self {
+        Self { model, system, watch: None, icon, screen: Screen::List, address: String::new(), ask: None, force: false }
     }
 
     fn go(&mut self, to: Screen) {
@@ -97,7 +106,7 @@ impl App {
         let mut open = None;
         card(ui, "Computers", |ui| {
             if computers.is_empty() {
-                note(ui, "No computers yet. Pair with one running Odin's Mirror to put it to sleep, turn it off or switch its displays from here.", MUTED);
+                note(ui, "No computers yet. Pair with one running Odin's Mirror to control it, put it to sleep or turn it off from here.", MUTED);
             }
             for (i, c) in computers.iter().enumerate() {
                 if i > 0 {
@@ -161,7 +170,14 @@ impl App {
             return self.confirm(ui, &c, ask);
         }
         match &l.state {
-            Some(Ok(s)) => ui.add_enabled_ui(!l.busy, |ui| self.controls(ui, &c, s)).inner,
+            Some(Ok(s)) => {
+                if wide(ui, "View and control", Some(GOOD)) {
+                    (self.system.stay_on)(true);
+                    self.watch = Some(Watch::new(self.model.watch(&c)));
+                }
+                ui.add_space(4.0);
+                ui.add_enabled_ui(!l.busy, |ui| self.controls(ui, &c, s));
+            }
             Some(Err(Error::NotTrusted)) => {
                 if wide(ui, "Ask to be trusted again", None) {
                     self.address = c.address.clone();
@@ -344,9 +360,22 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        self.model.keep_checking();
         let ctx = ui.ctx().clone();
         t::whole_pixels(&ctx);
+        let scale = ctx.pixels_per_point();
+        let covered = (self.system.insets)().map(|px| px as f32 / scale);
+        if let Some(w) = &mut self.watch {
+            let back = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack));
+            let done = egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| w.show(ui, &self.model, covered, back)).inner;
+            if done {
+                self.watch = None;
+                (self.system.stay_on)(false);
+                self.model.refresh();
+                ctx.request_repaint();
+            }
+            return;
+        }
+        self.model.keep_checking();
         // Android's back button or gesture.
         let back = ctx.input_mut(|i| {
             i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack) || i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
@@ -355,9 +384,8 @@ impl eframe::App for App {
             self.model.cancel_pairing();
             self.go(Screen::List);
         }
-        let scale = ctx.pixels_per_point();
-        let [l, top, r, b] = (self.insets)().map(|px| (px as f32 / scale).ceil() as i8);
-        let margin = egui::Margin { left: l, right: r, top, bottom: b };
+        let [left, top, right, bottom] = covered.map(|pt| pt.ceil() as i8);
+        let margin = egui::Margin { left, right, top, bottom };
         let icon = self.icon.as_ref().map(|i| i.id());
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BACK).inner_margin(margin)).show(ui, |ui| {
             t::form(ui, "Odin's Mirror", icon, t::Controls::None, true, |ui| {

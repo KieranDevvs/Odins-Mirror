@@ -12,7 +12,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0-blue"></a>
   <img alt="Written in Rust" src="https://img.shields.io/badge/rust-2021-orange?logo=rust">
-  <img alt="Platforms: Windows, macOS, Linux" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android%20remote-lightgrey">
+  <img alt="Platforms: Windows, macOS, Linux" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android%20app-lightgrey">
   <img alt="Transport: QUIC" src="https://img.shields.io/badge/transport-QUIC-7b42bc">
 </p>
 
@@ -38,8 +38,9 @@
   or in a notification in the corner of the screen.
 - **Except devices you trust.** Trust your own devices once and they connect without asking, until you revoke them.
   Only the host decides, and a device is known by a key it has to prove it holds, not by a name or address.
-- **An Android remote.** Put a computer to sleep, turn it off, wake it or switch its displays from your phone,
-  without connecting to its screen.
+- **An Android app.** See and control a computer from your phone: the screen is a trackpad, with your phone's
+  keyboard, sound and every monitor. Or just put it to sleep, turn it off, wake it or switch its displays, without
+  connecting to its screen.
 - **Per-app audio.** Choose which apps are streamed, so voice chat stays private and callers don't hear
   themselves.
 - **Friends without IP addresses** (optional). Sign in to an identity server, add friends, connect with a click;
@@ -85,7 +86,11 @@ their own capture, input and audio backends, but haven't been run on real machin
     <td align="center" valign="middle"><img src="docs/screenshots/phone-pair.png" width="300" alt="The Android app showing the same code"><br><sub><b>Android app</b>: the same code, on the phone</sub></td>
   </tr>
   <tr>
-    <td align="center" colspan="2"><img src="docs/screenshots/phone.png" width="360" alt="The Android app's controls for a computer: sleep, lock, turn off, restart, and display modes"><br><sub><b>Android app</b>: power and displays, without connecting to the screen</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-view.png" width="300" alt="A computer's screen on the phone, with buttons for the keyboard, keys, sound and each screen"><br><sub><b>Android app</b>: a computer's screen, with a finger as the mouse (a test picture here)</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-typing.png" width="300" alt="Typing on a computer with the phone's keyboard, under its screen"><br><sub><b>Android app</b>: typing with the phone's own keyboard</sub></td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2"><img src="docs/screenshots/phone.png" width="360" alt="The Android app's controls for a computer: view and control, sleep, lock, turn off, restart, and display modes"><br><sub><b>Android app</b>: power and displays, without connecting to the screen</sub></td>
   </tr>
 </table>
 
@@ -344,8 +349,28 @@ editing its files. Trust devices you control, and revoke the ones you lose.
 
 ### Android app
 
-A remote for computers that trust your phone, in Rust like the rest, with the same look. It sends commands without
-connecting to the screen, so it's quick and nobody at the computer sees a viewer:
+For computers that trust your phone, in Rust like the rest, with the same look.
+
+**View and control** shows the computer's screen and works its mouse and keyboard, decoding the video with the
+phone's own hardware:
+
+| Do this | On the computer |
+|---|---|
+| Drag a finger | Moves the pointer, as on a trackpad |
+| Tap | Clicks |
+| Tap, then drag | Drags |
+| Tap with two fingers | Right-clicks |
+| Drag two fingers | Scrolls |
+| Pinch | Zooms the picture; it follows the pointer |
+
+The buttons below bring up the phone's **Keyboard**; **Keys** it doesn't have (Esc, Ctrl, Alt, Win, arrows, F1 to
+F12, Ctrl+Alt+Del); **Sound**; and each **Screen**. Ctrl, Alt, Shift and Win stay down for the next key, so Ctrl and
+then C copies. **Hide** leaves only the picture and a Menu button. Whoever is at the computer still
+has priority with the mouse, and can switch the phone's keyboard and mouse off, as for any
+viewer. The video stops while the app is in the background, and comes back with it. The on-screen keyboard can only
+type what's on a US keyboard: letters like é and signs like £ don't arrive.
+
+The rest needs no connection to the screen, so it's quick and nobody at the computer sees a viewer:
 
 - **Sleep**, **Lock**, **Turn off** and **Restart**. The last two ask first, and can force programs with unsaved
   work to close.
@@ -356,8 +381,7 @@ connecting to the screen, so it's quick and nobody at the computer sees a viewer
 Build it with `scripts/build-android.sh` ([Building](#building)) and install `dist/Odins-Mirror-Android.apk`. In
 its **Pair** tab, type the address from the computer's This PC tab, then compare the codes as
 [above](#trusted-devices). Both need this version or later. From outside your home network, use the computer's
-public address with its port forwarded, or a VPN. It doesn't show the computer's screen, and doesn't use the
-identity server yet.
+public address with its port forwarded, or a VPN. It doesn't use the identity server yet.
 
 The phone's key is in the app's private storage, and left out of backups and phone-to-phone copies: a new phone has
 to be paired itself.
@@ -552,8 +576,8 @@ Other ways to build:
 - **macOS:** `brew install ffmpeg`, set `FFMPEG_DIR=$(brew --prefix ffmpeg)`, and build the same way. Grant
   *Accessibility* and *Screen Recording* permissions.
 
-**The Android app** doesn't need FFmpeg or Gradle. With the Android SDK (build-tools, a platform and the NDK) and
-a JDK installed, from Git Bash, Linux or macOS:
+**The Android app** doesn't need FFmpeg or Gradle. With the Android SDK (build-tools, a platform, the NDK and its
+CMake, which brings Ninja) and a JDK installed, from Git Bash, Linux or macOS:
 
 ```sh
 rustup target add aarch64-linux-android
@@ -563,7 +587,9 @@ scripts/build-android.sh                  # dist/Odins-Mirror-Android.apk
 It's signed with a throwaway key unless `ANDROID_KEYSTORE` and `ANDROID_KEYSTORE_PASSWORD` are set; Android only
 updates an app with one signed by the same key. To work on it without a phone, run it in a window:
 `ODINS_MIRROR_CONFIG_DIR=<scratch folder> cargo run -p odins-mirror-android`. Set
-`ODINS_MIRROR_POWER_DRY_RUN=1` on a test host to log commands instead of carrying them out.
+`ODINS_MIRROR_POWER_DRY_RUN=1` on a test host to log commands instead of carrying them out, and
+`ODINS_MIRROR_TEST_SCREEN=1` to have it share two made-up monitors and log viewers' input, instead of your own
+screen, mouse and keyboard.
 
 FFmpeg is LGPL. Linking it statically is fine as long as this app's source is available, so users can relink
 against a modified FFmpeg; the build uses no GPL or non-free FFmpeg parts.
@@ -594,11 +620,11 @@ containing "setup", the program shows the installer.
 | Path | What it is |
 |---|---|
 | `apps/odins-mirror` | The app: host (settings window, per-monitor pipelines, approvals, system helper) and viewer (winit + wgpu, egui overlay) |
-| `apps/odins-mirror-android` | The Android remote (egui on `NativeActivity`; also runs in a desktop window) |
+| `apps/odins-mirror-android` | The Android app (egui on `NativeActivity`; also runs in a desktop window) |
 | `apps/om-identity` | Identity server: accounts, friends, presence, introductions |
 | `crates/om-proto` | Wire messages (postcard), input events with HID key codes |
 | `crates/om-net` | QUIC transport, device keys and pairing codes, NAT helpers (STUN, hole punching) |
-| `crates/om-remote` | A trusted device's side: pairing, commands, Wake-on-LAN |
+| `crates/om-remote` | A connecting device's side: pairing, commands, Wake-on-LAN, and receiving video, sound and the pointer |
 | `crates/om-ui` | The skinned egui controls, with a touch mode for phones |
 | `crates/om-video` | Capture, encode and decode traits and backends (DXGI, xcap, FFmpeg) |
 | `crates/om-audio` | Per-app audio capture, Opus, playback with a jitter buffer |
@@ -627,7 +653,10 @@ throttled link (figures above).
 Trusted devices and the Android app are new. Pairing, refusing untrusted and impostor devices, revoking (also while
 connected), and the sleep, turn off, display and screens off commands were tested against a real host over loopback
 and from an Android 15 emulator, but with the commands logged rather than carried out: really sleeping, turning
-off, restarting, locking, switching displays and waking still need trying, as does a real phone. The macOS and Linux versions of the commands are untested.
+off, restarting, locking, switching displays and waking still need trying. The phone's viewer (video, touch, typing,
+switching screens, rotating, going to the background, and being revoked while watching) was tested from the same
+emulator with a test picture and logged input; its sound was received but not listened to. A real phone, with
+its own video decoder and a real network, still needs trying, as do the macOS and Linux versions of the commands.
 
 Next:
 1. HDR and 10-bit (P010) end to end.

@@ -10,6 +10,7 @@ pub const HID_TAB: u16 = 0x2B;
 pub const HID_ESCAPE: u16 = 0x29;
 pub const HID_F4: u16 = 0x3D;
 pub const HID_LCTRL: u16 = 0xE0;
+pub const HID_LSHIFT: u16 = 0xE1;
 pub const HID_LALT: u16 = 0xE2;
 pub const HID_LGUI: u16 = 0xE3;
 pub const HID_RCTRL: u16 = 0xE4;

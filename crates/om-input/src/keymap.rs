@@ -3,6 +3,8 @@
 //! Columns: HID usage, Windows set-1 scancode (0xE0xx = extended),
 //! Linux evdev KEY_* code, macOS virtual keycode (kVK_*; NONE if absent).
 
+use om_proto::HidKey;
+
 const NONE: u16 = 0xFFFF;
 
 #[rustfmt::skip]
@@ -70,6 +72,21 @@ pub fn hid_to_macos(hid: u16) -> Option<u16> {
     row(hid).map(|r| r.3).filter(|&c| c != NONE)
 }
 
+/// The key that types `c` on a US keyboard, and whether with Shift.
+pub fn char_to_hid(c: char) -> Option<(HidKey, bool)> {
+    // Same key, without and with Shift.
+    const PAIRS: &[(u16, &str)] = &[
+        (0x1E, "1!"), (0x1F, "2@"), (0x20, "3#"), (0x21, "4$"), (0x22, "5%"), (0x23, "6^"), (0x24, "7&"),
+        (0x25, "8*"), (0x26, "9("), (0x27, "0)"), (0x2C, "  "), (0x2D, "-_"), (0x2E, "=+"), (0x2F, "[{"),
+        (0x30, "]}"), (0x31, "\\|"), (0x33, ";:"), (0x34, "'\""), (0x35, "`~"), (0x36, ",<"), (0x37, ".>"), (0x38, "/?"),
+    ];
+    match c {
+        'a'..='z' => Some((HidKey(0x04 + c as u16 - 'a' as u16), false)),
+        'A'..='Z' => Some((HidKey(0x04 + c as u16 - 'A' as u16), true)),
+        _ => PAIRS.iter().find_map(|(k, s)| s.chars().position(|x| x == c).map(|i| (HidKey(*k), i == 1))),
+    }
+}
+
 /// All evdev key codes we may emit (used to declare uinput capabilities).
 pub fn all_evdev_codes() -> impl Iterator<Item = u16> {
     TABLE.iter().map(|r| r.2)
@@ -85,6 +102,16 @@ mod tests {
         for r in TABLE {
             assert!(seen.insert(r.0), "duplicate HID usage {:#x}", r.0);
         }
+    }
+
+    #[test]
+    fn characters() {
+        assert_eq!(char_to_hid('c'), Some((HidKey(0x06), false)));
+        assert_eq!(char_to_hid('Z'), Some((HidKey(0x1D), true)));
+        assert_eq!(char_to_hid('@'), Some((HidKey(0x1F), true)));
+        assert_eq!(char_to_hid('"'), Some((HidKey(0x34), true)));
+        assert_eq!(char_to_hid(' '), Some((HidKey(0x2C), false)));
+        assert_eq!(char_to_hid('£'), None);
     }
 
     #[test]

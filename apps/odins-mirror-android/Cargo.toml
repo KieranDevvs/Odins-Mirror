@@ -1,6 +1,6 @@
 [package]
 name = "odins-mirror-android"
-description = "Odin's Mirror remote for Android: sleep, turn off and switch the displays of computers that trust it"
+description = "Odin's Mirror for Android: control computers that trust it, and sleep, turn off or switch their displays"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -19,6 +19,9 @@ om-proto.workspace = true
 om-net.workspace = true
 om-remote.workspace = true
 om-ui.workspace = true
+om-audio.workspace = true
+om-input.workspace = true
+tracing = { workspace = true, features = ["log"] }
 anyhow.workspace = true
 serde.workspace = true
 tokio.workspace = true
@@ -29,9 +32,14 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 [target.'cfg(not(target_os = "android"))'.dependencies]
 # wgpu like the desktop app: they share one eframe when built together.
 eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts", "wayland", "x11"] }
+om-video.workspace = true
+tracing-subscriber.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "android-native-activity"] }
 winit = "0.30"
 log = "0.4"
+jni = "0.22"
+# Hardware video decoding (MediaCodec).
+ndk = { version = "0.9", default-features = false, features = ["media", "api-level-26"] }
 android_logger = { version = "0.15", default-features = false }

@@ -5,6 +5,10 @@
 //! the host, keyed by this device's proven certificate; nothing kept here
 //! grants anything, and the host can take it back at any time.
 
+pub mod media;
+pub mod pointer;
+pub mod view;
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
@@ -84,16 +88,21 @@ async fn dial(id: &Identity, address: &str, pin: Option<&str>) -> Result<Link, E
 
 impl Link {
     async fn next(&mut self) -> Result<HostMsg, Error> {
-        match om_net::read_msg::<HostMsg>(&mut self.recv).await {
-            Ok(Some(HostMsg::Bye { reason })) if reason == om_proto::NOT_TRUSTED => Err(Error::NotTrusted),
-            Ok(Some(HostMsg::Bye { reason })) => Err(Error::Other(format!("Refused: {reason}."))),
-            Ok(Some(m)) => Ok(m),
-            Ok(None) => Err(Error::Other("The computer hung up.".into())),
-            Err(e) => match self.conn.close_reason() {
-                Some(ConnectionError::ApplicationClosed(c)) if c.reason == om_proto::REVOKED.as_bytes() => Err(Error::NotTrusted),
-                _ => Err(e.into()),
-            },
-        }
+        next(&self.conn, &mut self.recv).await
+    }
+}
+
+async fn next(conn: &Connection, recv: &mut RecvStream) -> Result<HostMsg, Error> {
+    match om_net::read_msg::<HostMsg>(recv).await {
+        Ok(Some(HostMsg::Bye { reason })) if reason == om_proto::NOT_TRUSTED => Err(Error::NotTrusted),
+        Ok(Some(HostMsg::Bye { reason })) => Err(Error::Other(format!("Refused: {reason}."))),
+        Ok(Some(m)) => Ok(m),
+        Ok(None) => Err(Error::Other("The computer hung up.".into())),
+        Err(e) => match conn.close_reason() {
+            Some(ConnectionError::ApplicationClosed(c)) if c.reason == om_proto::REVOKED.as_bytes() => Err(Error::NotTrusted),
+            Some(ConnectionError::TimedOut) => Err(Error::Unreachable),
+            _ => Err(e.into()),
+        },
     }
 }
 

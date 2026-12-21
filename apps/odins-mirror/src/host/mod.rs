@@ -8,6 +8,7 @@
 mod border;
 mod congestion;
 mod cursor;
+mod test_input;
 mod input;
 pub mod power;
 pub mod trust;
@@ -373,8 +374,12 @@ impl HostService {
         let smooth = cfg.input.smooth_mouse;
         std::thread::Builder::new().name("om-input".into()).spawn(move || input_loop(arb_cfg, smooth, input_rx, lock_tx))?;
         let monitor_tx = input_tx.clone();
+        let test = om_video::test_screen::enabled();
         let host_monitor = om_input::spawn_host_monitor(move |a| {
-            let _ = monitor_tx.send(InputCmd::Host(a));
+            // The real mouse has nothing to do with the test screen.
+            if !test {
+                let _ = monitor_tx.send(InputCmd::Host(a));
+            }
         });
         if let Err(e) = &host_monitor {
             tracing::warn!("host input monitor unavailable, host-priority mouse is DISABLED: {e:#}");

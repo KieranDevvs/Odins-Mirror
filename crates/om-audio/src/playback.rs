@@ -7,7 +7,8 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -149,4 +150,61 @@ where
         None,
     )?;
     Ok(stream)
+}
+
+/// Opus decode + playback. The output device opens on the first packet.
+pub fn spawn(ctl_out: Arc<Mutex<Option<PlayerControls>>>) -> Result<mpsc::Sender<Vec<u8>>> {
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    std::thread::Builder::new().name("om-audio".into()).spawn(move || {
+        let mut player: Option<Player> = None;
+        let mut dec = match crate::codec::OpusDecoder::new() {
+            Ok(d) => d,
+            Err(e) => return tracing::warn!("opus decoder: {e:#}"),
+        };
+        let mut expected: Option<u32> = None;
+        let (mut since, mut packets, mut concealed) = (Instant::now(), 0u32, 0u32);
+        while let Ok(d) = rx.recv() {
+            let Some((seq, payload)) = om_proto::parse_audio_datagram(&d) else { continue };
+            if player.is_none() {
+                match Player::start() {
+                    Ok(p) => {
+                        *ctl_out.lock().unwrap() = Some(p.controls());
+                        player = Some(p);
+                    }
+                    Err(e) => {
+                        tracing::warn!("audio output unavailable: {e:#}");
+                        return;
+                    }
+                }
+            }
+            let p = player.as_ref().unwrap();
+            if let Some(exp) = expected {
+                let gap = seq.wrapping_sub(exp);
+                if gap > u32::MAX / 2 {
+                    continue; // late/duplicate packet
+                }
+                // Conceal a few lost packets; after a long gap just resync.
+                if (1..=5).contains(&gap) {
+                    concealed += gap;
+                    for _ in 0..gap {
+                        if let Ok(pcm) = dec.decode(None) {
+                            p.push(pcm);
+                        }
+                    }
+                }
+            }
+            expected = Some(seq.wrapping_add(1));
+            packets += 1;
+            if since.elapsed() >= Duration::from_secs(5) {
+                let c = p.controls();
+                tracing::info!("audio in: {packets} packets, {concealed} concealed, buffer {:.0} ms", c.buffered_ms());
+                (since, packets, concealed) = (Instant::now(), 0, 0);
+            }
+            match dec.decode(Some(payload)) {
+                Ok(pcm) => p.push(pcm),
+                Err(e) => tracing::debug!("opus decode: {e}"),
+            }
+        }
+    })?;
+    Ok(tx)
 }

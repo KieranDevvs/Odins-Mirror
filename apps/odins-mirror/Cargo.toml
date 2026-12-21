@@ -18,6 +18,7 @@ om-proto.workspace = true
 om-input.workspace = true
 om-video.workspace = true
 om-net.workspace = true
+om-remote.workspace = true
 om-audio.workspace = true
 om-sign.workspace = true
 om-ui.workspace = true
