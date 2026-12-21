@@ -1,0 +1,37 @@
+[package]
+name = "odins-mirror-android"
+description = "Odin's Mirror remote for Android: sleep, turn off and switch the displays of computers that trust it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "odins_mirror_android"
+crate-type = ["cdylib", "rlib"]
+
+# The same app in a desktop window, for working on it without a phone.
+[[bin]]
+name = "odins-mirror-remote"
+path = "src/main.rs"
+
+[dependencies]
+om-proto.workspace = true
+om-net.workspace = true
+om-remote.workspace = true
+om-ui.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+tokio.workspace = true
+toml = "1"
+egui = "0.37"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+# wgpu like the desktop app: they share one eframe when built together.
+eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts", "wayland", "x11"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "android-native-activity"] }
+winit = "0.30"
+log = "0.4"
+android_logger = { version = "0.15", default-features = false }

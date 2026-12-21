@@ -11,6 +11,7 @@ members = [
     "crates/om-ui",
     "apps/odins-mirror",
     "apps/om-identity",
+    "apps/odins-mirror-android",
 ]
 
 [workspace.package]

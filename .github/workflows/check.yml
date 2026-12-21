@@ -41,3 +41,24 @@ jobs:
 
       - name: Test
         run: cargo test -p odins-mirror -p om-proto -p om-sign --no-default-features --features odins-mirror/ffmpeg
+
+  # The phone app, built the way scripts/build-android.sh does it by hand.
+  android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Test
+        run: cargo test -p om-net -p om-remote
+
+      - name: Build the APK
+        run: scripts/build-android.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Odins-Mirror-Android
+          path: dist/Odins-Mirror-Android.apk

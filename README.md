@@ -12,7 +12,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0-blue"></a>
   <img alt="Written in Rust" src="https://img.shields.io/badge/rust-2021-orange?logo=rust">
-  <img alt="Platforms: Windows, macOS, Linux" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey">
+  <img alt="Platforms: Windows, macOS, Linux" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android%20remote-lightgrey">
   <img alt="Transport: QUIC" src="https://img.shields.io/badge/transport-QUIC-7b42bc">
 </p>
 
@@ -38,6 +38,8 @@
   or in a notification in the corner of the screen.
 - **Except devices you trust.** Trust your own devices once and they connect without asking, until you revoke them.
   Only the host decides, and a device is known by a key it has to prove it holds, not by a name or address.
+- **An Android remote.** Put a computer to sleep, turn it off, wake it or switch its displays from your phone,
+  without connecting to its screen.
 - **Per-app audio.** Choose which apps are streamed, so voice chat stays private and callers don't hear
   themselves.
 - **Friends without IP addresses** (optional). Sign in to an identity server, add friends, connect with a click;
@@ -80,6 +82,10 @@ their own capture, input and audio backends, but haven't been run on real machin
   </tr>
   <tr>
     <td align="center" valign="middle"><img src="docs/screenshots/trust.png" alt="A phone asking to be trusted, with the code to compare"><br><sub><b>Trusting a device</b>: compare the code with the one on its screen</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-pair.png" width="300" alt="The Android app showing the same code"><br><sub><b>Android app</b>: the same code, on the phone</sub></td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2"><img src="docs/screenshots/phone.png" width="360" alt="The Android app's controls for a computer: sleep, lock, turn off, restart, and display modes"><br><sub><b>Android app</b>: power and displays, without connecting to the screen</sub></td>
   </tr>
 </table>
 
@@ -93,6 +99,7 @@ their own capture, input and audio backends, but haven't been run on real machin
 - [Audio](#audio)
 - [Access: shortcuts, admin windows, UAC prompts, lock screen](#access-shortcuts-admin-windows-uac-prompts-lock-screen)
 - [Trusted devices](#trusted-devices)
+- [Android app](#android-app)
 - [Clipboard](#clipboard)
 - [Friends and the identity server](#friends-and-the-identity-server)
 - [Command line](#command-line)
@@ -310,7 +317,7 @@ A trusted device connects without anyone being asked, with full access, and can 
 or switch its displays at any time. It's meant for your own devices, and for friends' computers whose owners
 trust you with them.
 
-**To trust one**, connect from it as usual. The
+**To trust one**, pair from the [Android app](#android-app), or connect from another computer as usual. The
 request in the app window has **Always trust...**, which shows a code. Check that the device shows the same one,
 then choose **Codes match, trust it**. **To stop**, use **Revoke** in Settings › Access › Trusted devices: it
 takes effect at once, and cuts the device off if it's connected.
@@ -334,6 +341,26 @@ How it's kept safe:
 What it can't protect against: someone using your unlocked phone, or who has copied its key off it, is you until
 you revoke it. And anyone you give full keyboard and mouse control can do whatever you can on the PC, including
 editing its files. Trust devices you control, and revoke the ones you lose.
+
+### Android app
+
+A remote for computers that trust your phone, in Rust like the rest, with the same look. It sends commands without
+connecting to the screen, so it's quick and nobody at the computer sees a viewer:
+
+- **Sleep**, **Lock**, **Turn off** and **Restart**. The last two ask first, and can force programs with unsaved
+  work to close.
+- **Displays**: first only, second only, extend or duplicate (as Win+P does), or **Screens off**.
+- **Wake up** when it doesn't answer, by Wake-on-LAN. That works on the same network, if it's turned on in the
+  computer's firmware and network adapter settings.
+
+Build it with `scripts/build-android.sh` ([Building](#building)) and install `dist/Odins-Mirror-Android.apk`. In
+its **Pair** tab, type the address from the computer's This PC tab, then compare the codes as
+[above](#trusted-devices). Both need this version or later. From outside your home network, use the computer's
+public address with its port forwarded, or a VPN. It doesn't show the computer's screen, and doesn't use the
+identity server yet.
+
+The phone's key is in the app's private storage, and left out of backups and phone-to-phone copies: a new phone has
+to be paired itself.
 
 ### Clipboard
 
@@ -488,7 +515,7 @@ checks this against every GPU encoder present.
 | Linux | evdev `/dev/input/event*` | uinput virtual devices | skip our own devices |
 
 **Look.** Both windows use a custom skinned control library, drawing
-code on egui's painter (`crates/om-ui`): near-black surfaces, glossy controls with black
+code on egui's painter (`crates/om-ui`, shared with the Android app): near-black surfaces, glossy controls with black
 outlines, and a title bar with angled corner tabs, cut to shape with a window region on Windows. Text uses the
 pixel font *EXE Pixel Perfect* by Gazbriel at 16 px, where each font pixel is exactly one screen pixel, so it
 stays sharp.
@@ -525,6 +552,19 @@ Other ways to build:
 - **macOS:** `brew install ffmpeg`, set `FFMPEG_DIR=$(brew --prefix ffmpeg)`, and build the same way. Grant
   *Accessibility* and *Screen Recording* permissions.
 
+**The Android app** doesn't need FFmpeg or Gradle. With the Android SDK (build-tools, a platform and the NDK) and
+a JDK installed, from Git Bash, Linux or macOS:
+
+```sh
+rustup target add aarch64-linux-android
+scripts/build-android.sh                  # dist/Odins-Mirror-Android.apk
+```
+
+It's signed with a throwaway key unless `ANDROID_KEYSTORE` and `ANDROID_KEYSTORE_PASSWORD` are set; Android only
+updates an app with one signed by the same key. To work on it without a phone, run it in a window:
+`ODINS_MIRROR_CONFIG_DIR=<scratch folder> cargo run -p odins-mirror-android`. Set
+`ODINS_MIRROR_POWER_DRY_RUN=1` on a test host to log commands instead of carrying them out.
+
 FFmpeg is LGPL. Linking it statically is fine as long as this app's source is available, so users can relink
 against a modified FFmpeg; the build uses no GPL or non-free FFmpeg parts.
 
@@ -554,6 +594,7 @@ containing "setup", the program shows the installer.
 | Path | What it is |
 |---|---|
 | `apps/odins-mirror` | The app: host (settings window, per-monitor pipelines, approvals, system helper) and viewer (winit + wgpu, egui overlay) |
+| `apps/odins-mirror-android` | The Android remote (egui on `NativeActivity`; also runs in a desktop window) |
 | `apps/om-identity` | Identity server: accounts, friends, presence, introductions |
 | `crates/om-proto` | Wire messages (postcard), input events with HID key codes |
 | `crates/om-net` | QUIC transport, device keys and pairing codes, NAT helpers (STUN, hole punching) |
@@ -564,7 +605,7 @@ containing "setup", the program shows the installer.
 | `crates/om-input` | Host-priority arbiter, per-OS input monitors and injectors, key maps, system-shortcut filter |
 | `deploy/` | systemd unit for the identity server |
 | `packaging/linux` | Desktop entry, uinput udev rule, install script |
-| `scripts/` | FFmpeg and identity-server builds, `ui.ps1` |
+| `scripts/` | FFmpeg, identity-server and Android builds, `ui.ps1` |
 
 ```sh
 cargo test --workspace
@@ -583,9 +624,10 @@ it still needs trying over a real internet connection, as do the viewer-drawn po
 with real games. Video repair data and the loss-tolerant congestion control were measured over the same
 throttled link (figures above).
 
-Trusted devices are new. Pairing, refusing untrusted and impostor devices, revoking (also while connected), and the
-sleep, turn off, display and screens off commands were tested over loopback, with the commands logged rather than
-carried out. The macOS and Linux versions of the commands are untested.
+Trusted devices and the Android app are new. Pairing, refusing untrusted and impostor devices, revoking (also while
+connected), and the sleep, turn off, display and screens off commands were tested against a real host over loopback
+and from an Android 15 emulator, but with the commands logged rather than carried out: really sleeping, turning
+off, restarting, locking, switching displays and waking still need trying, as does a real phone. The macOS and Linux versions of the commands are untested.
 
 Next:
 1. HDR and 10-bit (P010) end to end.
