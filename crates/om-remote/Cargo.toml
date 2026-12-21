@@ -1,0 +1,13 @@
+[package]
+name = "om-remote"
+description = "Pairing with an Odin's Mirror host and sending it commands"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+om-proto.workspace = true
+om-net.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true

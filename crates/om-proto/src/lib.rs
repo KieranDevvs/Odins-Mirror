@@ -18,9 +18,9 @@ use serde::{Deserialize, Serialize};
 pub mod identity;
 
 /// Wire protocol version. Bump it whenever messages change shape.
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 /// Oldest client protocol a host still accepts (raise when dropping support).
-pub const MIN_PROTOCOL_VERSION: u32 = 13;
+pub const MIN_PROTOCOL_VERSION: u32 = 14;
 /// Stable across versions on purpose: version mismatches are reported by the
 /// handshake below, with a readable reason, instead of failing TLS.
 pub const ALPN: &[u8] = b"odins-mirror";
@@ -362,6 +362,59 @@ pub enum ClientMsg {
     /// Something was copied on the viewer (only if `HostMsg::Clipboard`
     /// allows sending).
     Clipboard(ClipOffer),
+    /// First message, instead of `Hello`: ask to be trusted from now on. The
+    /// person at the host decides, comparing the pairing code on both screens.
+    /// `AwaitingApproval`, then `Trusted` or `Bye` follow.
+    ///
+    /// The message only asks. *Who* is trusted is the certificate this
+    /// connection proved its key to, never anything in a message.
+    Pair { name: String },
+    /// First message, instead of `Hello`: send commands without watching.
+    /// Trusted devices only: `Status` follows, or `Bye` for anyone else
+    /// (nobody is asked).
+    Control,
+    /// After `Control`. `CommandResult` follows each.
+    Command(HostCommand),
+}
+
+/// `HostMsg::Bye` reason for `ClientMsg::Control` from a device that isn't trusted.
+pub const NOT_TRUSTED: &str = "this computer doesn't trust this device";
+/// Reason the connection closes with when trust is taken away while it's open.
+pub const REVOKED: &str = "the host no longer trusts this device";
+
+/// What a trusted device can tell the host to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostCommand {
+    Sleep,
+    /// `force`: close programs even if they have unsaved work.
+    Shutdown { force: bool },
+    Restart { force: bool },
+    Lock,
+    /// Screens off until someone uses the computer.
+    ScreensOff,
+    Display(DisplayMode),
+}
+
+/// The choices of Windows key + P.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DisplayMode {
+    PcOnly,
+    Duplicate,
+    Extend,
+    SecondOnly,
+}
+
+/// The host, as a trusted device sees it without watching.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostStatus {
+    pub host_name: String,
+    pub monitors: Vec<MonitorDesc>,
+    pub viewers: u32,
+    pub can_sleep: bool,
+    /// None where the displays can't be switched.
+    pub display: Option<DisplayMode>,
+    /// Network adapters, to wake the computer with (Wake-on-LAN).
+    pub wake: Vec<[u8; 6]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -431,6 +484,13 @@ pub enum HostMsg {
     /// host; both on when connecting). Input that isn't allowed is ignored.
     InputAccess { keyboard: bool, mouse: bool },
     Bye { reason: String },
+    /// Answer to `ClientMsg::Pair`: this device is trusted now.
+    Trusted { host_name: String },
+    /// Answer to `ClientMsg::Control`.
+    Status(HostStatus),
+    /// Answer to `ClientMsg::Command`. Sleeping, turning off and restarting
+    /// are answered just before they happen.
+    CommandResult(Result<(), String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

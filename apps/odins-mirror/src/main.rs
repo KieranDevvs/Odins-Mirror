@@ -19,10 +19,10 @@ mod host;
 mod keys;
 mod launcher;
 mod render;
-mod ui_theme;
 #[cfg(windows)]
 mod window_shape;
 
+use om_ui as ui_theme;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -416,10 +416,25 @@ fn approve_from_terminal(service: std::sync::Arc<host::HostService>) {
                         Some(f) => format!("Your friend {f} ({})", r.name),
                         None => format!("'{}'", r.name),
                     };
-                    print!("\n{who} wants to view and control this PC (from {}). Allow? [y/N] ", r.addr.ip());
+                    if r.pairing {
+                        println!("\n{who} (from {}) wants this PC to trust it: to connect, control it and turn it off at any time without asking.", r.addr.ip());
+                        println!("Its screen must show {}. If it shows a different code, someone is intercepting the connection.", r.code);
+                        print!("Type 'trust' if the codes match, anything else to decline: ");
+                    } else {
+                        print!("\n{who} wants to view and control this PC (from {}). Allow? [y/N] ", r.addr.ip());
+                    }
                     let _ = std::io::stdout().flush();
                     let mut line = String::new();
                     let _ = std::io::stdin().read_line(&mut line);
+                    if r.pairing {
+                        let r = if line.trim().eq_ignore_ascii_case("trust") { service.state.trust(r.id) } else { Err("Declined.".into()) }
+                            .map_err(|e| {
+                                service.state.answer(r.id, false);
+                                e
+                            });
+                        println!("{}", r.map_or_else(|e| e, |()| "Trusted.".into()));
+                        continue;
+                    }
                     let yes = matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes");
                     service.state.answer(r.id, yes);
                 }

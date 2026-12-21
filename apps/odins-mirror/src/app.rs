@@ -458,8 +458,9 @@ impl App {
         let Some(s) = self.service.clone() else { return };
         let pending = s.state.pending_approvals();
         for r in pending {
-            card(ui, "Someone wants to connect", |ui| {
-                crate::approval_popup::request_body(ui, &s.state, &r);
+            let title = if r.pairing { "A device wants to be trusted" } else { "Someone wants to connect" };
+            card(ui, title, |ui| {
+                crate::approval_popup::request_body(ui, &s.state, &r, true);
             });
             ui.add_space(8.0);
         }
@@ -1067,6 +1068,47 @@ impl App {
         }
     }
 
+    /// Devices let in without asking, each with Revoke.
+    fn trusted_card(&mut self, ui: &mut egui::Ui) {
+        let Some(s) = self.service.clone() else { return };
+        let trust = &s.state.trust;
+        card(ui, "Trusted devices", |ui| {
+            ui.label(
+                RichText::new("These connect, control this PC and turn it off without asking. Revoking works at once, even while they're connected.")
+                    .small()
+                    .color(MUTED),
+            );
+            if let Some(p) = trust.problem() {
+                ui.label(RichText::new(p).color(BAD));
+            }
+            ui.add_space(2.0);
+            let list = trust.list();
+            if list.is_empty() {
+                ui.label(RichText::new("None. When a device asks to connect or pair, choose Always trust.").color(MUTED));
+            }
+            let ago = |t: u64| {
+                let secs = crate::host::trust::now().saturating_sub(t);
+                match secs / 86_400 {
+                    0 if secs < 60 => "just now".to_string(),
+                    0 => format!("{} ago", how_long(Duration::from_secs(secs))),
+                    1 => "yesterday".to_string(),
+                    d => format!("{d} days ago"),
+                }
+            };
+            for d in list {
+                let detail = match d.last_seen {
+                    Some(seen) => format!("last here {}", ago(seen)),
+                    None => format!("trusted {}, not used yet", ago(d.added)),
+                };
+                let (row, revoke) = t::list_row(ui, None, &d.name, &detail, MUTED, |ui| t::small_button(ui, "Revoke").clicked());
+                row.on_hover_text(format!("Trusted {}\nKey {}", ago(d.added), d.fingerprint));
+                if revoke {
+                    trust.revoke(&d.fingerprint);
+                }
+            }
+        });
+    }
+
     /// What viewers may reach beyond ordinary windows, and the system helper
     /// that the deeper levels need.
     fn access_settings(&mut self, ui: &mut egui::Ui, cfg: &mut HostConfig) {
@@ -1088,6 +1130,8 @@ impl App {
                 });
             });
         });
+        ui.add_space(8.0);
+        self.trusted_card(ui);
         ui.add_space(8.0);
         self.helper_card(ui, &cfg.access.effective());
         ui.add_space(8.0);
@@ -1652,7 +1696,7 @@ fn computer_row(ui: &mut egui::Ui, title: &str, detail: &str, sess: Option<&View
     let (dot, state, color): (Option<egui::Color32>, String, egui::Color32) = match &status {
         None => (None, String::new(), MUTED),
         Some(SessionStatus::Connecting) => (Some(WARN), "connecting...".into(), MUTED),
-        Some(SessionStatus::Waiting) => (Some(WARN), "waiting for them to let you in...".into(), WARN),
+        Some(SessionStatus::Waiting(code)) => (Some(WARN), format!("waiting for them to let you in, code {code}"), WARN),
         Some(SessionStatus::Connected { .. }) => (Some(GOOD), "connected".into(), GOOD),
         Some(SessionStatus::Closed(_)) if mismatch => (Some(BAD), "identity changed".into(), BAD),
         Some(SessionStatus::Closed(reason)) => {
@@ -1675,7 +1719,7 @@ fn computer_row(ui: &mut egui::Ui, title: &str, detail: &str, sess: Option<&View
                     act = Some(RowAct::Connect);
                 }
             }
-            Some(SessionStatus::Connecting | SessionStatus::Waiting) => {
+            Some(SessionStatus::Connecting | SessionStatus::Waiting(_)) => {
                 if t::small_button(ui, "Cancel").clicked() {
                     act = Some(RowAct::Close);
                 }

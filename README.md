@@ -36,6 +36,8 @@
   showing it (1440p, 60 fps, RTX 4080 SUPER).
 - **Nobody gets in without asking.** Every connection, friend or not, needs the host to click Allow, in the app
   or in a notification in the corner of the screen.
+- **Except devices you trust.** Trust your own devices once and they connect without asking, until you revoke them.
+  Only the host decides, and a device is known by a key it has to prove it holds, not by a name or address.
 - **Per-app audio.** Choose which apps are streamed, so voice chat stays private and callers don't hear
   themselves.
 - **Friends without IP addresses** (optional). Sign in to an identity server, add friends, connect with a click;
@@ -65,7 +67,7 @@ their own capture, input and audio backends, but haven't been run on real machin
     <td align="center"><img src="docs/screenshots/audio.png" alt="Audio settings: each app streamed or private"><br><sub><b>Settings › Audio</b>: each app streamed or kept private</sub></td>
   </tr>
   <tr>
-    <td align="center"><img src="docs/screenshots/access.png" alt="Access settings, the system helper and the clipboard"><br><sub><b>Settings › Access</b>: what viewers can reach, and the shared clipboard</sub></td>
+    <td align="center"><img src="docs/screenshots/access.png" alt="Access settings, trusted devices, the system helper and the clipboard"><br><sub><b>Settings › Access</b>: what viewers can reach, trusted devices, and the shared clipboard</sub></td>
     <td align="center"><img src="docs/screenshots/border.png" alt="The sharing border settings: colour, thickness, opacity and a preview"><br><sub><b>Sharing border</b>: a frame around screens people are watching</sub></td>
   </tr>
   <tr>
@@ -75,6 +77,9 @@ their own capture, input and audio backends, but haven't been run on real machin
   <tr>
     <td align="center" valign="middle"><img src="docs/screenshots/input.png" alt="Input settings: when the host's mouse takes over, and smoothing viewers' mouse movement"><br><sub><b>Settings › Input</b>: your mouse wins, and viewers' movement can be smoothed</sub></td>
     <td align="center" valign="middle"><img src="docs/screenshots/files.png" alt="A card offering files a viewer copied, with Save to Downloads"><br><sub><b>Files from a viewer</b>: save what the other computer copied, with progress</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/trust.png" alt="A phone asking to be trusted, with the code to compare"><br><sub><b>Trusting a device</b>: compare the code with the one on its screen</sub></td>
   </tr>
 </table>
 
@@ -87,6 +92,7 @@ their own capture, input and audio backends, but haven't been run on real machin
 - [Over the internet: mouse and video](#over-the-internet-mouse-and-video)
 - [Audio](#audio)
 - [Access: shortcuts, admin windows, UAC prompts, lock screen](#access-shortcuts-admin-windows-uac-prompts-lock-screen)
+- [Trusted devices](#trusted-devices)
 - [Clipboard](#clipboard)
 - [Friends and the identity server](#friends-and-the-identity-server)
 - [Command line](#command-line)
@@ -145,7 +151,7 @@ the window quit instead, untick Settings › About › **Keep running in the not
 | **Computers** | Connect to another computer: type an address, or pick a friend's shared computer or a recent one. Each row shows its viewer window's state (connecting, waiting to be let in, connected) with the right button. |
 | **This PC** | Whether this computer is shared, its addresses (with Copy buttons and **Copy invite** to send to someone), and who's watching, each with **Keyboard** and **Mouse** switches and **Disconnect**. |
 | **Friends** | Sign in, accept friend requests, add or remove friends. |
-| **Settings** | **Stream** (frame rate, bitrate, codec, encoder), **Audio**, **Input** (when your mouse takes over, smoothing viewers' mouse), **Access** (what viewers can reach, the clipboard, the sharing border), **Viewer** (your name, tearing, smooth video, shortcuts), **Network** (port, router forwarding) and **About** (updates, the tray). |
+| **Settings** | **Stream** (frame rate, bitrate, codec, encoder), **Audio**, **Input** (when your mouse takes over, smoothing viewers' mouse), **Access** (what viewers can reach, trusted devices, the clipboard, the sharing border), **Viewer** (your name, tearing, smooth video, shortcuts), **Network** (port, router forwarding) and **About** (updates, the tray). |
 
 - **Keyboard and mouse per viewer.** In This PC › Watching now, each viewer has a **Keyboard** and a **Mouse**
   switch, both on when they connect. Click one to take that away from them (lit means allowed); anything they
@@ -297,6 +303,37 @@ stream; the service sends Ctrl+Alt+Del. Only Odin's Mirror itself can talk to th
 It only asks to be reinstalled when the helper itself changes, or for development builds, which must be the
 exact same file. `odins-mirror service check` shows whether it's reachable and answering, and
 `odins-mirror service uninstall` removes it.
+
+### Trusted devices
+
+A trusted device connects without anyone being asked, with full access, and can put this PC to sleep, turn it off
+or switch its displays at any time. It's meant for your own devices, and for friends' computers whose owners
+trust you with them.
+
+**To trust one**, connect from it as usual. The
+request in the app window has **Always trust...**, which shows a code. Check that the device shows the same one,
+then choose **Codes match, trust it**. **To stop**, use **Revoke** in Settings › Access › Trusted devices: it
+takes effect at once, and cuts the device off if it's connected.
+
+How it's kept safe:
+
+- **Only the host decides.** The list is on the host (`trusted.toml` in the config folder), and nothing a device
+  sends can add to it. A device can only ask. Devices hold no password or token, so there's none to steal from a
+  message or guess.
+- **A device is its key.** Each one makes its own private key, which never leaves it, and signs every connection's
+  TLS 1.3 handshake with it. The host knows it by its certificate's SHA-256 fingerprint. The fingerprint is
+  public, but copying it, or the certificate, is no use without the key. Names and addresses count for nothing.
+- **The code catches interception.** It's made from that one connection's secrets, so someone relaying between
+  the two devices would show a different code on each side.
+- **A viewer can't trust themselves.** Trust can't be given while any viewer has the keyboard or mouse, nor from
+  the corner notification, only in the app window (or the terminal, for `host --headless`).
+- **Checked every time**, including again before each command. If the list is damaged, nobody is trusted.
+- **The device checks the host too.** Commands only ever go to the computer it paired with, whatever answers at
+  that address.
+
+What it can't protect against: someone using your unlocked phone, or who has copied its key off it, is you until
+you revoke it. And anyone you give full keyboard and mouse control can do whatever you can on the PC, including
+editing its files. Trust devices you control, and revoke the ones you lose.
 
 ### Clipboard
 
@@ -451,7 +488,7 @@ checks this against every GPU encoder present.
 | Linux | evdev `/dev/input/event*` | uinput virtual devices | skip our own devices |
 
 **Look.** Both windows use a custom skinned control library, drawing
-code on egui's painter (`apps/odins-mirror/src/ui_theme.rs`): near-black surfaces, glossy controls with black
+code on egui's painter (`crates/om-ui`): near-black surfaces, glossy controls with black
 outlines, and a title bar with angled corner tabs, cut to shape with a window region on Windows. Text uses the
 pixel font *EXE Pixel Perfect* by Gazbriel at 16 px, where each font pixel is exactly one screen pixel, so it
 stays sharp.
@@ -519,7 +556,9 @@ containing "setup", the program shows the installer.
 | `apps/odins-mirror` | The app: host (settings window, per-monitor pipelines, approvals, system helper) and viewer (winit + wgpu, egui overlay) |
 | `apps/om-identity` | Identity server: accounts, friends, presence, introductions |
 | `crates/om-proto` | Wire messages (postcard), input events with HID key codes |
-| `crates/om-net` | QUIC transport, NAT helpers (STUN, hole punching) |
+| `crates/om-net` | QUIC transport, device keys and pairing codes, NAT helpers (STUN, hole punching) |
+| `crates/om-remote` | A trusted device's side: pairing, commands, Wake-on-LAN |
+| `crates/om-ui` | The skinned egui controls, with a touch mode for phones |
 | `crates/om-video` | Capture, encode and decode traits and backends (DXGI, xcap, FFmpeg) |
 | `crates/om-audio` | Per-app audio capture, Opus, playback with a jitter buffer |
 | `crates/om-input` | Host-priority arbiter, per-OS input monitors and injectors, key maps, system-shortcut filter |
@@ -544,6 +583,10 @@ it still needs trying over a real internet connection, as do the viewer-drawn po
 with real games. Video repair data and the loss-tolerant congestion control were measured over the same
 throttled link (figures above).
 
+Trusted devices are new. Pairing, refusing untrusted and impostor devices, revoking (also while connected), and the
+sleep, turn off, display and screens off commands were tested over loopback, with the commands logged rather than
+carried out. The macOS and Linux versions of the commands are untested.
+
 Next:
 1. HDR and 10-bit (P010) end to end.
 2. Native capture on macOS (ScreenCaptureKit) and Linux (PipeWire via xdg-desktop-portal); both use the slow
@@ -564,4 +607,4 @@ version 3 or later: if you run a modified copy as a service for others, you must
 Both are distributed without any warranty; see the license files for details. The Windows build links
 FFmpeg (LGPL 2.1 or later) statically; FFmpeg's own licence applies to that part. The interface font,
 *EXE Pixel Perfect* by Gazbriel, is free for personal and commercial use; see
-[its notice](apps/odins-mirror/assets/fonts/EXEPixelPerfect-LICENSE.txt).
+[its notice](crates/om-ui/assets/fonts/EXEPixelPerfect-LICENSE.txt).

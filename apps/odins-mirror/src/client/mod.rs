@@ -24,7 +24,8 @@ use crate::ConnectArgs;
 
 enum UiEvent {
     /// The host's user is deciding whether to let us in.
-    Waiting,
+    /// Waiting for a yes; the pairing code to show meanwhile.
+    Waiting(String),
     Connected { host_name: String },
     Monitors(Vec<MonitorDesc>),
     Stream { monitor: u32, codec: Codec, width: u32, height: u32, fps: u32 },
@@ -230,7 +231,7 @@ pub fn run(args: ConnectArgs) -> Result<()> {
         audio_enabled: false,
         net: net_tx,
         host_name: String::new(),
-        waiting: false,
+        waiting: None,
         monitors: Vec::new(),
         current_monitor: None,
         stream_desc: String::new(),
@@ -334,6 +335,11 @@ struct Net {
     pointer: Arc<pointer::PointerOut>,
 }
 
+/// This device's own key, which hosts know it by.
+fn our_identity() -> Result<om_net::Identity> {
+    om_net::Identity::load_or_generate(&crate::config_dir(), om_net::Identity::CLIENT).context("this device's key")
+}
+
 /// Direct: by address. The person at the host is asked whether to let us in.
 async fn dial_direct(args: &ConnectArgs, host: &str) -> Result<(om_net::quinn::Endpoint, om_net::quinn::Connection, Auth)> {
     let addr = tokio::net::lookup_host(host)
@@ -341,7 +347,7 @@ async fn dial_direct(args: &ConnectArgs, host: &str) -> Result<(om_net::quinn::E
         .with_context(|| format!("resolve {host}"))?
         .next()
         .context("host resolved to no addresses")?;
-    let (endpoint, _nat) = om_net::client_endpoint(args.fingerprint.as_deref())?;
+    let (endpoint, _nat) = om_net::client_endpoint(args.fingerprint.as_deref(), &our_identity()?)?;
     tracing::info!("connecting to {host} ({addr})");
     let conn = match endpoint.connect(addr, "odins-mirror")?.await {
         Ok(c) => c,
@@ -373,7 +379,8 @@ async fn dial_friend(args: &ConnectArgs, friend: &str) -> Result<(om_net::quinn:
     };
     // Find this socket's public address (STUN) while signing in: the host
     // sends to exactly that address to open its router for us.
-    let (endpoint, nat) = om_net::client_endpoint(None)?;
+    let id = our_identity()?;
+    let (endpoint, nat) = om_net::client_endpoint(None, &id)?;
     let stun = tokio::spawn({
         let nat = nat.clone();
         async move { tokio::time::timeout(Duration::from_secs(5), nat.public_addr()).await.ok().and_then(|r| r.ok()) }
@@ -423,7 +430,7 @@ async fn dial_friend(args: &ConnectArgs, friend: &str) -> Result<(om_net::quinn:
     tracing::info!("introduced to {friend}'s {host_name}; trying {candidates:?}");
 
     // Race every candidate; the first to complete the handshake wins.
-    let cfg = om_net::client_config(Some(&fingerprint))?;
+    let cfg = om_net::client_config(Some(&fingerprint), &id)?;
     let mut tries = tokio::task::JoinSet::new();
     for (i, addr) in candidates.iter().copied().enumerate() {
         let connecting = endpoint.connect_with(cfg.clone(), addr, "odins-mirror");
@@ -508,11 +515,13 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
     loop {
         match om_net::read_msg::<HostMsg>(&mut recv).await.map_err(incompatible_or)?.context("host hung up")? {
             HostMsg::AwaitingApproval => {
-                tracing::info!("waiting for the host to accept");
+                // The host sees the same code, unless someone is in between.
+                let code = om_net::pairing_code(&conn)?;
+                tracing::info!("waiting for the host to accept (code {code})");
                 if args.status_pipe {
-                    report("waiting");
+                    report(&format!("waiting {code}"));
                 }
-                let _ = net.proxy.send_event(UiEvent::Waiting);
+                let _ = net.proxy.send_event(UiEvent::Waiting(code));
             }
             HostMsg::Welcome { host_name, .. } => {
                 tracing::info!("connected to {host_name}");
@@ -747,7 +756,11 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
                 }
             }
             HostMsg::Bye { reason } => bail!("host closed: {reason}"),
-            HostMsg::Welcome { .. } | HostMsg::AwaitingApproval => {}
+            HostMsg::Welcome { .. }
+            | HostMsg::AwaitingApproval
+            | HostMsg::Trusted { .. }
+            | HostMsg::Status(_)
+            | HostMsg::CommandResult(_) => {}
         }
     }
     Ok(())
@@ -920,7 +933,7 @@ struct App {
     net: mpsc::UnboundedSender<ClientMsg>,
     host_name: String,
     /// The host's user is being asked to allow this connection.
-    waiting: bool,
+    waiting: Option<String>,
     monitors: Vec<MonitorDesc>,
     current_monitor: Option<u32>,
     stream_desc: String,
@@ -1006,8 +1019,11 @@ impl App {
 
     fn update_title(&self) {
         let Some(w) = &self.window else { return };
-        let status = if self.waiting { "waiting for the host to accept..." } else { "connecting..." };
-        let mut t = format!("Odin's Mirror - {}", if self.host_name.is_empty() { status } else { &self.host_name });
+        let status = match &self.waiting {
+            Some(code) => format!("waiting for the host to accept... code {code}"),
+            None => "connecting...".to_string(),
+        };
+        let mut t = format!("Odin's Mirror - {}", if self.host_name.is_empty() { &status } else { &self.host_name });
         if let Some(m) = self.current_monitor {
             t.push_str(&format!(" - monitor {}", m + 1));
         }
@@ -1377,12 +1393,12 @@ impl ApplicationHandler<UiEvent> for App {
 
     fn user_event(&mut self, el: &ActiveEventLoop, ev: UiEvent) {
         match ev {
-            UiEvent::Waiting => {
-                self.waiting = true;
+            UiEvent::Waiting(code) => {
+                self.waiting = Some(code);
                 self.update_title();
             }
             UiEvent::Connected { host_name } => {
-                self.waiting = false;
+                self.waiting = None;
                 self.host_name = host_name;
                 self.update_title();
             }

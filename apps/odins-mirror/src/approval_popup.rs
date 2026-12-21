@@ -112,7 +112,7 @@ impl ApprovalPopup {
                                 t::separator(ui);
                                 ui.add_space(6.0);
                             }
-                            request_body(ui, state, r);
+                            request_body(ui, state, r, false);
                         }
                     })
                 });
@@ -138,8 +138,10 @@ impl ApprovalPopup {
     }
 }
 
-/// Who is asking, and the Allow / Deny buttons. Shared with the in-app card.
-pub fn request_body(ui: &mut Ui, state: &HostState, r: &ApprovalRequest) {
+/// Who is asking, and the Allow / Deny buttons. Trusting a device for good is
+/// only offered in the app itself (`in_app`), not in a corner notification
+/// that appears under someone's mouse.
+pub fn request_body(ui: &mut Ui, state: &HostState, r: &ApprovalRequest, in_app: bool) {
     let left = APPROVAL_TIMEOUT.saturating_sub(r.since.elapsed()).as_secs();
     ui.horizontal(|ui| match &r.friend {
         Some(f) => {
@@ -152,20 +154,70 @@ pub fn request_body(ui: &mut Ui, state: &HostState, r: &ApprovalRequest) {
         }
         None => {
             ui.label(RichText::new(&r.name).strong().size(t::BODY));
-            pill(ui, "Not a friend", WARN);
+            if !r.pairing {
+                pill(ui, "Not a friend", WARN);
+            }
             ui.label(RichText::new(format!("from {}", r.addr.ip())).small().color(MUTED));
         }
     });
-    ui.label(RichText::new("wants to view and control this PC.").color(MUTED));
+    let wants = if r.pairing { "wants this PC to trust it." } else { "wants to view and control this PC." };
+    ui.label(RichText::new(wants).color(MUTED));
+    let asking = egui::Id::unique(("trust", r.id));
+    if in_app && ui.data(|d| d.get_temp(asking).unwrap_or(false)) {
+        trust_question(ui, state, r, asking);
+        return;
+    }
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        if t::button(ui, "Allow").clicked() {
+        if !r.pairing && t::button(ui, "Allow").clicked() {
             state.answer(r.id, true);
+        }
+        if in_app && r.fingerprint.is_some() && t::button(ui, "Always trust...").clicked() {
+            ui.data_mut(|d| d.insert_temp(asking, true));
         }
         if t::button(ui, "Deny").clicked() {
             state.answer(r.id, false);
         }
-        ui.label(RichText::new(format!("Declined automatically in {left} s")).small().color(MUTED));
+        let left = if r.pairing && !in_app {
+            format!("Open Odin's Mirror to answer ({left} s)")
+        } else {
+            format!("Declined automatically in {left} s")
+        };
+        ui.label(RichText::new(left).small().color(MUTED));
+    });
+}
+
+/// The second step of trusting a device: what it means, and the code to compare.
+fn trust_question(ui: &mut Ui, state: &HostState, r: &ApprovalRequest, asking: egui::Id) {
+    let failed = asking.with("failed");
+    ui.add_space(4.0);
+    ui.label("A trusted device can connect, control this PC, put it to sleep and turn it off at any time, without asking, until you revoke it in Settings > Access.");
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label("Its screen must show this code:");
+        ui.label(RichText::new(&r.code).strong().size(t::LARGE));
+    });
+    ui.label(RichText::new("If it shows a different one, someone is intercepting the connection: choose Deny.").small().color(WARN));
+    let blocked = state.trust_blocked();
+    if let Some(why) = blocked {
+        ui.label(RichText::new(why).color(WARN));
+    }
+    if let Some(e) = ui.data(|d| d.get_temp::<String>(failed)) {
+        ui.label(RichText::new(e).color(t::BAD));
+    }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if ui.add_enabled_ui(blocked.is_none(), |ui| t::button(ui, "Codes match, trust it")).inner.clicked() {
+            if let Err(e) = state.trust(r.id) {
+                ui.data_mut(|d| d.insert_temp(failed, e));
+            }
+        }
+        if t::button(ui, "Deny").clicked() {
+            state.answer(r.id, false);
+        }
+        if t::button(ui, "Back").clicked() {
+            ui.data_mut(|d| d.insert_temp(asking, false));
+        }
     });
 }
 

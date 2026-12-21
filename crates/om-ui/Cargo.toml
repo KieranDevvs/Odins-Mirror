@@ -1,0 +1,9 @@
+[package]
+name = "om-ui"
+description = "Odin's Mirror's skinned egui controls, shared by the desktop and phone apps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+egui = { version = "0.37", default-features = false }

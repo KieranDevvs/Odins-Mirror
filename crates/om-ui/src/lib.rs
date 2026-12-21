@@ -13,9 +13,10 @@
 //! paint what the original `PaintHook`s did; global [`Visuals`] carry the
 //! palette for everything else (sliders, scrollbars, tooltips).
 
-use std::sync::Arc;
+pub mod auto;
 
-use crate::automation as auto;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use egui::{
     pos2, vec2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Galley, Mesh, Painter, Pos2, Rect, Response, RichText,
@@ -96,6 +97,39 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+// ---------------------------------------------------------------- touch
+
+static TOUCH: AtomicBool = AtomicBool::new(false);
+
+/// For phones: controls are big enough for a thumb, and lines are as thick as
+/// the font's pixels, so the whole skin is scaled up together. Call
+/// `whole_pixels` every frame too.
+pub fn use_touch() {
+    TOUCH.store(true, Ordering::Relaxed);
+}
+
+fn touch() -> bool {
+    TOUCH.load(Ordering::Relaxed)
+}
+
+/// Height of a button meant for a thumb.
+pub const TOUCH_H: f32 = 46.0;
+
+/// Scale to a whole number of screen pixels per point, which the pixel font
+/// needs to stay sharp (phones have scales such as 2.625).
+pub fn whole_pixels(ctx: &egui::Context) {
+    let native = ctx.native_pixels_per_point().unwrap_or(1.0);
+    let width = ctx.content_rect().width() * ctx.pixels_per_point();
+    let mut scale = native.round().max(1.0);
+    // Never so big that a narrow screen can't fit a row.
+    while scale > 1.0 && width / scale < 320.0 {
+        scale -= 1.0;
+    }
+    if (ctx.pixels_per_point() - scale).abs() > 0.001 {
+        ctx.set_zoom_factor(scale / native);
+    }
+}
+
 // ---------------------------------------------------------------- global style
 
 pub fn apply(ctx: &egui::Context) {
@@ -151,13 +185,14 @@ pub fn apply(ctx: &egui::Context) {
 /// Collects shapes, so chrome can be painted *behind* content laid out first.
 struct Canvas {
     shapes: Vec<Shape>,
-    /// One physical pixel, in points.
+    /// The width of the skin's lines: one physical pixel, in points (or one
+    /// of the font's pixels with `use_touch`).
     one: f32,
 }
 
 impl Canvas {
     fn new(ui: &Ui) -> Self {
-        Self { shapes: Vec::new(), one: 1.0 / ui.ctx().pixels_per_point() }
+        Self { shapes: Vec::new(), one: if touch() { 1.0 } else { 1.0 / ui.ctx().pixels_per_point() } }
     }
 
     fn add(&mut self, s: impl Into<Shape>) {
@@ -343,6 +378,17 @@ fn paint_button_state(cv: &mut Canvas, r: Rect, hovered: bool, down: bool, latch
 fn button_impl(ui: &mut Ui, text: &str, pad: egui::Vec2, size: f32, on: bool) -> Response {
     let tsize = layout(ui, text, size, TEXT).size();
     let want = vec2(tsize.x + pad.x * 2.0, (tsize.y + pad.y * 2.0).max(22.0));
+    button_sized(ui, text, want, size, on, None)
+}
+
+/// A thumb-sized button of a given width. `color` tints the text (a warning
+/// for things that can't be undone).
+pub fn touch_button(ui: &mut Ui, text: &str, width: f32, on: bool, color: Option<Color32>) -> Response {
+    button_sized(ui, text, vec2(width.floor(), TOUCH_H), BODY, on, color)
+}
+
+fn button_sized(ui: &mut Ui, text: &str, want: egui::Vec2, size: f32, on: bool, tint: Option<Color32>) -> Response {
+    let tsize = layout(ui, text, size, TEXT).size();
     let (rect, resp) = ui.allocate_exact_size(want, Sense::click());
     auto::record(ui, "button", text, if on { "on" } else { "" }, rect);
     if ui.is_rect_visible(rect) {
@@ -352,6 +398,8 @@ fn button_impl(ui: &mut Ui, text: &str, pad: egui::Vec2, size: f32, on: bool) ->
         paint_button_state(&mut cv, rect, enabled && resp.hovered(), down, on, ui.visuals().panel_fill);
         let color = if !enabled {
             g(110)
+        } else if let Some(c) = tint {
+            c
         } else if on {
             TEXT
         } else {
@@ -846,12 +894,12 @@ pub fn tab_bar<T: PartialEq + Copy, R>(
     items: &[(T, &str)],
     right: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    const H: f32 = 30.0;
+    let h = if touch() { 40.0 } else { 30.0 };
     const SLANT: f32 = 9.0;
     const PAD: f32 = 18.0;
     const LOWER: f32 = 4.0;
     let width = ui.available_width();
-    let (strip, _) = ui.allocate_exact_size(vec2(width, H), Sense::hover());
+    let (strip, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
     let mut cv = Canvas::new(ui);
     let one = cv.one;
     let (top, bottom) = (strip.top(), strip.bottom());
@@ -970,7 +1018,7 @@ pub fn password_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) ->
 
 fn text_field_ex(ui: &mut Ui, text: &mut String, hint: &str, width: f32, password: bool) -> Response {
     let slot = ui.painter().add(Shape::Noop);
-    let inner = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
+    let inner = egui::Frame::NONE.inner_margin(if touch() { egui::Margin::symmetric(8, 13) } else { egui::Margin::symmetric(6, 4) }).show(ui, |ui| {
         ui.add(
             egui::TextEdit::singleline(text)
                 .hint_text(hint)
@@ -1217,6 +1265,8 @@ pub enum Controls {
     Window { maximized: bool },
     /// Close only (overlay).
     CloseOnly,
+    /// None: the system handles that (phones).
+    None,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1396,7 +1446,8 @@ pub fn form_inset<R>(
 
     // Title text (shadowed, centred and nudged left as in the original), icon.
     let tsize = layout(ui, title, TITLE, TEXT).size();
-    let tpos = pos2((x0 + (w - tsize.x) / 2.0 - 20.0).round(), text_top(y0 + HEADER_OFFSET, y0 + HEADER, TITLE));
+    let nudge = if controls == Controls::None { 0.0 } else { 20.0 };
+    let tpos = pos2((x0 + (w - tsize.x) / 2.0 - nudge).round(), text_top(y0 + HEADER_OFFSET, y0 + HEADER, TITLE));
     shadow_text(&mut cv, ui, tpos, title, TITLE, TEXT);
     if let Some(tex) = icon {
         let ir = Rect::from_min_size(at(11.0, 4.0), vec2(16.0, 16.0));
@@ -1409,6 +1460,7 @@ pub fn form_inset<R>(
         Controls::Window { maximized: false } => &[WinButton::Minimize, WinButton::Maximize, WinButton::Close],
         Controls::Window { maximized: true } => &[WinButton::Minimize, WinButton::Restore, WinButton::Close],
         Controls::CloseOnly => &[WinButton::Close],
+        Controls::None => &[],
     };
     const BW: f32 = 20.0;
     let mut bx = x0 + w - 7.0;

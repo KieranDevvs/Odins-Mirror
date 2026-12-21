@@ -138,7 +138,8 @@ pub fn with_port(address: &str, port: u16) -> String {
 pub enum SessionStatus {
     Connecting,
     /// The host is asking its user to allow this connection.
-    Waiting,
+    /// For the host's yes; the code both screens show meanwhile.
+    Waiting(String),
     Connected { host_name: String, fingerprint: String },
     Closed(String),
 }
@@ -280,8 +281,8 @@ fn spawn_viewer(target: &Target, name: &str, prefs: ViewerPrefs) -> Result<Child
 }
 pub fn parse_status(line: &str) -> Option<SessionStatus> {
     let rest = line.strip_prefix("@status ")?;
-    if rest == "waiting" {
-        return Some(SessionStatus::Waiting);
+    if let Some(code) = rest.strip_prefix("waiting ") {
+        return Some(SessionStatus::Waiting(code.to_string()));
     }
     if let Some(r) = rest.strip_prefix("connected ") {
         let (fp, host) = r.split_once(' ').unwrap_or((r, ""));
@@ -316,7 +317,7 @@ mod tests {
         );
         assert_eq!(parse_status("@status closed the host declined"), Some(SessionStatus::Closed("the host declined".into())));
         assert_eq!(parse_status("random log line"), None);
-        assert_eq!(parse_status("@status waiting"), Some(SessionStatus::Waiting));
+        assert_eq!(parse_status("@status waiting ABCD-2345"), Some(SessionStatus::Waiting("ABCD-2345".into())));
     }
 
     #[test]

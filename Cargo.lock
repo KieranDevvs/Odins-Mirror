@@ -3581,6 +3581,7 @@ dependencies = [
  "om-net",
  "om-proto",
  "om-sign",
+ "om-ui",
  "om-video",
  "pollster",
  "postcard",
@@ -3702,6 +3703,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "om-remote"
+version = "1.5.0"
+dependencies = [
+ "anyhow",
+ "om-net",
+ "om-proto",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "om-sign"
 version = "1.5.0"
 dependencies = [
@@ -3709,6 +3721,13 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.3.4",
  "sha2",
+]
+
+[[package]]
+name = "om-ui"
+version = "1.5.0"
+dependencies = [
+ "egui",
 ]
 
 [[package]]

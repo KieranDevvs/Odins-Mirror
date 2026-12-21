@@ -9,6 +9,8 @@ mod border;
 mod congestion;
 mod cursor;
 mod input;
+pub mod power;
+pub mod trust;
 pub mod config;
 pub mod presence;
 pub mod upnp;
@@ -94,6 +96,8 @@ pub struct HostState {
     /// The mouse pointer, for viewers to draw themselves (None where
     /// unsupported: it stays in the video then).
     cursor: Option<Arc<cursor::CursorWatch>>,
+    /// Devices let in without asking, and allowed to send commands.
+    pub trust: trust::TrustStore,
 }
 
 /// The clipboard policy for one viewer, from the host's side.
@@ -155,6 +159,14 @@ pub struct ApprovalRequest {
     pub friend: Option<String>,
     pub addr: SocketAddr,
     pub since: Instant,
+    /// Asking to be trusted from now on, not to watch: only `HostState::trust`
+    /// says yes to that.
+    pub pairing: bool,
+    /// The device's proven fingerprint (none from a device without a key,
+    /// which can't be trusted).
+    pub fingerprint: Option<String>,
+    /// The same code is on the device's screen (see `om_net::pairing_code`).
+    pub code: String,
 }
 
 struct Approval {
@@ -194,8 +206,37 @@ impl HostState {
         }
     }
 
-    /// Let a waiting viewer in, or turn them away.
+    /// Why trust can't be given right now, if it can't: a viewer with the
+    /// keyboard or mouse could be the one clicking.
+    pub fn trust_blocked(&self) -> Option<&'static str> {
+        let someone = self.clients.lock().unwrap().iter().any(|c| c.allowed() != Allowed { keyboard: false, mouse: false });
+        someone.then_some("Turn off viewers' Keyboard and Mouse first (This PC, Watching now), so only someone at this PC can say yes.")
+    }
+
+    /// Trust the device behind a waiting request from now on, and let it in.
+    /// The only way a device becomes trusted.
+    pub fn trust(&self, id: u64) -> Result<(), String> {
+        if let Some(why) = self.trust_blocked() {
+            return Err(why.into());
+        }
+        let req = self.approvals.lock().unwrap().iter().find(|a| a.req.id == id).map(|a| a.req.clone());
+        let req = req.ok_or("They're no longer waiting.")?;
+        let fp = req.fingerprint.ok_or("That device has no key to know it by.")?;
+        self.trust.grant(&fp, &req.name).map_err(|e| format!("{e:#}"))?;
+        self.finish(id, true);
+        Ok(())
+    }
+
+    /// Let a waiting viewer in this once, or turn them away.
     pub fn answer(&self, id: u64, allow: bool) {
+        let pairing = self.approvals.lock().unwrap().iter().any(|a| a.req.id == id && a.req.pairing);
+        if allow && pairing {
+            return; // That takes `trust`.
+        }
+        self.finish(id, allow);
+    }
+
+    fn finish(&self, id: u64, allow: bool) {
         let found = {
             let mut list = self.approvals.lock().unwrap();
             list.iter().position(|a| a.req.id == id).map(|i| list.remove(i))
@@ -213,10 +254,13 @@ impl HostState {
         }
     }
 
-    async fn ask(&self, name: &str, friend: Option<String>, addr: SocketAddr, conn: &Connection) -> Verdict {
+    async fn ask(&self, name: &str, friend: Option<String>, pairing: bool, conn: &Connection) -> Verdict {
+        let addr = conn.remote_address();
+        let Ok(code) = om_net::pairing_code(conn) else { return Verdict::GaveUp };
+        let fingerprint = om_net::peer_fingerprint(conn);
         let id = self.next_approval.fetch_add(1, Ordering::Relaxed);
         let (reply, rx) = tokio::sync::oneshot::channel();
-        let req = ApprovalRequest { id, name: name.to_string(), friend, addr, since: Instant::now() };
+        let req = ApprovalRequest { id, name: name.to_string(), friend, addr, since: Instant::now(), pairing, fingerprint, code };
         {
             let mut list = self.approvals.lock().unwrap();
             if list.len() >= MAX_WAITING || list.iter().any(|a| a.req.addr.ip() == addr.ip()) {
@@ -286,7 +330,7 @@ struct Server {
 pub struct HostService {
     pub state: Arc<HostState>,
     rt: tokio::runtime::Handle,
-    identity: om_net::HostIdentity,
+    identity: om_net::Identity,
     overrides: Overrides,
     server: Mutex<Option<Server>>,
     pub sharing: Mutex<Sharing>,
@@ -315,7 +359,7 @@ impl HostService {
         overrides: Overrides,
         login: watch::Receiver<Option<SavedAccount>>,
     ) -> Result<Arc<Self>> {
-        let identity = om_net::HostIdentity::load_or_generate(&crate::config_dir())?;
+        let identity = om_net::Identity::load_or_generate(&crate::config_dir(), om_net::Identity::HOST)?;
         let cfg = config.borrow().clone();
         access::set(&cfg.access);
         let video_cfg = overrides.video.clone().unwrap_or_else(|| cfg.video.clone());
@@ -369,6 +413,7 @@ impl HostService {
             // The app window checks for offers twice a second anyway.
             transfers: crate::transfers::Transfers::new(|| {}),
             cursor: cursor::spawn(),
+            trust: trust::TrustStore::load(&crate::config_dir().join("trusted.toml")),
         });
 
         rt.spawn(apply_config_changes(state.clone()));
@@ -701,7 +746,19 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
         .await
         .context("hello timeout")??
         .context("no hello")?;
-    let ClientMsg::Hello { version, name, auth } = hello else { bail!("expected Hello") };
+    // Who this is, as far as trust goes: proven by the handshake.
+    let device = om_net::peer_fingerprint(&conn);
+    // Watching starts here, before trust is looked at, so a revocation can't
+    // slip in between.
+    let changes = state.trust.watch();
+    let since = *changes.borrow();
+    let _guard = AbortOnDrop(tokio::spawn(cut_when_revoked(conn.clone(), state.clone(), device.clone(), changes, since)));
+    let (version, name, auth) = match hello {
+        ClientMsg::Hello { version, name, auth } => (version, name, auth),
+        ClientMsg::Pair { name } => return pair(conn, send, state, &name, device).await,
+        ClientMsg::Control => return control(conn, send, recv, state, device).await,
+        _ => bail!("expected Hello"),
+    };
     if version != PROTOCOL_VERSION {
         om_net::write_msg(
             &mut send,
@@ -713,7 +770,7 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
     }
     // A friend's ticket proves who they are (the identity server vouches);
     // anyone else is just the name they typed.
-    let mut name: String = name.chars().filter(|c| !c.is_control()).take(40).collect();
+    let mut name = clean_name(&name);
     let friend = match auth {
         Auth::Direct => None,
         Auth::Ticket(ticket) => match take_ticket(&state, &ticket).await {
@@ -730,20 +787,15 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
         },
     };
 
-    // Nobody gets in without the person at this PC saying yes.
-    om_net::write_msg(&mut send, &HostMsg::AwaitingApproval).await?;
-    tracing::info!("asking whether to let '{name}' in from {}", conn.remote_address());
-    let refused = match state.ask(&name, friend, conn.remote_address(), &conn).await {
-        Verdict::Allowed => None,
-        Verdict::Denied => Some("the host declined"),
-        Verdict::NoAnswer => Some("the host didn't answer"),
-        Verdict::Busy => Some("the host already has people waiting; try again in a minute"),
-        Verdict::GaveUp => bail!("'{name}' gave up waiting"),
-    };
-    if let Some(reason) = refused {
-        om_net::write_msg(&mut send, &HostMsg::Bye { reason: reason.into() }).await?;
-        say_goodbye(&conn, &mut send).await;
-        bail!("'{name}' not let in: {reason}");
+    // Nobody gets in without the person at this PC saying yes: now, or
+    // earlier by trusting the device.
+    if let Some(d) = state.trust.find(device.as_deref()) {
+        // The name it was trusted by, not what it calls itself today.
+        name = d.name;
+        state.trust.seen(&d.fingerprint);
+        tracing::info!("letting '{name}' in from {}: trusted", conn.remote_address());
+    } else {
+        wait_for_yes(&conn, &mut send, &state, &name, friend, false).await?;
     }
 
     let id = state.next_client.fetch_add(1, Ordering::Relaxed);
@@ -812,6 +864,10 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
                 tokio::select! {
                     m = msgs.recv() => {
                         let Some(msg) = m else { break };
+                        // Nothing already queued counts once they've been cut off.
+                        if conn.close_reason().is_some() {
+                            break;
+                        }
                         match msg? {
                             ClientMsg::Input { ev, pointer } => {
                                 // System shortcuts only if the host allows them
@@ -863,7 +919,7 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
                                     }
                                 }
                             }
-                            ClientMsg::Hello { .. } => {}
+                            ClientMsg::Hello { .. } | ClientMsg::Pair { .. } | ClientMsg::Control | ClientMsg::Command(_) => {}
                         }
                     }
                     changed = settings.changed() => {
@@ -947,6 +1003,164 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
     state.clients.lock().unwrap().retain(|c| c.id != id);
     state.update_audio_active();
     result
+}
+
+fn clean_name(name: &str) -> String {
+    let n: String = name.chars().filter(|c| !c.is_control()).take(40).collect();
+    if n.trim().is_empty() {
+        "Unnamed device".into()
+    } else {
+        n.trim().to_string()
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Runs beside every connection: closes it the moment the host stops trusting
+/// its device, whatever the connection is doing.
+///
+/// `since` was read before anyone looked at whether it's trusted, so however
+/// late this gets to run, no revocation is missed.
+async fn cut_when_revoked(
+    conn: Connection,
+    state: Arc<HostState>,
+    device: Option<String>,
+    mut changes: watch::Receiver<u64>,
+    since: u64,
+) {
+    let Some(device) = device else { return };
+    while changes.changed().await.is_ok() {
+        if state.trust.revoked_since(&device, since) {
+            tracing::warn!("cutting off {}: no longer trusted", conn.remote_address());
+            conn.close(0u32.into(), om_proto::REVOKED.as_bytes());
+            return;
+        }
+    }
+}
+
+/// Ask the person at this PC. `Ok` means yes; otherwise the device has been
+/// told why not.
+async fn wait_for_yes(
+    conn: &Connection,
+    send: &mut om_net::quinn::SendStream,
+    state: &HostState,
+    name: &str,
+    friend: Option<String>,
+    pairing: bool,
+) -> Result<()> {
+    om_net::write_msg(send, &HostMsg::AwaitingApproval).await?;
+    let what = if pairing { "trust" } else { "let in" };
+    tracing::info!("asking whether to {what} '{name}' from {}", conn.remote_address());
+    let reason = match state.ask(name, friend, pairing, conn).await {
+        Verdict::Allowed => return Ok(()),
+        Verdict::Denied => "the host declined",
+        Verdict::NoAnswer => "the host didn't answer",
+        Verdict::Busy => "the host already has people waiting; try again in a minute",
+        Verdict::GaveUp => bail!("'{name}' gave up waiting"),
+    };
+    refuse(conn, send, reason).await?;
+    bail!("'{name}' refused: {reason}");
+}
+
+async fn refuse(conn: &Connection, send: &mut om_net::quinn::SendStream, reason: &str) -> Result<()> {
+    om_net::write_msg(send, &HostMsg::Bye { reason: reason.into() }).await?;
+    say_goodbye(conn, send).await;
+    Ok(())
+}
+
+/// A device asking to be trusted (`ClientMsg::Pair`).
+async fn pair(
+    conn: Connection,
+    mut send: om_net::quinn::SendStream,
+    state: Arc<HostState>,
+    name: &str,
+    device: Option<String>,
+) -> Result<()> {
+    if device.is_none() {
+        refuse(&conn, &mut send, "this device has no key; update the app").await?;
+        bail!("pairing without a certificate");
+    }
+    // Asking again changes nothing for a device that's trusted already.
+    if state.trust.find(device.as_deref()).is_none() {
+        wait_for_yes(&conn, &mut send, &state, &clean_name(name), None, true).await?;
+        // The yes is what's on the list, not the answer to the question.
+        if state.trust.find(device.as_deref()).is_none() {
+            refuse(&conn, &mut send, "the host declined").await?;
+            bail!("not trusted after all");
+        }
+    }
+    om_net::write_msg(&mut send, &HostMsg::Trusted { host_name: state.host_name.clone() }).await?;
+    say_goodbye(&conn, &mut send).await;
+    Ok(())
+}
+
+/// Commands from a trusted device that isn't watching (`ClientMsg::Control`).
+async fn control(
+    conn: Connection,
+    mut send: om_net::quinn::SendStream,
+    mut recv: om_net::quinn::RecvStream,
+    state: Arc<HostState>,
+    device: Option<String>,
+) -> Result<()> {
+    use om_proto::NOT_TRUSTED;
+    let Some(d) = state.trust.find(device.as_deref()) else {
+        refuse(&conn, &mut send, NOT_TRUSTED).await?;
+        bail!("commands refused: not a trusted device");
+    };
+    state.trust.seen(&d.fingerprint);
+    let status = {
+        let (monitors, viewers) = (state.pipelines().descs(), state.clients.lock().unwrap().len() as u32);
+        let host_name = state.host_name.clone();
+        tokio::task::spawn_blocking(move || om_proto::HostStatus {
+            host_name,
+            monitors,
+            viewers,
+            can_sleep: power::can_sleep(),
+            display: power::display_mode(),
+            wake: power::wake_addresses(),
+        })
+        .await?
+    };
+    om_net::write_msg(&mut send, &HostMsg::Status(status)).await?;
+    while let Some(msg) = om_net::read_msg::<ClientMsg>(&mut recv).await? {
+        let ClientMsg::Command(cmd) = msg else { bail!("expected a command") };
+        // Again for every command: it may have been revoked since.
+        let trusted = || state.trust.find(device.as_deref()).is_some();
+        if !trusted() {
+            refuse(&conn, &mut send, NOT_TRUSTED).await?;
+            bail!("command refused: no longer trusted");
+        }
+        tracing::warn!("'{}' ({}): {cmd:?}", d.name, conn.remote_address());
+        use om_proto::HostCommand as C;
+        let leaving = matches!(cmd, C::Sleep | C::Shutdown { .. } | C::Restart { .. });
+        let ready = power::check(cmd).map_err(|e| format!("{e:#}"));
+        if leaving {
+            // Answer while there's still a network to answer on.
+            let go = ready.is_ok();
+            om_net::write_msg(&mut send, &HostMsg::CommandResult(ready)).await?;
+            if !go {
+                continue;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if !trusted() {
+                bail!("command dropped: no longer trusted");
+            }
+        }
+        let r = tokio::task::spawn_blocking(move || power::run(cmd)).await?.map_err(|e| format!("{e:#}"));
+        if let Err(e) = &r {
+            tracing::warn!("{cmd:?}: {e}");
+        }
+        if !leaving {
+            om_net::write_msg(&mut send, &HostMsg::CommandResult(r)).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Let a refused viewer actually receive its Bye before the connection is

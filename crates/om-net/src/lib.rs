@@ -2,6 +2,10 @@
 //!
 //! - TLS 1.3 with a self-signed host certificate. The host prints its SHA-256
 //!   fingerprint; clients can pin it (`--fingerprint`) so nobody can MITM.
+//! - Viewers present a self-signed certificate of their own. TLS makes them
+//!   sign the handshake with its private key, so [`peer_fingerprint`] on the
+//!   host is an identity nobody else can claim, however public it is. It's
+//!   never taken from a message.
 //! - Control: one bidirectional stream, length-prefixed postcard messages.
 //! - Video: one unidirectional stream per frame, so a slow frame never delays
 //!   the next (no head-of-line blocking).
@@ -21,7 +25,8 @@ use quinn::{Connection, Endpoint, RecvStream, SendStream, TransportConfig, VarIn
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, SignatureScheme};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use serde::{de::DeserializeOwned, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -42,38 +47,64 @@ pub const DATAGRAM_BUFFER: usize = 512 * 1024;
 /// bitrate can be several MB).
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
-pub struct HostIdentity {
+/// A device's own key and self-signed certificate. The key never leaves the
+/// device; the certificate's fingerprint names it.
+pub struct Identity {
     pub cert: CertificateDer<'static>,
     pub key: PrivateKeyDer<'static>,
 }
 
-impl HostIdentity {
-    /// Load the identity from `dir`, generating and saving one on first run so
-    /// the fingerprint stays stable across restarts.
-    pub fn load_or_generate(dir: &Path) -> Result<Self> {
-        let cert_path = dir.join("host-cert.der");
-        let key_path = dir.join("host-key.der");
+impl Identity {
+    /// This computer as a host.
+    pub const HOST: &'static str = "host";
+    /// This device as a viewer or remote control.
+    pub const CLIENT: &'static str = "client";
+
+    /// Load the identity called `role` from `dir`, generating and saving one
+    /// on first run so the fingerprint stays stable across restarts.
+    pub fn load_or_generate(dir: &Path, role: &str) -> Result<Self> {
+        let cert_path = dir.join(format!("{role}-cert.der"));
+        let key_path = dir.join(format!("{role}-key.der"));
         if let (Ok(cert), Ok(key)) = (std::fs::read(&cert_path), std::fs::read(&key_path)) {
             return Ok(Self {
                 cert: CertificateDer::from(cert),
                 key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
             });
         }
-        let ck = rcgen::generate_simple_self_signed(vec!["odins-mirror".into()])?;
-        let cert = ck.cert.der().to_vec();
-        let key = ck.signing_key.serialize_der();
+        let id = Self::generate()?;
+        let (cert, key) = (id.cert.as_ref(), id.key.secret_der());
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        std::fs::write(&cert_path, &cert)?;
-        std::fs::write(&key_path, &key)?;
+        std::fs::write(&cert_path, cert)?;
+        write_private(&key_path, key)?;
+        Ok(id)
+    }
+
+    /// A new identity, not saved anywhere.
+    pub fn generate() -> Result<Self> {
+        let ck = rcgen::generate_simple_self_signed(vec!["odins-mirror".into()])?;
         Ok(Self {
-            cert: CertificateDer::from(cert),
-            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
+            cert: CertificateDer::from(ck.cert.der().to_vec()),
+            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der())),
         })
     }
 
     pub fn fingerprint(&self) -> String {
         fingerprint(&self.cert)
     }
+}
+
+/// Write a file only this user can read (on Windows the config folder's own
+/// permissions already see to that).
+fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)?.write_all(data)
 }
 
 pub fn fingerprint(cert: &CertificateDer<'_>) -> String {
@@ -106,11 +137,17 @@ fn transport() -> Arc<TransportConfig> {
     Arc::new(t)
 }
 
-pub fn server_endpoint(addr: SocketAddr, id: &HostIdentity) -> Result<(Endpoint, nat::Nat)> {
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider())
+pub fn server_endpoint(addr: SocketAddr, id: &Identity) -> Result<(Endpoint, nat::Nat)> {
+    let provider = provider();
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_no_client_auth()
+        .with_client_cert_verifier(Arc::new(ProvenClient { provider }))
         .with_single_cert(vec![id.cert.clone()], id.key.clone_key())?;
+    // No session resumption (nor 0-RTT, which could be replayed): every
+    // connection proves its key afresh.
+    tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    tls.send_tls13_tickets = 0;
+    tls.max_early_data_size = 0;
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     cfg.transport_config(transport());
@@ -132,8 +169,8 @@ fn endpoint_on(socket: std::net::UdpSocket, server: Option<quinn::ServerConfig>)
 
 /// Client endpoint. With `pin = None` any host certificate is accepted (trust
 /// on first use) and the caller should show the fingerprint to the user.
-pub fn client_endpoint(pin: Option<&str>) -> Result<(Endpoint, nat::Nat)> {
-    let cfg = client_config(pin)?;
+pub fn client_endpoint(pin: Option<&str>, id: &Identity) -> Result<(Endpoint, nat::Nat)> {
+    let cfg = client_config(pin, id)?;
     // Dual-stack where possible, so both IPv4 and IPv6 hosts are reachable.
     let socket = dual_stack_socket().or_else(|_| std::net::UdpSocket::bind("0.0.0.0:0"))?;
     let (mut ep, nat) = endpoint_on(socket, None)?;
@@ -149,25 +186,92 @@ fn dual_stack_socket() -> std::io::Result<std::net::UdpSocket> {
     Ok(s.into())
 }
 
-/// Config for connecting to a host, pinned to its fingerprint if given.
-pub fn client_config(pin: Option<&str>) -> Result<quinn::ClientConfig> {
+/// Config for connecting to a host as `id`, pinned to the host's fingerprint if given.
+pub fn client_config(pin: Option<&str>, id: &Identity) -> Result<quinn::ClientConfig> {
     let provider = provider();
     let verifier = PinnedVerifier { pin: pin.map(normalise_fp), provider: provider.clone() };
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
-        .with_no_client_auth();
+        .with_client_auth_cert(vec![id.cert.clone()], id.key.clone_key())?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     cfg.transport_config(transport());
     Ok(cfg)
 }
 
-/// Fingerprint of the certificate the peer presented.
+/// Fingerprint of the certificate the peer presented, and proved it has the
+/// key to in this connection's handshake. `None` from a viewer without one.
 pub fn peer_fingerprint(conn: &Connection) -> Option<String> {
     let certs = conn.peer_identity()?.downcast::<Vec<CertificateDer<'static>>>().ok()?;
     certs.first().map(fingerprint)
+}
+
+/// A short code both ends show while pairing, for people to compare: it comes
+/// from this connection's own secrets, so someone relaying between two
+/// connections ends up with a different code on each side. 40 bits, because
+/// they could otherwise retry the handshake until two short codes agree.
+pub fn pairing_code(conn: &Connection) -> Result<String> {
+    // No 0/O or 1/I, which are easily misread.
+    const LETTERS: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    let mut b = [0u8; 8];
+    conn.export_keying_material(&mut b[3..], b"odins-mirror pairing code", b"")
+        .map_err(|_| anyhow::anyhow!("no pairing code for this connection"))?;
+    let bits = u64::from_be_bytes(b);
+    let mut code: String = (0..8).rev().map(|i| LETTERS[(bits >> (i * 5)) as usize & 31] as char).collect();
+    code.insert(4, '-');
+    Ok(code)
+}
+
+/// Host side: any viewer certificate will do, since it's the viewer's own, but
+/// they must sign the handshake with its key. Who is *trusted* is decided
+/// later, by fingerprint. Optional, so that older apps get as far as being
+/// told to update.
+#[derive(Debug)]
+struct ProvenClient {
+    provider: Arc<CryptoProvider>,
+}
+
+impl ClientCertVerifier for ProvenClient {
+    fn client_auth_mandatory(&self) -> bool {
+        false
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("TLS 1.3 only".into()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
+    }
 }
 
 #[derive(Debug)]
@@ -326,4 +430,103 @@ pub async fn send_frame(conn: &Connection, header: &FrameHeader, data: &[u8], re
         }
     }
     Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::client::ResolvesClientCert;
+    use rustls::sign::CertifiedKey;
+
+    fn host() -> (Endpoint, SocketAddr) {
+        let (ep, _) = server_endpoint("127.0.0.1:0".parse().unwrap(), &Identity::generate().unwrap()).unwrap();
+        let addr = ep.local_addr().unwrap();
+        (ep, addr)
+    }
+
+    /// Connect with `cfg`; both ends of the connection (the host's end may fail).
+    async fn meet(host: &Endpoint, addr: SocketAddr, cfg: quinn::ClientConfig) -> (Endpoint, Connection, Result<Connection>) {
+        let ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let accept = async { Ok(host.accept().await.context("closed")?.await?) };
+        let connect = async { ep.connect_with(cfg, addr, "odins-mirror").unwrap().await.unwrap() };
+        let (theirs, ours) = tokio::join!(accept, connect);
+        (ep, ours, theirs)
+    }
+
+    #[tokio::test]
+    async fn a_viewers_fingerprint_is_proven() {
+        let (h, addr) = host();
+        let id = Identity::generate().unwrap();
+        let (_ep, _c, theirs) = meet(&h, addr, client_config(None, &id).unwrap()).await;
+        assert_eq!(peer_fingerprint(&theirs.unwrap()).unwrap(), id.fingerprint());
+    }
+
+    #[derive(Debug)]
+    struct Impostor(Arc<CertifiedKey>);
+    impl ResolvesClientCert for Impostor {
+        fn resolve(&self, _: &[&[u8]], _: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+            Some(self.0.clone())
+        }
+        fn has_certs(&self) -> bool {
+            true
+        }
+    }
+
+    /// Someone who copied a trusted device's certificate (it's public) but
+    /// doesn't have its private key.
+    #[tokio::test]
+    async fn a_copied_certificate_is_refused() {
+        let (h, addr) = host();
+        let (victim, attacker) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let key = rustls::crypto::ring::sign::any_supported_type(&attacker.key).unwrap();
+        let ck = Arc::new(CertifiedKey::new(vec![victim.cert.clone()], key));
+        let p = provider();
+        let mut tls = rustls::ClientConfig::builder_with_provider(p.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinnedVerifier { pin: None, provider: p }))
+            .with_client_cert_resolver(Arc::new(Impostor(ck)));
+        tls.alpn_protocols = vec![ALPN.to_vec()];
+        let cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+        let (_ep, _c, theirs) = meet(&h, addr, cfg).await;
+        let e = theirs.expect_err("the host must refuse the handshake");
+        assert!(format!("{e:#}").to_lowercase().contains("signature"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn pairing_codes_match_only_on_the_same_connection() {
+        let (h, addr) = host();
+        let id = Identity::generate().unwrap();
+        let (_e1, a, b) = meet(&h, addr, client_config(None, &id).unwrap()).await;
+        let code = pairing_code(&a).unwrap();
+        assert_eq!(code, pairing_code(&b.unwrap()).unwrap());
+        assert_eq!(code.len(), 9);
+        // The same two devices again, as a relay in the middle would see it.
+        let (_e2, c, _d) = meet(&h, addr, client_config(None, &id).unwrap()).await;
+        assert_ne!(code, pairing_code(&c).unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_wrong_host_is_refused() {
+        let (h, addr) = host();
+        let id = Identity::generate().unwrap();
+        let other = Identity::generate().unwrap().fingerprint();
+        let ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let accept = tokio::spawn(async move { h.accept().await.unwrap().await.is_ok() });
+        let r = ep.connect_with(client_config(Some(&other), &id).unwrap(), addr, "odins-mirror").unwrap().await;
+        assert!(r.is_err());
+        assert!(!accept.await.unwrap());
+    }
+
+    #[test]
+    fn identities_are_kept() {
+        let dir = std::env::temp_dir().join(format!("om-net-id-{}", std::process::id()));
+        let a = Identity::load_or_generate(&dir, Identity::CLIENT).unwrap().fingerprint();
+        let b = Identity::load_or_generate(&dir, Identity::CLIENT).unwrap().fingerprint();
+        let host = Identity::load_or_generate(&dir, Identity::HOST).unwrap().fingerprint();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(a, b);
+        assert_ne!(a, host, "viewing and hosting use separate keys");
+    }
 }
