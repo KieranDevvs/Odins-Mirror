@@ -114,7 +114,7 @@ pub async fn dial(id: &Identity, to: &To) -> Result<Reached> {
             return Err(incompatible_or(e));
         }
         bail!(
-            "Couldn't reach {friend}'s {host_name}. Both networks block incoming connections (strict NAT). Turning on UPnP on either router, or forwarding UDP {} on {friend}'s router, usually fixes this.",
+            "Couldn't reach {host_name}. Both networks block incoming connections (strict NAT). Turning on UPnP on either router, or forwarding UDP {} on its router, usually fixes this.",
             candidates.first().map_or(47800, |a| a.port())
         );
     };

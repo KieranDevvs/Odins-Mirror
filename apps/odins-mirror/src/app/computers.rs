@@ -4,12 +4,12 @@
 //! done to a row is in its menu (right-click), and a double click opens it.
 
 use egui::{Color32, RichText};
-use om_proto::identity::{FriendList, Machine};
+use om_proto::identity::{FriendList, Machine, MyDevice};
 use om_remote::fleet::{describe, Ask, Live, Target as Remote};
 use om_remote::Error;
 
 use super::{how_long, App, Pending, SettingsPage, SharingKey, Tab};
-use om_friends::account::Cmd as AccountCmd;
+use om_friends::account::{AccountState, Cmd as AccountCmd};
 use om_friends::upnp::UpnpStatus;
 use crate::host::{Allowed, HostConfig, Sharing};
 use crate::launcher::{self, RecentHost, SessionStatus, Target, Via, ViewerSession};
@@ -86,7 +86,7 @@ impl App {
         requests(ui, &list, &mut acts);
         self.this_pc(ui, cfg, &mut acts);
         ui.add_space(8.0);
-        self.my_computers(ui, &list, &mut acts);
+        self.my_computers(ui, &st, &mut acts);
         self.friends(ui, &list, signed_in, &mut acts);
 
         ui.vertical_centered(|ui| ui.label(RichText::new("Right-click anything here for more. Double-click a computer to open it.").color(MUTED)));
@@ -328,8 +328,32 @@ impl App {
         })
     }
 
-    fn my_computers(&mut self, ui: &mut egui::Ui, list: &FriendList, acts: &mut Vec<Act>) {
-        let mine: Vec<RecentHost> = self.client.recent.iter().filter(|r| shared_by(r, list).is_none()).cloned().collect();
+    /// How to reach a saved computer through an account, ours or a friend's.
+    fn through(&self, r: &RecentHost, st: &AccountState) -> Option<Whom> {
+        let own = self.client.account.as_ref().zip(r.fingerprint.as_deref()).and_then(|(me, f)| Some(Whom::Friend(me.username.clone(), st.mine_with(f)?)));
+        own.or_else(|| shared_by(r, &st.friends))
+    }
+
+    fn is_me(&self, user: &str) -> bool {
+        self.client.account.as_ref().is_some_and(|a| a.username == user)
+    }
+
+    /// Those saved by address, and what else is signed in to this account.
+    fn my_computers(&mut self, ui: &mut egui::Ui, st: &AccountState, acts: &mut Vec<Act>) {
+        let me = self.client.account.as_ref().map(|a| a.username.clone());
+        let list = me.as_ref().map(|me| st.everyone(me)).unwrap_or_default();
+        // A friend's own group has it, unless it's ours as well.
+        let mine: Vec<RecentHost> = self.client.recent.iter().filter(|r| !matches!(self.through(r, st), Some(Whom::Friend(f, _)) if !self.is_me(&f))).cloned().collect();
+        let devices: Vec<MyDevice> = st
+            .mine
+            .iter()
+            .filter(|_| me.is_some())
+            .filter(|d| match &d.shared {
+                Some(s) => !mine.iter().any(|r| r.fingerprint.as_ref() == Some(&s.fingerprint)),
+                None => !mine.iter().any(|r| r.host_name == d.name),
+            })
+            .cloned()
+            .collect();
         // Viewers of something that has no row: a new address, or a friend's
         // computer that has since gone.
         let others: Vec<(u64, String)> = self
@@ -344,8 +368,16 @@ impl App {
             .map(|s| (s.id, s.address.clone()))
             .collect();
         card(ui, "My computers", |ui| {
-            if mine.is_empty() && others.is_empty() {
-                ui.label(RichText::new("Add a computer by its address, above. It stays here once you've connected.").color(MUTED));
+            if mine.is_empty() && others.is_empty() && devices.is_empty() {
+                let text = if me.is_some() {
+                    "Add a computer by its address, above, or sign in to your account on it. Either way it shows up here."
+                } else {
+                    "Add a computer by its address, above. It stays here once you've connected."
+                };
+                ui.label(RichText::new(text).color(MUTED));
+            }
+            if me.is_some() && st.old_server {
+                ui.label(RichText::new("Your identity server needs updating to show your other devices here.").color(MUTED));
             }
             for (id, address) in others {
                 self.computer(ui, Whom::Session(id), &address, "", None, acts);
@@ -354,6 +386,18 @@ impl App {
                 self.computer(ui, Whom::Direct(r.address.clone()), r.title(), &r.address, Some(r), acts);
                 if self.controls.is_asking(&r.address) {
                     self.controls.show(ui, &self.client);
+                }
+            }
+            for (n, d) in devices.iter().enumerate() {
+                match (&d.shared, &me) {
+                    (Some(s), Some(me)) => {
+                        let machine = Machine { id: s.machine, name: d.name.clone(), accepts_friends: true };
+                        self.computer(ui, Whom::Friend(me.clone(), machine), &d.name, "Signed in to your account", None, acts);
+                    }
+                    _ => {
+                        let item = ListItem { title: &d.name, detail: "Start sharing on it to connect", detail_color: MUTED, child: false };
+                        let _ = list_item(ui, ("resting", n), item, |ui| pill(ui, "Not shared", MUTED));
+                    }
                 }
             }
         });
@@ -365,16 +409,20 @@ impl App {
     fn computer(&mut self, ui: &mut egui::Ui, whom: Whom, title: &str, detail: &str, saved: Option<&RecentHost>, acts: &mut Vec<Act>) {
         let live = saved.and_then(|r| self.controls.live(r));
         // It may be open through its owner's account instead.
-        let through = saved.and_then(|r| shared_by(r, &self.account.state().friends));
+        let st = self.account.state();
+        let through = saved.and_then(|r| self.through(r, &st));
         let sess = self.session_of(&whom).into_iter().chain(through.as_ref().and_then(|t| self.session_of(t))).max_by_key(|s| s.status().is_open());
         let sess = sess.map(|s| (s.id, s.status()));
-        // Shared by a friend right now: it's on, whether or not its address
+        // Shared through an account right now: it's on, whether or not its address
         // (if that's known) works from here.
         let shared = matches!(whom, Whom::Friend(..)) || through.is_some();
-        let unreachable = live.as_ref().is_some_and(|l| matches!(l.state, Some(Err(Error::Unreachable))));
+        // (Or its address is something else's by now.)
+        let unreachable = live.as_ref().is_some_and(|l| matches!(&l.state, Some(Err(e)) if matches!(e, Error::Unreachable) || shared && matches!(e, Error::WrongHost)));
         let mut state = state_of(sess.as_ref().map(|s| &s.1), live.as_ref());
         if shared && (state.pill.is_none() || unreachable && !sess.as_ref().is_some_and(|s| s.1.is_open())) {
             state.pill = Some(("On".into(), GOOD));
+        } else if unreachable && sess.as_ref().is_none_or(|s| !s.1.is_open()) && self.client.account.is_some() && saved.is_some_and(|r| st.resting(&r.host_name)) {
+            state.pill = Some(("Not shared".into(), MUTED));
         }
         // The way in that works.
         let whom = match &through {
@@ -423,7 +471,7 @@ impl App {
                         acts.push(Act::Open(whom.clone()));
                     }
                     if let Some(Whom::Friend(friend, machine)) = &through {
-                        if self.client.account.is_some() && m.item(&*format!("Connect through {friend}")) {
+                        if self.client.account.is_some() && m.item(&*format!("Connect through {}", if self.is_me(friend) { "your account" } else { friend })) {
                             acts.push(Act::Open(Whom::Friend(friend.clone(), Machine { name: title.to_string(), ..machine.clone() })));
                         }
                     }

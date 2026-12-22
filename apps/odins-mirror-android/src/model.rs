@@ -169,12 +169,15 @@ impl Model {
         let (id, repaint) = (Arc::new(id), ctx.clone());
         let fleet = Fleet::new(id.clone(), rt.handle().clone(), move || repaint.request_repaint());
         let repaint = ctx.clone();
-        let account = Account::start(rt.handle(), shared.signed_in.clone(), move || repaint.request_repaint());
-        let repaint = ctx.clone();
-        let host = Host::new(&dir, shared.device_name.clone(), rt.handle().clone(), account.saved.clone(), move || repaint.request_repaint())?;
-        let repaint = ctx.clone();
-        let updates = Updates::start(rt.handle(), !shared.no_update_check, move || repaint.request_repaint());
+        let check = !shared.no_update_check;
+        let (signed_in, device_name) = (shared.signed_in.clone(), shared.device_name.clone());
         let shared = Arc::new(Mutex::new(shared));
+        let named = shared.clone();
+        let account = Account::start(rt.handle(), signed_in, move || named.lock().unwrap().device_name.clone(), move || repaint.request_repaint());
+        let repaint = ctx.clone();
+        let host = Host::new(&dir, device_name, rt.handle().clone(), account.saved.clone(), move || repaint.request_repaint())?;
+        let repaint = ctx.clone();
+        let updates = Updates::start(rt.handle(), check, move || repaint.request_repaint());
         // Keep the sign-in when it changes (signed in, out, or expired).
         let (mut saved, keep, to) = (account.saved.clone(), shared.clone(), path.clone());
         rt.spawn(async move {
@@ -323,7 +326,7 @@ impl Model {
             At::Address { address, fingerprint } => To::Address { address: address.clone(), pin: fingerprint.clone() },
             At::Friend { friend, machine } => {
                 // Its number may have changed since.
-                let now = Via { friend: friend.clone(), name: machine.name.clone() }.find(&self.account.state().friends);
+                let now = Via { friend: friend.clone(), name: machine.name.clone() }.find(&self.account.state().everyone(&account.username));
                 let machine = Some(now.map_or(machine.id, |m| m.id));
                 To::Friend(route::To { server: account.server, token: account.token, friend: friend.clone(), machine })
             }

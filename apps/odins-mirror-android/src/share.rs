@@ -219,7 +219,7 @@ fn details(m: &mut Menu, host: &Host, address: Option<&str>, upnp: &UpnpStatus) 
         match &*host.presence.lock().unwrap() {
             PresenceStatus::Off => m.note("Sign in (Settings > Account) and your friends can ask to connect", TEXT),
             PresenceStatus::Connecting => m.note("Telling the identity server...", TEXT),
-            PresenceStatus::Online { username } => m.note(&format!("{username}'s friends see this phone"), GOOD),
+            PresenceStatus::Online { username } => m.note(&format!("{username}'s other devices and friends see this phone"), GOOD),
             PresenceStatus::Failed(why) => m.note(why, WARN),
         }
     }
@@ -415,8 +415,9 @@ fn installed() -> Vec<(String, String)> {
 fn who(ui: &mut Ui, r: &ApprovalRequest) {
     let machine = r.friend.as_ref().and_then(|f| r.name.strip_prefix(f.as_str())).map(|m| m.trim().trim_matches(['(', ')']));
     ui.horizontal(|ui| {
-        ui.label(RichText::new(r.friend.as_ref().unwrap_or(&r.name)).strong().size(t::LARGE).color(TEXT));
+        ui.label(RichText::new(r.friend.as_ref().filter(|_| !r.own).unwrap_or(&r.name)).strong().size(t::LARGE).color(TEXT));
         match &r.friend {
+            Some(_) if r.own => pill(ui, "Your account", GOOD),
             Some(_) => pill(ui, "Friend", GOOD),
             None if !r.pairing => pill(ui, "Not a friend", WARN),
             None => {}

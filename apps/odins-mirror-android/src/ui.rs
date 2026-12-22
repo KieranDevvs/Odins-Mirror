@@ -214,12 +214,39 @@ impl App {
         ui.add_space(4.0);
         let computers = self.model.get().computers.clone();
         card(ui, "My computers", |ui| {
-            let mine: Vec<_> = computers.iter().filter(|c| shared_by(c, &friends).is_none()).collect();
-            if mine.is_empty() {
-                note(ui, "Add a computer or phone running Odin's Mirror by its address, above. It's under This PC or This phone in the app there.", MUTED);
+            let me = self.model.get().signed_in.as_ref().map(|a| a.username.clone());
+            let own = |c: &Computer| me.is_some().then(|| st.mine_with(&c.fingerprint)).flatten();
+            let mine: Vec<_> = computers.iter().filter(|c| own(c).is_some() || shared_by(c, &friends).is_none()).collect();
+            let devices: Vec<_> = st
+                .mine
+                .iter()
+                .filter(|_| me.is_some())
+                .filter(|d| match &d.shared {
+                    Some(s) => !mine.iter().any(|c| c.fingerprint == s.fingerprint),
+                    None => !mine.iter().any(|c| c.name == d.name),
+                })
+                .collect();
+            if me.is_some() && st.old_server {
+                note(ui, "Your identity server needs updating to show your other devices here.", MUTED);
+            }
+            if mine.is_empty() && devices.is_empty() {
+                note(ui, "Add a computer or phone running Odin's Mirror by its address, above (it's under This PC or This phone in the app there), or sign in to the same account on it.", MUTED);
             }
             for c in mine {
-                self.computer(ui, c, None, &mut acts);
+                let machine = own(c);
+                self.computer(ui, c, me.as_deref().zip(machine.as_ref()), &mut acts);
+            }
+            for (n, d) in devices.into_iter().enumerate() {
+                match (&d.shared, &me) {
+                    (Some(s), Some(me)) => {
+                        let machine = Machine { id: s.machine, name: d.name.clone(), accepts_friends: true };
+                        self.shared_device(ui, me, &machine, "Signed in to your account", &mut acts);
+                    }
+                    _ => {
+                        let item = ListItem { title: &d.name, detail: "Start sharing on it to connect", detail_color: MUTED, child: false };
+                        let _ = list_item(ui, ("resting", n), item, |ui| pill(ui, "Not shared", MUTED));
+                    }
+                }
             }
         });
         ui.add_space(4.0);
@@ -281,10 +308,21 @@ impl App {
     /// what it is to the identity server.
     pub(crate) fn computer(&mut self, ui: &mut Ui, c: &Computer, shared: Option<(&str, &Machine)>, acts: &mut Vec<Act>) {
         let l = self.model.fleet.get(&c.fingerprint);
-        let unreachable = matches!(l.state, None | Some(Err(Error::Unreachable)));
-        // Shared by a friend right now: it's on, whether or not its address
+        // (Or its address is something else's by now.)
+        let unreachable = match l.state {
+            None | Some(Err(Error::Unreachable)) => true,
+            Some(Err(Error::WrongHost)) => shared.is_some(),
+            _ => false,
+        };
+        // Shared through an account right now: it's on, whether or not its address
         // works from here.
-        let (state, color) = if unreachable && shared.is_some() { ("On", GOOD) } else { state_of(&l) };
+        let account = self.model.account.state();
+        let own = shared.is_some_and(|(u, _)| self.model.get().signed_in.as_ref().is_some_and(|a| a.username == u));
+        let (state, color) = match shared {
+            Some(_) if unreachable => ("On", GOOD),
+            None if unreachable && account.resting(&c.name) => ("Not shared", MUTED),
+            _ => state_of(&l),
+        };
         let (detail, detail_color) = match l.news() {
             _ if l.busy => ("Sending...", MUTED),
             Some(Ok(done)) => (done.as_str(), GOOD),
@@ -295,7 +333,7 @@ impl App {
         let (row, ()) = list_item(ui, &c.fingerprint, item, |ui| {
             pill(ui, state, color);
         });
-        let changed = matches!(l.state, Some(Err(Error::WrongHost)));
+        let changed = matches!(l.state, Some(Err(Error::WrongHost))) && shared.is_none();
         // If it doesn't trust this phone, someone there is asked.
         let on = matches!(l.state, Some(Ok(_) | Err(Error::NotTrusted)));
         // The way in that works.
@@ -313,7 +351,7 @@ impl App {
             match &l.state {
                 Some(Ok(s)) => m.note(&describe(s), MUTED),
                 Some(Err(Error::NotTrusted)) => m.note("It doesn't trust this phone, so someone there is asked to let you in.", MUTED),
-                Some(Err(Error::Unreachable)) if through.is_some() => m.note("Its address doesn't work from here, so it's reached through your friend's account.", MUTED),
+                Some(Err(Error::Unreachable | Error::WrongHost)) if through.is_some() => m.note(&format!("Its address doesn't work from here, so it's reached through {} account.", if own { "your" } else { "your friend's" }), MUTED),
                 Some(Err(e)) => m.note(&e.to_string(), WARN),
                 None => m.note("Checking...", MUTED),
             }
@@ -321,7 +359,7 @@ impl App {
                 acts.extend(way.clone().map(Act::Open));
             }
             if let (Some((friend, _)), Some(p)) = (shared, &through) {
-                if on && m.item(&*format!("Connect through {friend}")) {
+                if on && m.item(&*format!("Connect through {}", if own { "your account" } else { friend })) {
                     acts.push(Act::Open(p.clone()));
                 }
             }

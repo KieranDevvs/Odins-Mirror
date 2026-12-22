@@ -26,9 +26,10 @@ use std::net::SocketAddr;
 use serde::{Deserialize, Serialize};
 
 /// Bump whenever identity messages change shape. 3 added recovering accounts
-/// and changing passwords, at the end of both lists: older apps skip what they
-/// don't know, so they still work with a newer server.
-pub const ID_PROTOCOL_VERSION: u32 = 3;
+/// and changing passwords, 4 an account's own devices, at the end of both
+/// lists: older apps skip what they don't know, so they still work with a newer
+/// server.
+pub const ID_PROTOCOL_VERSION: u32 = 4;
 pub const MIN_ID_PROTOCOL_VERSION: u32 = 2;
 /// WebSocket path on the server.
 pub const ID_PATH: &str = "/v1";
@@ -58,7 +59,7 @@ pub enum IdRequest {
     RemoveFriend { username: String },
     /// Advertise this connection's machine as hosting (or stop, with `None`).
     Hosting(Option<HostAd>),
-    /// Ask to be introduced to a friend's machine. `from` is this viewer's
+    /// Ask to be introduced to a friend's machine, or another of our own. `from` is this viewer's
     /// public UDP address (from STUN), passed to the host so it can open its router.
     Connect { username: String, machine: u64, from: Option<SocketAddr> },
     /// Instead of signing in: set a new password with a recovery code, or a
@@ -71,6 +72,9 @@ pub enum IdRequest {
     NewRecoveryCode { password: String },
     /// The person has kept the code.
     ConfirmRecoveryCode { code: String },
+    /// What this device is called, for the account's other devices. Whoever
+    /// says so is told about those (`MyDevices`), now and when they change.
+    Here { name: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +116,24 @@ pub enum IdEvent {
     PasswordChanged,
     /// Changing the password or making a code didn't work.
     AccountRefused { reason: String },
+    /// The account's other devices that are online.
+    MyDevices(Vec<MyDevice>),
+}
+
+/// Another device signed in to the same account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MyDevice {
+    pub name: String,
+    /// While it's being shared.
+    pub shared: Option<MyShared>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MyShared {
+    /// For `Connect`.
+    pub machine: u64,
+    /// Tells whether it's one that's known by its address already.
+    pub fingerprint: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +251,8 @@ mod tests {
         assert_eq!(crate::encode(&IdRequest::Logout).unwrap(), [3]);
         assert_eq!(crate::encode(&IdRequest::Hosting(None)).unwrap(), [6, 0]);
         assert_eq!(crate::encode(&IdEvent::SignedOut).unwrap(), [6]);
+        assert_eq!(crate::encode(&IdRequest::Here { name: String::new() }).unwrap(), [12, 0]);
+        assert_eq!(crate::encode(&IdEvent::MyDevices(vec![])).unwrap(), [11, 0]);
         assert!(check_id_client_version(&crate::PeerVersion { protocol: 2, app_version: String::new() }).is_ok());
     }
 

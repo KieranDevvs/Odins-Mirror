@@ -420,6 +420,7 @@ fn approve_from_terminal(service: std::sync::Arc<host::HostService>) {
                         continue;
                     }
                     let who = match &r.friend {
+                        Some(_) if r.own => format!("Your own device '{}'", r.name),
                         Some(f) => format!("Your friend {f} ({})", r.name),
                         None => format!("'{}'", r.name),
                     };
@@ -542,6 +543,19 @@ fn account_command(cmd: AccountCmd) -> anyhow::Result<()> {
         if !logout {
             let l = list.unwrap_or_default();
             println!("Signed in as {} on {}", acc.username, acc.server);
+            if link.knows_devices() {
+                link.send(&IdRequest::Here { name: host::hostname() }).await?;
+                while let Ok(Some(ev)) = tokio::time::timeout(std::time::Duration::from_secs(5), link.recv()).await {
+                    let IdEvent::MyDevices(mine) = ev else { continue };
+                    for d in &mine {
+                        match &d.shared {
+                            Some(s) => println!("  Your {}  connect: odins-mirror connect --friend {} --machine {}", d.name, acc.username, s.machine),
+                            None => println!("  Your {}  not shared", d.name),
+                        }
+                    }
+                    break;
+                }
+            }
             if l.friends.is_empty() {
                 println!("No friends yet. Add one with `odins-mirror account add <username>`.");
             }

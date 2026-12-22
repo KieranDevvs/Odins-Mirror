@@ -625,6 +625,7 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
     let friend = match &visitor.auth {
         Auth::Direct => None,
         Auth::Ticket(ticket) => match state.tickets.take(ticket).await {
+            Some(me) if state.tickets.is_me(&me) => Some(me),
             Some(friend) => {
                 visitor.name = format!("{friend} ({})", visitor.name);
                 Some(friend)
@@ -636,7 +637,8 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
             }
         },
     };
-    state.admit(&conn, &mut visitor, friend).await?;
+    let own = friend.as_ref().is_some_and(|f| state.tickets.is_me(f));
+    state.admit(&conn, &mut visitor, friend, own).await?;
     let om_host::door::Visitor { mut send, mut recv, name, guard: _guard, .. } = visitor;
     tracing::info!("client '{name}' connected from {}", conn.remote_address());
 

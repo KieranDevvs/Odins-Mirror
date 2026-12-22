@@ -153,7 +153,7 @@ impl Form {
                 match page {
                     Page::Register => "You get a recovery code next: the way back in if you ever forget the password.",
                     Page::Recover => "Use the recovery code you kept. If that's gone too, whoever runs the server can give you a reset code. Your other devices will be signed out.",
-                    _ => "Optional. Sign in to see your friends and connect to their computers and phones without addresses.",
+                    _ => "Optional. Sign in to reach your other devices, and your friends' computers and phones, without addresses.",
                 },
                 MUTED,
             );

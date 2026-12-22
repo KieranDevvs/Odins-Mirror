@@ -49,6 +49,8 @@ pub struct ApprovalRequest {
     pub name: String,
     /// Set when the identity server introduced them as a friend.
     pub friend: Option<String>,
+    /// That's this device's own account: another of its devices.
+    pub own: bool,
     pub addr: SocketAddr,
     pub since: Instant,
     /// Asking to be trusted from now on, not to watch: only [`Door::trust`]
@@ -205,13 +207,13 @@ impl Door {
         }
     }
 
-    async fn ask(&self, name: &str, friend: Option<String>, pairing: bool, conn: &Connection) -> Verdict {
+    async fn ask(&self, name: &str, friend: Option<String>, own: bool, pairing: bool, conn: &Connection) -> Verdict {
         let addr = conn.remote_address();
         let Ok(code) = om_net::pairing_code(conn) else { return Verdict::GaveUp };
         let fingerprint = om_net::peer_fingerprint(conn);
         let id = self.next_approval.fetch_add(1, Ordering::Relaxed);
         let (reply, rx) = oneshot::channel();
-        let req = ApprovalRequest { id, name: name.to_string(), friend, addr, since: Instant::now(), pairing, fingerprint, code };
+        let req = ApprovalRequest { id, name: name.to_string(), friend, own, addr, since: Instant::now(), pairing, fingerprint, code };
         {
             let mut list = self.approvals.lock().unwrap();
             if list.len() >= MAX_WAITING || list.iter().any(|a| a.req.addr.ip() == addr.ip()) {
@@ -288,8 +290,8 @@ impl Door {
 
     /// Nobody gets in without the person at the host saying yes: now, or
     /// earlier by trusting the device. `friend`: who the identity server says
-    /// they are. An error means they were turned away (and told why).
-    pub async fn admit(&self, conn: &Connection, v: &mut Visitor, friend: Option<String>) -> Result<()> {
+    /// they are; `own`: that's our own account. An error means they were turned away (and told why).
+    pub async fn admit(&self, conn: &Connection, v: &mut Visitor, friend: Option<String>, own: bool) -> Result<()> {
         if let Some(d) = self.trust.find(v.device.as_deref()) {
             // The name it was trusted by, not what it calls itself today.
             v.name = d.name;
@@ -297,7 +299,7 @@ impl Door {
             tracing::info!("letting '{}' in from {}: trusted", v.name, conn.remote_address());
             return Ok(());
         }
-        self.wait_for_yes(conn, &mut v.send, &v.name, friend, false).await
+        self.wait_for_yes(conn, &mut v.send, &v.name, friend, own, false).await
     }
 
     /// Put someone who was let in on the list of those watching.
@@ -323,11 +325,11 @@ impl Door {
 
     /// Ask the person at the host. `Ok` means yes; otherwise the device has
     /// been told why not.
-    async fn wait_for_yes(&self, conn: &Connection, send: &mut SendStream, name: &str, friend: Option<String>, pairing: bool) -> Result<()> {
+    async fn wait_for_yes(&self, conn: &Connection, send: &mut SendStream, name: &str, friend: Option<String>, own: bool, pairing: bool) -> Result<()> {
         om_net::write_msg(send, &HostMsg::AwaitingApproval).await?;
         let what = if pairing { "trust" } else { "let in" };
         tracing::info!("asking whether to {what} '{name}' from {}", conn.remote_address());
-        let reason = match self.ask(name, friend, pairing, conn).await {
+        let reason = match self.ask(name, friend, own, pairing, conn).await {
             Verdict::Allowed => return Ok(()),
             Verdict::Denied => "the host declined",
             Verdict::NoAnswer => "the host didn't answer",
@@ -346,7 +348,7 @@ impl Door {
         }
         // Asking again changes nothing for a device that's trusted already.
         if self.trust.find(device.as_deref()).is_none() {
-            self.wait_for_yes(conn, &mut send, &clean_name(name), None, true).await?;
+            self.wait_for_yes(conn, &mut send, &clean_name(name), None, false, true).await?;
             // The yes is what's on the list, not the answer to the question.
             if self.trust.find(device.as_deref()).is_none() {
                 refuse(conn, &mut send, "the host declined").await?;

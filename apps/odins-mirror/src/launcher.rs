@@ -175,7 +175,7 @@ pub enum Target {
 
 pub struct ViewerSession {
     pub id: u64,
-    /// Shown in the list (the address, or "friend · machine").
+    /// Shown in the list (the address, "friend · machine", or our own machine).
     pub address: String,
     pub target: Target,
     pub status: Arc<Mutex<SessionStatus>>,
@@ -194,6 +194,7 @@ impl ViewerSession {
         let (st, ch, cl) = (status.clone(), child.clone(), closed.clone());
         let address = match &target {
             Target::Direct { address, .. } => address.clone(),
+            Target::Friend { account, friend, machine_name, .. } if account.username == *friend => machine_name.clone(),
             Target::Friend { friend, machine_name, .. } => format!("{friend} - {machine_name}"),
         };
         let (t, name) = (target.clone(), name.to_string());

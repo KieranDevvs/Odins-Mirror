@@ -144,6 +144,10 @@ impl ApprovalPopup {
 pub fn request_body(ui: &mut Ui, state: &HostState, r: &ApprovalRequest, in_app: bool) {
     let left = APPROVAL_TIMEOUT.saturating_sub(r.since.elapsed()).as_secs();
     ui.horizontal(|ui| match &r.friend {
+        Some(_) if r.own => {
+            ui.label(RichText::new(&r.name).strong().size(t::BODY));
+            pill(ui, "Your account", GOOD);
+        }
         Some(f) => {
             ui.label(RichText::new(f).strong().size(t::BODY));
             pill(ui, "Friend", GOOD);

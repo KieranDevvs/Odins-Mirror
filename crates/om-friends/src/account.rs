@@ -14,7 +14,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use om_proto::identity::{FriendList, IdEvent, IdRequest, DEFAULT_ID_PORT, ID_PATH};
+use om_proto::identity::{Friend, FriendList, IdEvent, IdRequest, Machine, MyDevice, DEFAULT_ID_PORT, ID_PATH};
 use serde::{Deserialize, Serialize};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -53,6 +53,10 @@ pub enum Phase {
 pub struct AccountState {
     pub phase: Phase,
     pub friends: FriendList,
+    /// This account's other devices that are online.
+    pub mine: Vec<MyDevice>,
+    /// The server can't tell an account's devices about each other yet.
+    pub old_server: bool,
     /// The last error or message from the server, shown until the next action.
     pub notice: Option<String>,
     /// Whether the account has a recovery code (`None`: not known, or the
@@ -64,6 +68,34 @@ pub struct AccountState {
     pub busy: bool,
     /// How that went.
     pub done: Option<Result<&'static str, String>>,
+}
+
+impl AccountState {
+    /// Everyone whose devices can be reached: the friends, and `me` for the
+    /// account's own.
+    pub fn everyone(&self, me: &str) -> FriendList {
+        let machines: Vec<Machine> = self
+            .mine
+            .iter()
+            .filter_map(|d| d.shared.as_ref().map(|s| Machine { id: s.machine, name: d.name.clone(), accepts_friends: true }))
+            .collect();
+        let mut list = self.friends.clone();
+        if !machines.is_empty() {
+            list.friends.push(Friend { username: me.into(), online: true, machines });
+        }
+        list
+    }
+
+    /// The one of the account's devices with this key, while it's shared.
+    pub fn mine_with(&self, fingerprint: &str) -> Option<Machine> {
+        let d = self.mine.iter().find(|d| d.shared.as_ref().is_some_and(|s| s.fingerprint == fingerprint))?;
+        Some(Machine { id: d.shared.as_ref()?.machine, name: d.name.clone(), accepts_friends: true })
+    }
+
+    /// It's on and signed in, but nobody can connect to it.
+    pub fn resting(&self, name: &str) -> bool {
+        self.mine.iter().any(|d| d.name == name && d.shared.is_none())
+    }
 }
 
 pub enum Cmd {
@@ -89,11 +121,12 @@ pub struct Account {
 }
 
 impl Account {
-    pub fn start(rt: &tokio::runtime::Handle, saved: Option<SavedAccount>, repaint: impl Fn() + Send + Sync + 'static) -> Self {
+    /// `name`: what this device is called, for the account's other devices.
+    pub fn start(rt: &tokio::runtime::Handle, saved: Option<SavedAccount>, name: impl Fn() -> String + Send + Sync + 'static, repaint: impl Fn() + Send + Sync + 'static) -> Self {
         let (saved_tx, saved_rx) = watch::channel(saved.filter(|s| !s.token.is_empty()));
         let state = Arc::new(Mutex::new(AccountState::default()));
         let (cmd, cmds) = mpsc::unbounded_channel();
-        rt.spawn(run(saved_tx, state.clone(), cmds, Arc::new(repaint)));
+        rt.spawn(run(saved_tx, state.clone(), cmds, Arc::new(name), Arc::new(repaint)));
         Self { state, saved: saved_rx, cmd }
     }
 
@@ -107,11 +140,13 @@ impl Account {
 }
 
 type Repaint = Arc<dyn Fn() + Send + Sync>;
+type Name = Arc<dyn Fn() -> String + Send + Sync>;
 
 async fn run(
     saved: watch::Sender<Option<SavedAccount>>,
     state: Arc<Mutex<AccountState>>,
     mut cmds: mpsc::UnboundedReceiver<Cmd>,
+    name: Name,
     repaint: Repaint,
 ) {
     let set = |f: &dyn Fn(&mut AccountState)| {
@@ -125,7 +160,7 @@ async fn run(
         let Some(acc) = saved.borrow().clone() else {
             set(&|s| {
                 s.phase = Phase::SignedOut;
-                s.friends = FriendList::default();
+                (s.friends, s.mine) = (FriendList::default(), Vec::new());
                 (s.has_recovery, s.code, s.busy, s.done) = (None, None, false, None);
             });
             chosen = None;
@@ -176,7 +211,7 @@ async fn run(
             Ok(Ok(link)) => {
                 backoff = Duration::from_secs(1);
                 set(&|s| s.phase = Phase::Online);
-                match online(link, chosen.take(), &state, &mut cmds, &repaint).await {
+                match online(link, chosen.take(), &state, &mut cmds, &name, &repaint).await {
                     Ended::SignedOut => {
                         saved.send_replace(None);
                         set(&|s| s.notice = None);
@@ -222,7 +257,7 @@ enum Ended {
     Quit,
 }
 
-async fn online(mut link: IdLink, chosen: Option<String>, state: &Arc<Mutex<AccountState>>, cmds: &mut mpsc::UnboundedReceiver<Cmd>, repaint: &Repaint) -> Ended {
+async fn online(mut link: IdLink, chosen: Option<String>, state: &Arc<Mutex<AccountState>>, cmds: &mut mpsc::UnboundedReceiver<Cmd>, name: &Name, repaint: &Repaint) -> Ended {
     let set = |f: &dyn Fn(&mut AccountState)| {
         f(&mut state.lock().unwrap());
         repaint();
@@ -232,9 +267,25 @@ async fn online(mut link: IdLink, chosen: Option<String>, state: &Arc<Mutex<Acco
     if let Some(password) = chosen.filter(|_| link.can_recover()) {
         let _ = link.send(&IdRequest::NewRecoveryCode { password }).await;
     }
+    let mut called = None;
+    let mut look = tokio::time::interval(Duration::from_secs(5));
+    let old = !link.knows_devices();
+    state.lock().unwrap().old_server = old;
     loop {
         tokio::select! {
+            // First at once; then it may have been renamed.
+            _ = look.tick(), if link.knows_devices() => {
+                let now = Some(name());
+                if called != now {
+                    let _ = link.send(&IdRequest::Here { name: now.clone().unwrap_or_default() }).await;
+                    called = now;
+                }
+            }
             ev = link.recv() => match ev {
+                Some(IdEvent::MyDevices(list)) => {
+                    state.lock().unwrap().mine = list;
+                    repaint();
+                }
                 Some(IdEvent::Friends(list)) => {
                     state.lock().unwrap().friends = list;
                     repaint();
@@ -480,6 +531,11 @@ impl IdLink {
     /// one would hang up on them.
     pub fn can_recover(&self) -> bool {
         self.protocol >= 3
+    }
+
+    /// Whether it tells an account's devices about each other.
+    pub fn knows_devices(&self) -> bool {
+        self.protocol >= 4
     }
 
     pub async fn send(&mut self, req: &IdRequest) -> Result<()> {

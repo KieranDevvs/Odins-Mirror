@@ -52,7 +52,7 @@
 - **Full control when you allow it.** System shortcuts, admin windows, UAC prompts, the lock screen and
   Ctrl+Alt+Del, each of which the host can turn off. Each viewer's keyboard and mouse can be switched off on
   their own, at any time, from the viewer's menu.
-- **One list of computers.** Yours, your friends' and this one, each with everything it can do in its right-click
+- **One list of computers.** Yours, your friends' and this one (sign in to the same account and your devices list each other), each with everything it can do in its right-click
   menu. Anything dangerous or permanent asks "Are you sure?" first.
 - **Know when you're being watched** (optional). A coloured border around each screen someone is watching,
   that viewers don't see.
@@ -68,7 +68,7 @@ their own capture, input and audio backends, but haven't been run on real machin
 
 <table>
   <tr>
-    <td align="center" width="50%"><img src="docs/screenshots/computers.png" alt="The Computers tab: this PC, computers added by address, and a friend's computer, each with its state"><br><sub><b>Computers</b>: this PC, your computers and your friends', in one list</sub></td>
+    <td align="center" width="50%"><img src="docs/screenshots/computers.png" alt="The Computers tab: this PC, computers added by address, a phone on the same account, and a friend's computer, each with its state"><br><sub><b>Computers</b>: this PC, your computers and your friends', in one list</sub></td>
     <td align="center" width="50%"><img src="docs/screenshots/thispc.png" alt="This PC with someone watching, and their menu: keyboard, mouse and disconnect"><br><sub><b>Who's watching</b>: turn off their keyboard or mouse, or disconnect them</sub></td>
   </tr>
   <tr>
@@ -97,7 +97,7 @@ their own capture, input and audio backends, but haven't been run on real machin
   </tr>
   <tr>
     <td align="center" valign="middle"><img src="docs/screenshots/phone-text-box.png" width="300" alt="A text box above the phone's keyboard with buttons to paste and send, under the computer's screen"><br><sub><b>Android app</b>: write or paste first, then send it all</sub></td>
-    <td align="center" valign="middle"><img src="docs/screenshots/phone-friends.png" width="300" alt="The phone's list: this phone, a computer added by address, and two friends with a computer and a phone they share"><br><sub><b>Android app</b>: the same list, with what your friends share</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-friends.png" width="300" alt="The phone's list: this phone, a computer added by address, another on the same account, and a friend's computer"><br><sub><b>Android app</b>: the same list, with your other devices and what your friends share</sub></td>
   </tr>
   <tr>
     <td align="center" valign="middle"><img src="docs/screenshots/phone-account.png" width="300" alt="The Account page: server, username, password, Sign in, Create account and Forgot password"><br><sub><b>Android app › Settings › Account</b>: signing in to an identity server</sub></td>
@@ -594,7 +594,17 @@ flip-model fullscreen, where it does.
 
 ## Friends and the identity server
 
-Connecting by address always works on its own. Signing in to an identity server adds friends: add people by
+Connecting by address always works on its own. Signing in to an identity server adds two things: your own devices
+find each other, and you can add friends.
+
+**Your own devices.** Sign in to the same account on each, and they're listed under **My computers** on all of them, with no
+address needed: those you can connect to say **On**, and those that are on but not being shared (a phone, until you share it)
+say **Not shared**. One you've also added by its address stays a single row, and is reached through your account when
+that address doesn't work. Being on your account doesn't let a device in: the one you connect to still asks, saying **Your
+account**, unless you've had it [trust](#trusted-devices) the other. The identity server has to be 1.6.3 or later for this; the
+list says so if it isn't.
+
+**Friends.** Add people by
 username, and once they accept, each of you sees which of the other's computers and phones are shared and can connect
 from the Computers tab, in the desktop app and the [Android app](#android-app) alike. Sign in on Settings › Account. You still approve every request; the prompt marks them as a verified friend.
 
@@ -604,8 +614,8 @@ The server only introduces computers to each other:
    address. They try its IPv6 and IPv4 addresses side by side, so a network where one of the two is broken doesn't matter.
 2. While signed in, each computer learns its public UDP address by asking a STUN server from its streaming
    socket (Cloudflare's, with Google's as a fallback).
-3. When a friend connects, the server gives each side the other's address and a one-time ticket. Addresses only
-   ever go to friends who connect.
+3. When a friend or another device of yours connects, the server gives each side the other's address and a one-time
+   ticket. Addresses only ever go to friends who connect, and your own devices.
 4. Both sides send packets at once, which opens both routers (UDP hole punching). This works through most home
    routers; if both are strict (symmetric NAT), router forwarding on either side fixes it.
 
@@ -853,7 +863,7 @@ cargo test --workspace
 
 Working and tested on Windows (over loopback and a throttled link): streaming with the GPU path, adaptive
 bitrate, host mouse priority, game mode, per-app audio, monitor switching, live settings, approvals and the
-corner notification, friends through the identity server, the access settings, the sharing border, the
+corner notification, friends and your own devices through the identity server, the access settings, the sharing border, the
 tray icon, the shared clipboard (text, images, files pasted in Explorer or saved from the app), and switching
 each viewer's keyboard and mouse off and on (tested over loopback, and with unit tests). The system helper's SYSTEM
 paths (UAC prompts, lock screen, Ctrl+Alt+Del) need a real install to test. Mouse movement over datagrams, with

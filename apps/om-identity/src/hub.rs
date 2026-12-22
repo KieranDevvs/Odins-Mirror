@@ -57,6 +57,8 @@ struct Session {
     token: TokenHash,
     tx: mpsc::UnboundedSender<IdEvent>,
     hosting: Option<HostAd>,
+    /// What the device is called, from apps that show the account's others.
+    name: Option<String>,
 }
 
 struct Limit {
@@ -188,7 +190,7 @@ impl Hub {
         {
             let mut i = self.inner.lock().unwrap();
             let first_session = i.by_user.get(&user).is_none_or(|v| v.is_empty());
-            i.sessions.insert(sid, Session { user: user.clone(), token, tx: tx.clone(), hosting: None });
+            i.sessions.insert(sid, Session { user: user.clone(), token, tx: tx.clone(), hosting: None, name: None });
             i.by_user.entry(user.clone()).or_default().push(sid);
             let _ = tx.send(IdEvent::Friends(i.friend_list(&user)));
             let _ = tx.send(i.account_info(&user));
@@ -261,7 +263,8 @@ impl Hub {
 
         {
             let mut i = self.inner.lock().unwrap();
-            let was_hosting = i.sessions.remove(&sid).is_some_and(|s| s.hosting.is_some());
+            let gone = i.sessions.remove(&sid);
+            let was_hosting = gone.as_ref().is_some_and(|s| s.hosting.is_some());
             let last = match i.by_user.get_mut(&user) {
                 Some(v) => {
                     v.retain(|&s| s != sid);
@@ -274,6 +277,9 @@ impl Hub {
             }
             if last || was_hosting {
                 i.notify_friends_of(&user);
+            }
+            if was_hosting || gone.is_some_and(|s| s.name.is_some()) {
+                i.push_devices(&user);
             }
         }
         drop(tx);
@@ -546,7 +552,15 @@ impl Hub {
                     if s.hosting != ad {
                         s.hosting = ad;
                         i.notify_friends_of(user);
+                        i.push_devices(user);
                     }
+                }
+            }
+            IdRequest::Here { name } => {
+                let name: String = name.chars().filter(|c| !c.is_control()).take(MAX_MACHINE_NAME).collect();
+                if let Some(s) = i.sessions.get_mut(&sid).filter(|s| s.name.as_ref() != Some(&name)) {
+                    s.name = Some(name);
+                    i.push_devices(user);
                 }
             }
             IdRequest::Connect { username, machine, from } => {
@@ -636,8 +650,38 @@ impl Inner {
         }
     }
 
+    /// The other devices of `user`'s, seen from the one signed in with `token`.
+    /// A device has several connections, all with its own token.
+    fn devices(&self, user: &str, token: &TokenHash) -> Vec<MyDevice> {
+        let mut found: HashMap<TokenHash, (Option<&str>, Option<(u64, &HostAd)>)> = HashMap::new();
+        for sid in self.by_user.get(user).map(Vec::as_slice).unwrap_or_default() {
+            let Some(s) = self.sessions.get(sid).filter(|s| s.token != *token) else { continue };
+            let d = found.entry(s.token).or_default();
+            d.0 = s.name.as_deref().or(d.0);
+            d.1 = s.hosting.as_ref().map(|ad| (*sid, ad)).or(d.1);
+        }
+        let mut list: Vec<_> = found
+            .into_values()
+            .filter_map(|(name, ad)| {
+                let name = ad.map(|(_, ad)| ad.name.as_str()).or(name).filter(|n| !n.is_empty())?;
+                Some(MyDevice { name: name.into(), shared: ad.map(|(machine, ad)| MyShared { machine, fingerprint: ad.fingerprint.clone() }) })
+            })
+            .collect();
+        list.sort_by_cached_key(|d| (d.name.to_lowercase(), d.shared.as_ref().map(|s| s.machine)));
+        list
+    }
+
+    /// Tell `user`'s devices about each other, those that asked to know.
+    fn push_devices(&self, user: &str) {
+        for sid in self.by_user.get(user).map(Vec::as_slice).unwrap_or_default() {
+            if let Some(s) = self.sessions.get(sid).filter(|s| s.name.is_some()) {
+                let _ = s.tx.send(IdEvent::MyDevices(self.devices(user, &s.token)));
+            }
+        }
+    }
+
     fn introduce(&self, viewer: &str, host_user: &str, machine: u64, from: Option<SocketAddr>) -> Result<IdEvent, String> {
-        if !self.db.are_friends(viewer, host_user) {
+        if viewer != host_user && !self.db.are_friends(viewer, host_user) {
             return Err(format!("You and {host_user} aren't friends."));
         }
         let gone = || format!("{host_user} isn't sharing that computer any more.");
@@ -717,7 +761,10 @@ mod tests {
             let (user, token, _) = self.hub.authenticate(IP, req).await?;
             let (tx, rx) = mpsc::unbounded_channel();
             let id = self.hub.next_session.fetch_add(1, Ordering::Relaxed);
-            self.hub.inner.lock().unwrap().sessions.insert(id, Session { user: user.clone(), token, tx: tx.clone(), hosting: None });
+            let mut i = self.hub.inner.lock().unwrap();
+            i.sessions.insert(id, Session { user: user.clone(), token, tx: tx.clone(), hosting: None, name: None });
+            i.by_user.entry(user.clone()).or_default().push(id);
+            drop(i);
             Ok((user, token, rx, tx))
         }
 
@@ -804,6 +851,50 @@ mod tests {
         assert!(t.ask(&mut there, change(NEW, OLD)).await.is_err());
         assert!(t.login(OLD).await.is_err());
         assert!(t.login(NEW).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_accounts_devices_see_each_other() {
+        let t = Test::new();
+        let mut pc = t.register().await;
+        let mut phone = t.login(OLD).await.unwrap();
+        let mut thor = t.enter(IdRequest::Register { username: "thor".into(), password: OLD.into() }).await.unwrap();
+        let session = |who: &In| *t.hub.inner.lock().unwrap().sessions.iter().find(|(_, s)| s.tx.same_channel(&who.3)).unwrap().0;
+        let (pc_id, phone_id, thor_id) = (session(&pc), session(&phone), session(&thor));
+        let say = |id: u64, who: &In, req: IdRequest| assert!(t.hub.handle(id, &who.0, req, &who.3));
+        let last = |who: &mut In| std::iter::from_fn(|| who.2.try_recv().ok()).last();
+
+        say(thor_id, &thor, IdRequest::Here { name: "THOR".into() });
+        assert_eq!(last(&mut thor), Some(IdEvent::MyDevices(vec![])));
+        // Nothing for an app that hasn't asked: it may not know the message.
+        say(phone_id, &phone, IdRequest::Here { name: "Pixel".into() });
+        assert_eq!(last(&mut phone), Some(IdEvent::MyDevices(vec![])));
+        assert_eq!(last(&mut pc), None);
+
+        // Another connection of the same device, for hosting, is one device.
+        let ad = HostAd { name: "PC".into(), fingerprint: "FP".into(), lan: vec!["192.168.1.2:47800".parse().unwrap()], public: None, forwarded: None, accepts_friends: true };
+        say(pc_id, &pc, IdRequest::Here { name: "PC".into() });
+        assert_eq!(last(&mut pc), Some(IdEvent::MyDevices(vec![MyDevice { name: "Pixel".into(), shared: None }])));
+        let mut hosting = t.enter(IdRequest::Login { username: "odin".into(), password: OLD.into() }).await.unwrap();
+        let hosting_id = session(&hosting);
+        t.hub.inner.lock().unwrap().sessions.get_mut(&hosting_id).unwrap().token = pc.1;
+        say(hosting_id, &hosting, IdRequest::Hosting(Some(ad)));
+        let shared = MyShared { machine: hosting_id, fingerprint: "FP".into() };
+        assert_eq!(last(&mut phone), Some(IdEvent::MyDevices(vec![MyDevice { name: "PC".into(), shared: Some(shared) }])));
+        // It isn't listed for itself, nor for others.
+        assert_eq!(last(&mut pc), Some(IdEvent::MyDevices(vec![MyDevice { name: "Pixel".into(), shared: None }])));
+        assert_eq!(last(&mut thor), None);
+
+        // One's own can be reached without being friends; others can't.
+        let to = |user: &str| IdRequest::Connect { username: user.into(), machine: hosting_id, from: None };
+        say(phone_id, &phone, to("odin"));
+        assert!(matches!(last(&mut phone), Some(IdEvent::Route { .. })));
+        assert!(matches!(last(&mut hosting), Some(IdEvent::Incoming { from, .. }) if from == "odin"));
+        say(thor_id, &thor, to("odin"));
+        assert!(matches!(last(&mut thor), Some(IdEvent::Notice { .. })));
+        say(thor_id, &thor, to("thor"));
+        assert!(matches!(last(&mut thor), Some(IdEvent::Notice { .. })));
+        assert_eq!(last(&mut hosting), None);
     }
 
     #[tokio::test]

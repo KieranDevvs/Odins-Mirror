@@ -90,7 +90,7 @@ pub fn run(opts: Options) -> Result<()> {
         Box::new(move |cc| {
             t::apply(&cc.egui_ctx);
             let repaint = cc.egui_ctx.clone();
-            let account = Account::start(&handle, client.account.clone(), move || repaint.request_repaint());
+            let account = Account::start(&handle, client.account.clone(), crate::host::hostname, move || repaint.request_repaint());
             let auto_update = !client.no_update_check;
             let mut app = App {
                 controls: crate::controls::Controls::new(handle.clone(), cc.egui_ctx.clone()),
@@ -554,7 +554,7 @@ impl App {
                     _ => pill(ui, "Signing in", MUTED),
                 }
             });
-            ui.label(RichText::new("Your friends and their computers are on the Computers tab. Add someone there by their username.").color(MUTED));
+            ui.label(RichText::new("Your other devices, your friends and their computers are on the Computers tab. Add someone there by their username.").color(MUTED));
         });
         if let Some(c) = self.account_form.signed_in(ui, &st, &acc.server, &acc.username, Some(&om_clip::transfers::DOWNLOADS)) {
             self.account.send(c);

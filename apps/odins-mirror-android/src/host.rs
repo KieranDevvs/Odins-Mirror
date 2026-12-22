@@ -509,6 +509,7 @@ impl Host {
             Auth::Direct => None,
             // It proves who they are: the identity server vouches for them.
             Auth::Ticket(ticket) => match self.tickets.take(ticket).await {
+                Some(me) if self.tickets.is_me(&me) => Some(me),
                 Some(friend) => {
                     v.name = format!("{friend} ({})", v.name);
                     Some(friend)
@@ -519,7 +520,8 @@ impl Host {
                 }
             },
         };
-        self.door.admit(&conn, &mut v, friend).await?;
+        let own = friend.as_ref().is_some_and(|f| self.tickets.is_me(f));
+        self.door.admit(&conn, &mut v, friend, own).await?;
         let Visitor { mut send, mut recv, name, guard: _guard, .. } = v;
         tracing::info!("'{name}' connected from {}", conn.remote_address());
 

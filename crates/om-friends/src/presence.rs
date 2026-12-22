@@ -37,17 +37,26 @@ const STUN_EVERY: Duration = Duration::from_secs(20);
 /// One-time tickets for friends the identity server introduced: they prove who
 /// is connecting.
 #[derive(Default)]
-pub struct Tickets(Mutex<HashMap<String, (String, Instant)>>);
+pub struct Tickets {
+    waiting: Mutex<HashMap<String, (String, Instant)>>,
+    /// Who this device is signed in as.
+    me: Mutex<String>,
+}
 
 impl Tickets {
     fn add(&self, ticket: String, from: String) {
-        let mut t = self.0.lock().unwrap();
+        let mut t = self.waiting.lock().unwrap();
         t.retain(|_, (_, at)| at.elapsed() < TICKET_TTL);
         t.insert(ticket, (from, Instant::now()));
     }
 
     fn remove(&self, ticket: &str) -> Option<(String, Instant)> {
-        self.0.lock().unwrap().remove(ticket)
+        self.waiting.lock().unwrap().remove(ticket)
+    }
+
+    /// Whether that's us: another device on the same account.
+    pub fn is_me(&self, user: &str) -> bool {
+        !user.is_empty() && *self.me.lock().unwrap() == user
     }
 
     /// Use up a friend's ticket; whose it was. The viewer can arrive a moment
@@ -159,6 +168,7 @@ async fn session(
     if let Err(reason) = link.sign_in(IdRequest::Resume { token: acc.token.clone() }).await? {
         anyhow::bail!("{reason}");
     }
+    *device.tickets.me.lock().unwrap() = acc.username.clone();
     // Give the first STUN answer a moment, so friends get a usable address at once.
     let _ = tokio::time::timeout(Duration::from_secs(3), public.wait_for(Option::is_some)).await;
     let mut ad = advert(device, port, upnp, *public.borrow());

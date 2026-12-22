@@ -106,7 +106,7 @@ impl App {
                     // One and the same computer: one row, with all of it.
                     match computers.iter().find(|c| shared_by(c, list).is_some_and(|(u, n)| u == f.username && n.id == m.id)) {
                         Some(c) => self.computer(ui, c, Some((&f.username, m)), acts),
-                        None => self.friends_device(ui, &f.username, m, acts),
+                        None => self.shared_device(ui, &f.username, m, "", acts),
                     }
                 }
             });
@@ -133,9 +133,10 @@ impl App {
         }
     }
 
-    /// A friend's device that isn't on this phone's own list.
-    fn friends_device(&mut self, ui: &mut Ui, friend: &str, machine: &Machine, acts: &mut Vec<Act>) {
-        let item = ListItem { title: &machine.name, detail: "", detail_color: MUTED, child: false };
+    /// A device shared through an account (`friend`'s, or our own) that isn't
+    /// on this phone's list.
+    pub(crate) fn shared_device(&mut self, ui: &mut Ui, friend: &str, machine: &Machine, detail: &str, acts: &mut Vec<Act>) {
+        let item = ListItem { title: &machine.name, detail, detail_color: MUTED, child: false };
         let (row, ()) = list_item(ui, ("friend", friend, machine.id), item, |ui| pill(ui, "On", GOOD));
         let place = through(friend, machine, &machine.name);
         if row.clicked() {
@@ -171,7 +172,7 @@ impl App {
             if let Phase::Reconnecting(why) = &st.phase {
                 note(ui, why.as_str(), WARN);
             }
-            note(ui, "Your friends and what they share are on the Computers tab. Add someone there by their username. While you share this phone, they can ask to connect to it.", MUTED);
+            note(ui, "Your other devices, your friends and what they share are on the Computers tab. Add someone there by their username. While you share this phone, all of them can ask to connect to it.", MUTED);
             ui.add_space(4.0);
             if wide(ui, "Sign out", None) {
                 self.model.account.send(Cmd::SignOut);
