@@ -176,6 +176,10 @@ chmod +x odins-mirror-linux-x86_64 && ./odins-mirror-linux-x86_64 install
 On Linux this installs to `~/.local/share/odins-mirror`, links `~/.local/bin/odins-mirror` and adds a menu
 entry; on macOS it creates `~/Applications/Odin's Mirror.app`.
 
+**Android** (8.0 or later, arm64): download `Odins-Mirror-Android.apk` on the phone and open it. It isn't from a store,
+so Android asks you to allow installing from your browser first. The app says when there's a new version and opens its
+page; install that over the old one. See [Android app](#android-app).
+
 **Updates.** The installed app checks for a new release when it starts and every few hours (Settings > This app
 turns this off, or checks now). When there's one, a card offers **Update and restart**: it downloads the new
 version, checks it against the SHA-256 published with the release, replaces itself and restarts. Anyone
@@ -477,7 +481,7 @@ background, and comes back with it. The on-screen keyboard can only type what's 
 signs like £ don't arrive. Pasted into the text box they do, except on a Linux host, which only takes what's on a US
 keyboard.
 
-Build it with `scripts/build-android.sh` ([Building](#building)) and install `dist/Odins-Mirror-Android.apk`. Type the
+[Install it](#install) from the Releases page, or [build it](#building). Type the
 address shown under This PC on the computer's Computers tab and press **Add**: **Connect to it** asks someone there each
 time, and **Ask it to trust this phone** compares codes once, as [above](#trusted-devices). The phone's own name is in Settings › This app. Both
 need this version or later. From outside your home network, connect through a friend's account, use the computer's
@@ -802,9 +806,14 @@ with `-Publish` publishes the release.
 one. The private key exists only as the repo's `ODINS_MIRROR_SIGNING_KEY` secret (and the maintainer's password
 manager), so signing happens on GitHub; the workflows sign the Windows and Linux files with it.
 `cargo run -p om-sign -- verify <file>` checks a file. Once the release is published,
-installed apps offer it, and the **Release builds** workflow (`.github/workflows/release.yml`) adds the Linux
-and macOS files with their checksums. The setup file and the update are the same file: run under a name
+installed apps offer it, and the **Release builds** workflow (`.github/workflows/release.yml`) adds the Linux,
+macOS and Android files with their checksums. The setup file and the update are the same file: run under a name
 containing "setup", the program shows the installer.
+
+**The Android app's key.** Phones only update an app with one signed by the same key, so every release's APK is signed
+with the keystore in the repo's `ANDROID_KEYSTORE_BASE64` and `ANDROID_KEYSTORE_PASSWORD` secrets (key alias
+`odins-mirror`). Without them the workflow stops rather than sign with another. Keep a copy of the keystore somewhere
+safe: GitHub doesn't give secrets back, and with it lost, everyone has to uninstall the app before the next version.
 
 ## Project layout
 

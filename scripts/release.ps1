@@ -15,7 +15,8 @@ Build the Windows release of Odin's Mirror and put it on GitHub Releases.
    review and publish on GitHub.
 
 Publishing makes it the "latest release": installed apps offer it within a
-few hours, and the "Release builds" workflow adds the Linux and macOS files.
+few hours, and the "Release builds" workflow adds the Linux, macOS and Android
+files.
 
 Needs a clean working tree and gh signed in with push access. Refuses when
 code changed since the last release but README.md didn't, or the UI changed
@@ -45,7 +46,7 @@ $last = git describe --tags --abbrev=0 2>$null
 if ($last -and -not $SkipDocsCheck) {
     $changed = git diff --name-only $last HEAD
     $code = $changed | Where-Object { $_ -match '^(apps|crates)/' }
-    $ui = $changed | Where-Object { $_ -match '^(apps/odins-mirror/src/(app|app/computers|approval_popup|controls|setup|tray)\.rs|apps/odins-mirror-android/src/(ui|watch|share|friends)\.rs|crates/om-ui/src/(lib|menu|modal|computer)\.rs)$' }
+    $ui = $changed | Where-Object { $_ -match '^(apps/odins-mirror/src/(app|app/computers|approval_popup|controls|setup|tray)\.rs|apps/odins-mirror-android/src/(ui|watch|share|friends)\.rs|crates/om-ui/src/(lib|menu|modal|computer|account)\.rs)$' }
     if ($code -and -not ($changed -contains "README.md")) {
         throw "Code changed since $last but README.md didn't. Document the new features first (or -SkipDocsCheck)."
     }
@@ -111,7 +112,7 @@ Write-Host "  $name  $hash (signed)"
 if ($Publish) {
     gh release edit "v$Version" --draft=false
     if ($LASTEXITCODE -ne 0) { throw "Publishing failed; the release is still a draft." }
-    Write-Host "Published v$Version. Installed apps will offer it; the workflow adds the Linux and macOS files."
+    Write-Host "Published v$Version. Installed apps will offer it; the workflow adds the Linux, macOS and Android files."
 } else {
     Write-Host "Draft v$Version is signed: review it on GitHub and press Publish when it's ready."
 }

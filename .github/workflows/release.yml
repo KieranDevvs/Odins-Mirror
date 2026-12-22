@@ -1,4 +1,4 @@
-# Adds the Linux and macOS builds to a release when it's published.
+# Adds the Linux, macOS and Android builds to a release when it's published.
 #
 # The Windows setup file comes from scripts/release.ps1 (it links a static
 # FFmpeg built on Windows). Here each platform links its system FFmpeg.
@@ -8,6 +8,10 @@
 # that doesn't match. The Linux build is signed with the release key (the
 # ODINS_MIRROR_SIGNING_KEY secret); macOS isn't, since extra bytes after a
 # Mach-O program break its code signature.
+#
+# The Android app is signed with its own key (the ANDROID_KEYSTORE_BASE64 and
+# ANDROID_KEYSTORE_PASSWORD secrets): phones only update an app with one signed
+# by the same key, so without it there's no APK rather than one with another key.
 name: Release builds
 
 on:
@@ -73,3 +77,38 @@ jobs:
           fi
           shasum -a 256 "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
           gh release upload "$TAG" "${{ matrix.asset }}" "${{ matrix.asset }}.sha256" --clobber
+
+  android:
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      ASSET: Odins-Mirror-Android.apk
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Build and sign the APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ]; then
+            echo "::error::Set the ANDROID_KEYSTORE_BASE64 and ANDROID_KEYSTORE_PASSWORD secrets (README, Releasing)."
+            exit 1
+          fi
+          export ANDROID_KEYSTORE="$RUNNER_TEMP/android.keystore"
+          trap 'rm -f "$ANDROID_KEYSTORE"' EXIT
+          base64 -d <<<"$KEYSTORE_BASE64" > "$ANDROID_KEYSTORE"
+          scripts/build-android.sh
+
+      - name: Attach to the release
+        run: |
+          cd dist
+          sha256sum "$ASSET" > "$ASSET.sha256"
+          gh release upload "$TAG" "$ASSET" "$ASSET.sha256" --clobber
