@@ -10,16 +10,14 @@
 //! Copies that aren't installed (a build in `target/`, a setup file) never
 //! update themselves.
 
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context as _, Result};
-use om_remote::releases::{self, agent, CHECK_EVERY};
+use anyhow::{bail, Context as _, Result};
+use om_remote::releases::{self, CHECK_EVERY};
 pub use om_remote::releases::{current_version, Release, REPO};
-use sha2::{Digest, Sha256};
 
 /// The release file for this platform.
 pub fn asset_name() -> Option<&'static str> {
@@ -52,39 +50,8 @@ pub fn check() -> Result<Option<Release>> {
 /// `progress` counts per mille.
 fn download(rel: &Release, progress: &AtomicU32) -> Result<PathBuf> {
     let me = std::env::current_exe()?;
-    let expected = {
-        let url = rel.sha_url.as_ref().context("the release has no checksum")?;
-        let text = agent().get(url).call().map_err(|e| anyhow!("{e}")).context("download the checksum")?.into_string()?;
-        let hex = text.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            bail!("the release's checksum file is malformed");
-        }
-        hex
-    };
     let new = me.with_extension("update");
-    let resp = agent().get(&rel.asset_url).call().map_err(|e| anyhow!("{e}")).context("download the update")?;
-    let total = resp.header("Content-Length").and_then(|v| v.parse::<u64>().ok()).unwrap_or(rel.size).max(1);
-    let mut reader = resp.into_reader();
-    let mut out = std::fs::File::create(&new).with_context(|| format!("write {}", new.display()))?;
-    let mut hash = Sha256::new();
-    let (mut buf, mut done) = (vec![0u8; 256 * 1024], 0u64);
-    loop {
-        let n = reader.read(&mut buf).context("download the update")?;
-        if n == 0 {
-            break;
-        }
-        out.write_all(&buf[..n])?;
-        hash.update(&buf[..n]);
-        done += n as u64;
-        progress.store(((done * 1000) / total).min(1000) as u32, Ordering::Relaxed);
-    }
-    out.flush()?;
-    drop(out);
-    let got: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    if got != expected {
-        let _ = std::fs::remove_file(&new);
-        bail!("the download doesn't match the release's checksum; not installing it");
-    }
+    releases::download(rel, &new, progress)?;
     // A signed release only updates to another signed release.
     if om_sign::running_is_signed() && !om_sign::is_signed(&new) {
         let _ = std::fs::remove_file(&new);

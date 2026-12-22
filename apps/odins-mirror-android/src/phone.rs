@@ -16,6 +16,15 @@ pub enum Do<'a> {
     Keyframe,
     /// Open a web page.
     Browse(&'a str),
+    /// Whether Android lets this app install an update ("yes"). `ask`: open the
+    /// setting for it if not.
+    MayInstall { ask: bool },
+    /// Whether someone's being asked to let the app notify them ("yes"). `ask`:
+    /// do so, if they haven't said.
+    Notify { ask: bool },
+    /// Update to the APK at this path. Empty if Android didn't take it;
+    /// `updates::installed` hears how it went.
+    Install(&'a str),
     /// `apps`: separated by commas, the `only` ones to hear or the ones not to.
     Sound { on: bool, only: bool, apps: &'a str },
     /// Places on the screen are 0..1.
@@ -146,6 +155,9 @@ impl Do<'_> {
             Do::ShowDownloads => (23, [0.0; 4], ""),
             Do::Files(s) => (24, [0.0; 4], s),
             Do::Browse(s) => (25, [0.0; 4], s),
+            Do::MayInstall { ask } => (26, [yes(ask), 0.0, 0.0, 0.0], ""),
+            Do::Install(s) => (27, [0.0; 4], s),
+            Do::Notify { ask } => (28, [yes(ask), 0.0, 0.0, 0.0], ""),
             Do::Apps => (14, [0.0; 4], ""),
             Do::ControlSettings => (15, [0.0; 4], ""),
             Do::AppSettings => (15, [1.0, 0.0, 0.0, 0.0], ""),
@@ -227,6 +239,15 @@ mod android {
     extern "system" fn Java_io_github_kierandevvs_odinsmirror_Phone_picked<'a>(mut env: EnvUnowned<'a>, _: JClass<'a>, stage: jint, what: JString<'a>) {
         env.with_env(|env| -> Result<()> {
             crate::clip::picked(stage, &what.try_to_string(env)?);
+            Ok(())
+        })
+        .resolve::<LogErrorAndDefault>()
+    }
+
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_io_github_kierandevvs_odinsmirror_Phone_installed<'a>(mut env: EnvUnowned<'a>, _: JClass<'a>, status: jint, why: JString<'a>) {
+        env.with_env(|env| -> Result<()> {
+            crate::updates::installed(status, why.try_to_string(env)?);
             Ok(())
         })
         .resolve::<LogErrorAndDefault>()

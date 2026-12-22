@@ -27,7 +27,6 @@ om-host.workspace = true
 om-friends.workspace = true
 serde.workspace = true
 postcard.workspace = true
-ureq = { version = "2", default-features = false, features = ["tls"] }
 serde_json = "1"
 semver = "1"
 toml = "1"

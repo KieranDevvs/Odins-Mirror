@@ -124,6 +124,9 @@ their own capture, input and audio backends, but haven't been run on real machin
     <td align="center" valign="middle"><img src="docs/screenshots/phone-password.png" width="300" alt="A password shown in plain text while the eye at the end of its box is held"><br><sub><b>Any password box</b>: hold the eye to see what's in it</sub></td>
   </tr>
   <tr>
+    <td align="center" valign="middle" colspan="2"><img src="docs/screenshots/phone-update.png" width="300" alt="A card saying that a new version is ready to install, with Update, What's new and Later"><br><sub><b>Android app</b>: updating itself</sub></td>
+  </tr>
+  <tr>
     <td align="center" valign="middle" colspan="2"><img src="docs/screenshots/phone-on-pc.png" alt="A phone's screen in a viewer window on a PC, with the menu open"><br><sub><b>A phone on a PC</b>: the same viewer window</sub></td>
   </tr>
   <tr>
@@ -498,9 +501,12 @@ need this version or later. From outside your home network, connect through a fr
 public address with its port forwarded, or a VPN. Some mobile networks block the direct connection that
 friends' devices make; Wi-Fi usually works then.
 
-**Updates.** The app looks for a new release when it starts and every few hours, as the desktop app does, and says so on the list if there's one with an
-Android app in it. **Get it** opens its page: Android has you install it yourself. Settings › This app turns this off,
-or checks now.
+**Updates.** The app looks for a new release when it starts and every few hours, as the desktop app does (Settings ›
+This app turns this off, or checks now). When there's one, a card offers **Update**: it downloads the new version,
+checks it against the release's checksum and has Android install it, which also makes sure it's signed with the same
+key. The first time, Android wants you to turn on **Allow from this source** for the app. From Android 12 on it then
+usually installs without asking; older versions ask each time. The app has to close for it, and a notification opens
+it again. Versions before 1.6.3 can't do this yet: install 1.6.3 or later over them by hand, once.
 
 The phone's key is in the app's private storage, and left out of backups and phone-to-phone copies: a new phone has
 to be paired itself.
@@ -863,7 +869,7 @@ cargo test --workspace
 
 Working and tested on Windows (over loopback and a throttled link): streaming with the GPU path, adaptive
 bitrate, host mouse priority, game mode, per-app audio, monitor switching, live settings, approvals and the
-corner notification, friends and your own devices through the identity server, the access settings, the sharing border, the
+corner notification, the Android app updating itself (on an emulator), friends and your own devices through the identity server, the access settings, the sharing border, the
 tray icon, the shared clipboard (text, images, files pasted in Explorer or saved from the app), and switching
 each viewer's keyboard and mouse off and on (tested over loopback, and with unit tests). The system helper's SYSTEM
 paths (UAC prompts, lock screen, Ctrl+Alt+Del) need a real install to test. Mouse movement over datagrams, with

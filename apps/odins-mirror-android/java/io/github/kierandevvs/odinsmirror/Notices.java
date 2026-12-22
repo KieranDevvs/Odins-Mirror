@@ -12,11 +12,12 @@ final class Notices {
     static final int SHARING = 1;
     private static final int ASKING = 2;
     private static final int FILES = 3;
+    private static final int UPDATED = 4;
 
     private static NotificationManager manager(Context c) {
         NotificationManager m = c.getSystemService(NotificationManager.class);
         m.createNotificationChannel(new NotificationChannel("sharing", "While this phone is shared", NotificationManager.IMPORTANCE_LOW));
-        m.createNotificationChannel(new NotificationChannel("asking", "Someone wants to connect, or sent files", NotificationManager.IMPORTANCE_HIGH));
+        m.createNotificationChannel(new NotificationChannel("asking", "Someone wants to connect or sent files, and updates", NotificationManager.IMPORTANCE_HIGH));
         return m;
     }
 
@@ -58,6 +59,11 @@ final class Notices {
         NotificationManager m = manager(c);
         if (what.isEmpty()) m.cancel(FILES);
         else tell(c, m, FILES, what, "Tap to save them.");
+    }
+
+    /** Installing an update ends the app, and Android doesn't let it open again by itself. */
+    static void updated(Context c) {
+        tell(c, manager(c), UPDATED, "Odin's Mirror is up to date", "Tap to open it again.");
     }
 
     private static void tell(Context c, NotificationManager m, int id, String what, String how) {

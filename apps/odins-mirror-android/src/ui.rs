@@ -517,22 +517,18 @@ impl App {
             if t::checkbox(ui, &mut on, "Check for updates automatically").changed() {
                 self.model.set_update_check(on);
             }
-            let (says, color) = match self.model.updates.state() {
-                State::Idle => (String::new(), MUTED),
-                State::Checking => ("Checking...".into(), MUTED),
-                State::Latest => ("There's no newer version for phones.".into(), GOOD),
-                State::Available(r) => (format!("Version {} is available.", r.version), WARN),
-                State::Failed(e) => (e, BAD),
+            let state = self.model.updates.state();
+            let (says, color) = match &state {
+                State::Checking => ("Checking...", MUTED),
+                State::Latest => ("There's no newer version for phones.", GOOD),
+                State::Failed(e) => (e.as_str(), BAD),
+                _ => ("", MUTED),
             };
             if !says.is_empty() {
                 note(ui, says, color);
             }
-            if let State::Available(r) = self.model.updates.state() {
-                if wide(ui, "Get it", Some(GOOD)) {
-                    phone::call(Do::Browse(&r.page));
-                }
-            }
-            if ui.add_enabled_ui(self.model.updates.state() != State::Checking, |ui| wide(ui, "Check now", None)).inner {
+            self.update(ui, &state, false);
+            if !matches!(state, State::Checking | State::Downloading(_) | State::Installing(_)) && wide(ui, "Check now", None) {
                 self.model.updates.check_now();
             }
             if wide(ui, "Source on GitHub", None) {
@@ -542,18 +538,52 @@ impl App {
     }
 
     fn update_card(&self, ui: &mut Ui) {
-        let Some(r) = self.model.updates.news() else { return };
-        card(ui, "Update available", |ui| {
-            note(ui, format!("Odin's Mirror {} is out. You have {}.", r.version, env!("CARGO_PKG_VERSION")), TEXT);
-            note(ui, "Get the Android app from its page and open it to install. Update your computers too, so they keep working together.", MUTED);
-            if wide(ui, "Get it", Some(GOOD)) {
-                phone::call(Do::Browse(&r.page));
-            }
-            if wide(ui, "Later", None) {
-                self.model.updates.later(&r);
-            }
-        });
+        let Some(state) = self.model.updates.news() else { return };
+        let title = if matches!(state, State::Downloading(_) | State::Installing(_)) { "Updating" } else { "Update available" };
+        card(ui, title, |ui| self.update(ui, &state, true));
         ui.add_space(4.0);
+    }
+
+    /// The update there is, if there's one, and how far it has got.
+    fn update(&self, ui: &mut Ui, state: &State, later: bool) {
+        let updates = &self.model.updates;
+        let (r, go) = match state {
+            State::Available(r) => {
+                note(ui, format!("Odin's Mirror {} is ready to install. You have {}.", r.version, env!("CARGO_PKG_VERSION")), TEXT);
+                note(ui, "The app closes to install it, which ends any sharing or viewing. Update your computers too, so they keep working together.", MUTED);
+                (r, "Update")
+            }
+            State::Permission(r) => {
+                note(ui, "Android wants to know that this app may install its updates. Turn on Allow from this source and come back. That's needed once.", WARN);
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+                updates.go_on();
+                (r, "Update")
+            }
+            State::NotInstalled(r, why) => {
+                note(ui, format!("Odin's Mirror {} didn't install: {why}.", r.version), BAD);
+                (r, "Try again")
+            }
+            State::Downloading(r) => {
+                note(ui, format!("Downloading Odin's Mirror {}...", r.version), TEXT);
+                let w = ui.available_width();
+                t::progress(ui, updates.progress(), w);
+                return;
+            }
+            State::Installing(r) => {
+                note(ui, format!("Installing Odin's Mirror {}. If Android asks, choose Update. Open the app again once it has closed.", r.version), TEXT);
+                return;
+            }
+            State::Idle | State::Checking | State::Latest | State::Failed(_) => return,
+        };
+        if wide(ui, go, Some(GOOD)) {
+            updates.install(r.clone());
+        }
+        if wide(ui, "What's new", None) {
+            phone::call(Do::Browse(&r.page));
+        }
+        if later && wide(ui, "Later", None) {
+            updates.later(r);
+        }
     }
 }
 

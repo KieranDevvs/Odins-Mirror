@@ -44,6 +44,9 @@ final class Phone {
     private static final int DOWNLOADS = 23;
     private static final int FILES = 24;
     private static final int BROWSE = 25;
+    private static final int MAY_INSTALL = 26;
+    private static final int INSTALL = 27;
+    private static final int NOTIFY = 28;
 
     /** The running app, for calls that need one. */
     static Context app;
@@ -67,6 +70,9 @@ final class Phone {
 
     /** Files to send: 0 none were chosen, 1 being read, 2 their paths, 3 why it failed. */
     static native void picked(int stage, String what);
+
+    /** How installing an update went: PackageInstaller's STATUS_ and its words. */
+    static native void installed(int status, String why);
 
     /** A video stream begins: its size, colours and the bytes every keyframe needs before it. */
     static native void format(int width, int height, boolean hevc, boolean bt709, boolean full, byte[] head);
@@ -169,6 +175,16 @@ final class Phone {
             case BROWSE:
                 if (s.startsWith("https://")) app.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(s)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
                 break;
+            case MAY_INSTALL:
+                return Updated.may(a != 0) ? "yes" : "";
+            case INSTALL:
+                return Updated.install(new java.io.File(s));
+            case NOTIFY: {
+                Main m = main;
+                if (m == null) return "";
+                if (a != 0) m.askToNotify();
+                return m.askingToNotify ? "yes" : "";
+            }
             case FILES:
                 Notices.files(app, s);
                 break;

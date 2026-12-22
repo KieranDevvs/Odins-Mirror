@@ -15,6 +15,7 @@ public class Main extends NativeActivity {
     private static final int ASK_PERMISSIONS = 1;
     private static final int ASK_SCREEN = 2;
     private static final int ASK_FILES = 3;
+    private static final int ASK_NOTICES = 4;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -46,6 +47,19 @@ public class Main extends NativeActivity {
     public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
         // Without sound or notifications it still works, so carry on either way.
         if (code == ASK_PERMISSIONS) askForScreen();
+        if (code == ASK_NOTICES) askingToNotify = false;
+    }
+
+    /** Whether that question is on the screen. */
+    volatile boolean askingToNotify;
+
+    /** For saying that an update is done. */
+    void askToNotify() {
+        String p = Manifest.permission.POST_NOTIFICATIONS;
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) {
+            askingToNotify = true;
+            runOnUiThread(() -> requestPermissions(new String[] {p}, ASK_NOTICES));
+        }
     }
 
     void chooseFiles() {
