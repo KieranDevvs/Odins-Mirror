@@ -120,6 +120,9 @@ their own capture, input and audio backends, but haven't been run on real machin
     <td align="center" valign="middle"><img src="docs/screenshots/phone-app.png" width="300" alt="The This app page: the phone's name, viewing settings and updates"><br><sub><b>Android app › Settings › This app</b>: its name, viewing, and updates</sub></td>
   </tr>
   <tr>
+    <td align="center" valign="middle" colspan="2"><img src="docs/screenshots/phone-paste.png" width="300" alt="The menu of the password box, with Cut, Copy, Paste and Select all"><br><sub><b>Android app</b>: hold a finger on any text box to paste</sub></td>
+  </tr>
+  <tr>
     <td align="center" valign="middle" colspan="2"><img src="docs/screenshots/phone-on-pc.png" alt="A phone's screen in a viewer window on a PC, with the menu open"><br><sub><b>A phone on a PC</b>: the same viewer window</sub></td>
   </tr>
   <tr>
@@ -440,6 +443,9 @@ account there; **Forgot password?**, changing it and the [recovery code](#forgot
 your phone while you [share it](#sharing-a-phone). Type a username in the box on top and choose
 **Send a friend request** from **Add**; requests to you appear in the list. Hold a finger on a friend's name to
 remove them.
+
+**Text boxes.** Hold a finger on one for **Cut**, **Copy**, **Paste** and **Select all**; tapping an empty one a second
+time opens the same menu. Passwords can be pasted, but not copied. On the desktop it's a right-click.
 
 **Opening a computer** shows the computer's screen and works its mouse and keyboard, decoding the video with the
 phone's own hardware:

@@ -723,7 +723,12 @@ pub fn text_box(m: &mut Menu, label: &str, text: &mut String, hint: &str) -> boo
     m.custom(150.0, |ui| {
         crate::setting_label(ui, label);
         let w = ui.available_width() - 14.0;
-        crate::text_field(ui, text, hint, w).changed()
+        let edit = crate::text_field(ui, text, hint, w);
+        // It can't have a menu of its own in here, and a phone has no Ctrl+V.
+        if touch() && crate::wide_button(ui, "Paste", w + 14.0, None).clicked() {
+            crate::edit::paste(ui.ctx(), edit.id);
+        }
+        edit.changed()
     })
     .unwrap_or(false)
 }

@@ -16,6 +16,7 @@
 pub mod account;
 pub mod auto;
 pub mod computer;
+pub mod edit;
 pub mod icon;
 pub mod menu;
 pub mod modal;
@@ -1125,9 +1126,16 @@ fn keep_in_view(ui: &Ui, whole: Rect, text: &Response) {
     }
 }
 
+/// The room around a box's text, which is part of it to a finger or the mouse.
+fn boxed(ui: &mut Ui, margin: egui::Margin, add: impl FnOnce(&mut Ui) -> Response) -> egui::InnerResponse<Response> {
+    ui.scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| egui::Frame::NONE.inner_margin(margin).show(ui, add).inner)
+}
+
 fn text_field_ex(ui: &mut Ui, text: &mut String, hint: &str, width: f32, password: bool) -> Response {
     let slot = ui.painter().add(Shape::Noop);
-    let inner = egui::Frame::NONE.inner_margin(if touch() { egui::Margin::symmetric(8, 13) } else { egui::Margin::symmetric(6, 4) }).show(ui, |ui| {
+    edit::before(ui.ctx());
+    let margin = if touch() { egui::Margin::symmetric(8, 13) } else { egui::Margin::symmetric(6, 4) };
+    let inner = boxed(ui, margin, |ui| {
         ui.add(
             egui::TextEdit::singleline(text)
                 .hint_text(hint)
@@ -1141,6 +1149,7 @@ fn text_field_ex(ui: &mut Ui, text: &mut String, hint: &str, width: f32, passwor
     let r = inner.response.rect;
     tap_anywhere(ui, r, &inner.inner);
     keep_in_view(ui, r, &inner.inner);
+    edit::menu(&inner.response, &inner.inner, text.is_empty(), password);
     if auto::enabled() {
         let mut value = if password { "*".repeat(text.chars().count()) } else { text.clone() };
         if inner.inner.has_focus() {
@@ -1164,7 +1173,8 @@ pub fn text_area(ui: &mut Ui, text: &mut String, hint: &str, width: f32, end: f3
     // One line is as tall as the icon buttons next to it.
     let mut margin = if touch() { egui::Margin::symmetric(8, ((icon::SIZE.y - row) / 2.0) as i8) } else { egui::Margin::symmetric(6, 4) };
     margin.right += end as i8;
-    let inner = egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
+    edit::before(ui.ctx());
+    let inner = boxed(ui, margin, |ui| {
         let font = egui::TextStyle::Body.resolve(ui.style());
         let lines = ui.painter().layout(text.clone(), font, TEXT, width).rows.len().clamp(1, most);
         let tall = row * lines as f32;
@@ -1177,6 +1187,7 @@ pub fn text_area(ui: &mut Ui, text: &mut String, hint: &str, width: f32, end: f3
     });
     let r = inner.response.rect;
     tap_anywhere(ui, r, &inner.inner);
+    edit::menu(&inner.response, &inner.inner, text.is_empty(), false);
     if auto::enabled() {
         auto::record_labelled(ui, "text", hint, text, r);
     }

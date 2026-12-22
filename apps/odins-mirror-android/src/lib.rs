@@ -32,6 +32,8 @@ pub fn run(dir: PathBuf, device_name: String, options: eframe::NativeOptions, sy
         options,
         Box::new(move |cc| {
             ui::style(&cc.egui_ctx);
+            let read = system.paste.clone();
+            om_ui::edit::paste_from(&cc.egui_ctx, move |give| read(give));
             let model = model::Model::start(dir, device_name, cc.egui_ctx.clone())?;
             Ok(Box::new(ui::App::new(model, system, ui::icon(&cc.egui_ctx))))
         }),
@@ -67,7 +69,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     let window = app.clone();
     let stay_on = Box::new(move |on| keep_screen_on(&window, on));
     let clip = app.clone();
-    let paste = Box::new(move |give: ui::Give| read_clipboard(&clip, give));
+    let paste = std::sync::Arc::new(move |give: ui::Give| read_clipboard(&clip, give));
     let system = ui::System { insets, stay_on, paste };
     let options = eframe::NativeOptions { android_app: Some(app), ..Default::default() };
     if let Err(e) = run(dir, name.unwrap_or_else(|| "Android phone".into()), options, system) {

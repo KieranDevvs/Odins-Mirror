@@ -26,7 +26,7 @@ pub struct System {
     /// Keep the screen from turning itself off, or stop doing so.
     pub stay_on: Box<dyn Fn(bool)>,
     /// Read the clipboard's text, now or in a moment (empty: it has none).
-    pub paste: Box<dyn Fn(Give)>,
+    pub paste: std::sync::Arc<dyn Fn(Give) + Send + Sync>,
 }
 
 pub type Give = Box<dyn FnOnce(String) + Send>;

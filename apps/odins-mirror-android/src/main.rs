@@ -9,6 +9,6 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default().with_inner_size([400.0, 800.0]),
         ..Default::default()
     };
-    let system = odins_mirror_android::System { insets: Box::new(|| [0; 4]), stay_on: Box::new(|_| {}), paste: Box::new(|give| give("Pasted: £5\nand é".into())) };
+    let system = odins_mirror_android::System { insets: Box::new(|| [0; 4]), stay_on: Box::new(|_| {}), paste: std::sync::Arc::new(|give| give("Pasted: £5\nand é".into())) };
     odins_mirror_android::run(dir.into(), "Desktop test".into(), options, system)
 }
