@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/viewer.png" width="860" alt="A viewer window with the Ctrl+Alt+O overlay open: frame rate, bitrate, round trip and latency, video hitches and repair, and how the mouse is reaching the host">
+  <img src="docs/screenshots/viewer.png" width="860" alt="A viewer window with the Ctrl+Alt+O overlay open: frame rate, bitrate, round trip and latency, video hitches and repair, and how the mouse is reaching the host; under it the menu with screens, volume, game mode, picture, power and displays">
   <br><sub>A viewer window with its overlay open (Ctrl+Alt+O). The streamed picture is replaced with a placeholder here.</sub>
 </p>
 
@@ -204,15 +204,21 @@ Each connection opens its own window and process, so one crashing never affects 
 
 | Shortcut | Does |
 |---|---|
-| **Ctrl+Alt+O** | Overlay: monitor picker, frame rate, bitrate, round trip and latency, video hitches, how your mouse is reaching the host, volume, game mode, tearing, smooth video, Ctrl+Alt+Del, disconnect. Drag it by its title bar. |
+| **Ctrl+Alt+O** | Overlay: a panel with the frame rate, bitrate, round trip and latency, video hitches and how your mouse is reaching the host, and its [menu](#viewer-menu). Drag the panel by its title bar. |
 | **Ctrl+Alt+1…9** | Watch that monitor. Each viewer can watch a different one, and stays on it if the host's monitors change. |
 | **Ctrl+Alt+G** | Game mode: captures the cursor and sends relative mouse movement, for first-person games. It switches on by itself when a game on the host takes the mouse, and off when the game shows its pointer again; Ctrl+Alt+G turns it off (or on) yourself. |
 | **Ctrl+Alt+End** | Ctrl+Alt+Del on the host (if allowed). |
 
-**Allow tearing** (Settings › This app, or the overlay) shows each frame the moment it arrives instead of at the
+<a id="viewer-menu"></a>
+**The menu** opens with the overlay; right-click the panel to get it back. It has each **Screen**, the volume and
+**Mute**, **Game mode**, **Picture** (smooth video, tearing), the computer's [**Power** and **Displays**](#power-and-displays)
+if it trusts this PC, **Send Ctrl+Alt+Del** and **Disconnect**. Keys you press while it's open aren't sent to the
+host.
+
+**Allow tearing** (Settings › This app, or the overlay's menu) shows each frame the moment it arrives instead of at the
 next screen refresh: the lowest latency, at the cost of a visible seam in fast motion.
 
-**Smooth video** (Settings › This app, or the overlay) does the opposite trade: frames are shown evenly spaced, at
+**Smooth video** (Settings › This app, or the overlay's menu) does the opposite trade: frames are shown evenly spaced, at
 the stream's frame rate, instead of the moment each arrives, so an uneven internet connection doesn't make
 motion judder. It holds at most a frame or two (older ones are skipped if more pile up), for about one frame of
 extra delay.
@@ -318,7 +324,7 @@ default; untick it to choose:
   front; the host drops them when this is off. Viewers can keep them local in Settings › This app.
 - **Programs running as administrator** (Task Manager, installers).
 - **UAC prompts and the lock screen.**
-- **Ctrl+Alt+Del**, which no program can catch, so viewers press Ctrl+Alt+End or use the overlay button.
+- **Ctrl+Alt+Del**, which no program can catch, so viewers press Ctrl+Alt+End or use the overlay's menu.
 
 Windows only lets SYSTEM reach the last three, so they need the **system helper**: Settings › Access › Install
 (one administrator prompt), or `odins-mirror service install` in an elevated terminal. It copies the program to
@@ -366,7 +372,8 @@ editing its files. Trust devices you control, and revoke the ones you lose.
 ### Power and displays
 
 A device you've [trusted](#trusted-devices) can do these to the computer without opening its screen, so it's quick and
-nobody there sees a viewer. In the desktop app they're in the computer's right-click menu, under **Power** and **Displays**;
+nobody there sees a viewer. In the desktop app they're in the computer's right-click menu, under **Power** and **Displays**, and in a
+[viewer's menu](#viewer-menu);
 in the Android app, in the menu you get by holding a finger on the computer:
 
 - **Sleep**, **Lock**, **Turn off** and **Restart**. The last two can force programs with unsaved work to close.
@@ -537,6 +544,9 @@ odins-mirror ui key Enter
 odins-mirror ui screenshot app.png
 odins-mirror ui help
 ```
+
+A viewer's overlay can be driven too, while it's open: use `<config dir>/viewer` as the config folder. Screenshots of
+it have to be taken another way.
 
 Commands become ordinary egui input for the window (never the real mouse or keyboard), so this works with the
 window in the background, though not while it's minimised. In PowerShell, use `scripts\ui.ps1 <command>`, since

@@ -15,6 +15,7 @@ use om_remote::media::{self, HostClock};
 use om_remote::pointer::PointerOut;
 use om_video::DecodedFrame;
 use tokio::sync::mpsc;
+use om_remote::fleet::{Ask, Fleet, Live, Target};
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
@@ -27,7 +28,10 @@ enum UiEvent {
     /// The host's user is deciding whether to let us in.
     /// Waiting for a yes; the pairing code to show meanwhile.
     Waiting(String),
-    Connected { host_name: String },
+    Connected { host_name: String, fingerprint: String },
+    /// The overlay has something new to show (news about the computer itself,
+    /// or a script's command).
+    Overlay,
     Monitors(Vec<MonitorDesc>),
     Stream { monitor: u32, codec: Codec, width: u32, height: u32, fps: u32 },
     Audio(bool),
@@ -183,12 +187,13 @@ pub fn run(args: ConnectArgs) -> Result<()> {
     // its own where we can (never waiting on the window drawing a frame).
     let relative = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let raw_mouse = start_raw_mouse(&pointer, &relative);
+    let rt = tokio::runtime::Runtime::new().context("tokio runtime")?;
+    let remote = Remote { address: args.host.as_deref().map(om_remote::with_default_port), rt: rt.handle().clone(), proxy: proxy.clone(), target: None, fleet: None };
 
     {
         let (slot, stats, audio_ctl, net_tx, recycled) = (slot.clone(), stats.clone(), audio_ctl.clone(), net_tx.clone(), recycled.clone());
         let (gpu_frames, transfers, pointer) = (gpu_frames.clone(), transfers.clone(), pointer.clone());
         std::thread::Builder::new().name("om-net".into()).spawn(move || {
-            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
             let net = Net { proxy: proxy.clone(), slot, stats, audio_ctl, tx: net_tx, recycled, gpu_frames, transfers, pointer: pointer.clone() };
             let reason = match rt.block_on(network(args, net, net_rx)) {
                 Ok(()) => "host closed the connection".to_string(),
@@ -206,6 +211,8 @@ pub fn run(args: ConnectArgs) -> Result<()> {
         overlay: None,
         allow_tearing,
         overlay_visible: show_overlay,
+        overlay_local: overlay::Local::new(false),
+        remote,
         overlay_dirty: show_overlay,
         overlay_built: Instant::now(),
         slot,
@@ -515,7 +522,7 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
                 if args.status_pipe {
                     report(&format!("connected {fp} {host_name}"));
                 }
-                let _ = net.proxy.send_event(UiEvent::Connected { host_name });
+                let _ = net.proxy.send_event(UiEvent::Connected { host_name, fingerprint: fp.clone() });
                 break;
             }
             HostMsg::Bye { reason } => bail!("host refused: {reason}"),
@@ -781,10 +788,50 @@ struct Rates {
     mbps: f32,
 }
 
+/// Controlling the computer itself (power, displays) from the overlay's menu,
+/// as the app's own list does. Needs its address, and that it trusts us.
+struct Remote {
+    address: Option<String>,
+    rt: tokio::runtime::Handle,
+    proxy: winit::event_loop::EventLoopProxy<UiEvent>,
+    /// Once connected: the very computer we're watching.
+    target: Option<Target>,
+    fleet: Option<Fleet>,
+}
+
+impl Remote {
+    fn connected(&mut self, fingerprint: String) {
+        self.target = self.address.clone().map(|address| Target { address, fingerprint });
+    }
+
+    /// How it is; asked for while the overlay is up.
+    fn live(&mut self) -> Option<Live> {
+        let to = self.target.as_ref()?;
+        if self.fleet.is_none() {
+            let id = our_identity().map_err(|e| tracing::warn!("{e:#}")).ok()?;
+            let proxy = self.proxy.clone();
+            self.fleet = Some(Fleet::new(Arc::new(id), self.rt.clone(), move || {
+                let _ = proxy.send_event(UiEvent::Overlay);
+            }));
+        }
+        let fleet = self.fleet.as_ref()?;
+        fleet.keep_checking(to);
+        Some(fleet.get(&to.fingerprint))
+    }
+
+    fn send(&self, ask: Ask) {
+        if let (Some(to), Some(f)) = (&self.target, &self.fleet) {
+            f.send(to, ask);
+        }
+    }
+}
+
 struct OverlayUi {
     ctx: egui::Context,
     state: egui_winit::State,
     logo: Option<egui::TextureHandle>,
+    /// Scripts driving the overlay, for testing (`ODINS_MIRROR_AUTOMATION=1`).
+    automation: Option<crate::automation::Automation>,
 }
 
 struct App {
@@ -792,6 +839,8 @@ struct App {
     renderer: Option<crate::render::Renderer>,
     overlay: Option<OverlayUi>,
     overlay_visible: bool,
+    overlay_local: overlay::Local,
+    remote: Remote,
     overlay_dirty: bool,
     overlay_built: Instant,
     slot: FrameSlot,
@@ -1025,6 +1074,7 @@ impl App {
     }
 
     fn set_overlay(&mut self, on: bool) {
+        self.overlay_local = overlay::Local::new(on);
         self.overlay_visible = on;
         self.overlay_dirty = self.egui_on();
         self.cursor.dirty = true;
@@ -1062,6 +1112,7 @@ impl App {
             _ => overlay::AudioView::Disabled,
         };
         let rtt = self.stats.clock.rtt_us();
+        let live = if self.overlay_visible { self.remote.live() } else { None };
         let view = overlay::View {
             host_name: &self.host_name,
             monitors: &self.monitors,
@@ -1086,13 +1137,18 @@ impl App {
             input_off: input_off(self.allowed),
             ctrl_alt_del: self.ctrl_alt_del,
             logo: ov.logo.as_ref().map(|t| t.id()),
+            computer: live.as_ref(),
         };
-        let raw = ov.state.take_egui_input(&window);
+        let mut raw = ov.state.take_egui_input(&window);
+        if let Some(a) = &mut ov.automation {
+            a.on_input(&ov.ctx, &mut raw);
+        }
         let mut actions = Vec::new();
+        let local = &mut self.overlay_local;
         let (overlay_on, transfers, logo) = (self.overlay_visible, self.transfers.clone(), ov.logo.as_ref().map(|t| t.id()));
         let out = ov.ctx.run_ui(raw, |ui| {
             if overlay_on {
-                actions = overlay::show(ui.ctx(), &view);
+                actions = overlay::show(ui.ctx(), &view, local);
             }
             crate::transfers::corner(ui.ctx(), &transfers, logo);
         });
@@ -1126,6 +1182,7 @@ impl App {
                 }
                 overlay::Action::ToggleGameMode => self.toggle_game_mode(),
                 overlay::Action::CtrlAltDel => self.ctrl_alt_del(),
+                overlay::Action::Computer(ask) => self.remote.send(ask),
                 overlay::Action::ToggleSmooth => {
                     let mut q = self.slot.lock().unwrap();
                     q.pacing = !q.pacing;
@@ -1249,7 +1306,15 @@ impl ApplicationHandler<UiEvent> for App {
         crate::ui_theme::apply(&ctx);
         let state = egui_winit::State::new(ctx.clone(), egui::ViewportId::ROOT, &window, Some(window.scale_factor() as f32), None, None);
         let logo = crate::branding::logo_texture(&ctx);
-        self.overlay = Some(OverlayUi { ctx, state, logo });
+        // Its own folder: the app that started us has the other one's port file.
+        let automation = crate::automation::Automation::start_if_enabled(&ctx, &crate::config_dir().join("viewer"));
+        if automation.is_some() {
+            let proxy = self.remote.proxy.clone();
+            ctx.set_request_repaint_callback(move |_| {
+                let _ = proxy.send_event(UiEvent::Overlay);
+            });
+        }
+        self.overlay = Some(OverlayUi { ctx, state, logo, automation });
         {
             use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
             if let Ok(h) = window.window_handle() {
@@ -1267,7 +1332,9 @@ impl ApplicationHandler<UiEvent> for App {
                 self.waiting = Some(code);
                 self.update_title();
             }
-            UiEvent::Connected { host_name } => {
+            UiEvent::Overlay => self.overlay_dirty = true,
+            UiEvent::Connected { host_name, fingerprint } => {
+                self.remote.connected(fingerprint);
                 self.waiting = None;
                 self.host_name = host_name;
                 self.update_title();
@@ -1388,7 +1455,15 @@ impl ApplicationHandler<UiEvent> for App {
                     self.overlay_dirty = true;
                     w.request_redraw();
                 }
-                if resp.consumed {
+                // Keys pressed in the menu aren't for the host. It always hears
+                // about ones let go, though: it may have them down still (Ctrl
+                // and Alt of Ctrl+Alt+O).
+                let key = match &event {
+                    WindowEvent::KeyboardInput { event: k, .. } => Some(k.state),
+                    _ => None,
+                };
+                let ours = resp.consumed || (key.is_some() && self.overlay_local.takes_keys(&ov.ctx));
+                if ours && key != Some(ElementState::Released) {
                     return;
                 }
             }

@@ -1,9 +1,14 @@
-//! In-viewer overlay (Ctrl+Alt+O): monitor picker, stream stats, audio, game mode.
+//! In-viewer overlay (Ctrl+Alt+O): a panel with how the stream is doing, and
+//! the menu (right-click the panel) with everything there is to do.
 
 use egui::RichText;
 use om_proto::MonitorDesc;
+use om_remote::fleet::{Ask, Live};
 
-use crate::ui_theme::{self as t, pill, GOOD, MUTED, WARN};
+use crate::ui_theme::computer::{power_and_displays, question, About, Picked};
+use crate::ui_theme::menu::{self, Item, Menu};
+use crate::ui_theme::modal::Question;
+use crate::ui_theme::{self as t, pill, BAD, GOOD, MUTED, WARN};
 
 pub struct View<'a> {
     pub host_name: &'a str,
@@ -33,6 +38,30 @@ pub struct View<'a> {
     /// The host takes Ctrl+Alt+Del from this viewer.
     pub ctrl_alt_del: bool,
     pub logo: Option<egui::TextureId>,
+    /// What controlling the computer itself (power, displays) has to say.
+    /// None: it was reached through a friend's account.
+    pub computer: Option<&'a Live>,
+}
+
+/// What the overlay remembers between frames.
+pub struct Local {
+    /// Open the menu: the overlay was just called up.
+    open_menu: bool,
+    /// Force programs to close (while the menu asking about it is open).
+    force: bool,
+    /// Waiting for Yes or No.
+    asking: Option<(Question, Ask)>,
+}
+
+impl Local {
+    pub fn new(open_menu: bool) -> Self {
+        Self { open_menu, force: false, asking: None }
+    }
+
+    /// The keyboard is the overlay's for now, not the host's.
+    pub fn takes_keys(&self, ctx: &egui::Context) -> bool {
+        self.asking.is_some() || menu::any_open(ctx)
+    }
 }
 
 pub struct MouseView {
@@ -56,46 +85,30 @@ pub enum Action {
     ToggleTearing,
     ToggleSmooth,
     CtrlAltDel,
+    /// Asked and answered with Yes.
+    Computer(Ask),
     Close,
     Disconnect,
 }
 
-pub fn show(ctx: &egui::Context, v: &View) -> Vec<Action> {
+pub fn show(ctx: &egui::Context, v: &View, local: &mut Local) -> Vec<Action> {
     let mut actions = Vec::new();
     const WIDTH: f32 = 340.0;
     let id = egui::Id::unique("odins-mirror-overlay");
     let screen = ctx.content_rect();
     // Where the user left it (top-right to start), kept inside the window.
     let saved: Option<egui::Pos2> = ctx.data(|d| d.get_temp(id.with("pos")));
-    let size: egui::Vec2 = ctx.data(|d| d.get_temp(id.with("size"))).unwrap_or(egui::vec2(WIDTH, 300.0));
+    let size: Option<egui::Vec2> = ctx.data(|d| d.get_temp(id.with("size")));
+    let settled = size.is_some();
+    let size = size.unwrap_or(egui::vec2(WIDTH, 300.0));
     let pos = keep_inside(saved.unwrap_or(egui::pos2(screen.right() - 16.0 - WIDTH, screen.top() + 16.0)), size, screen);
-    egui::Area::new(id)
+    let panel = egui::Area::new(id)
         .fixed_pos(pos)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             ui.set_width(WIDTH);
             let title = format!("Odin's Mirror - {}", v.host_name);
             let (_, a) = t::form(ui, &title, v.logo, t::Controls::CloseOnly, false, |ui| {
-                // ---- monitors
-                ui.label(RichText::new("Monitor").strong());
-                ui.horizontal_wrapped(|ui| {
-                    for m in v.monitors {
-                        let selected = v.current_monitor == Some(m.index);
-                        let resp = t::tile(ui, selected, &format!("{}", m.index + 1)).on_hover_text(format!(
-                            "{}{} - {}x{}\nCtrl+Alt+{}",
-                            m.name,
-                            if m.primary { " (primary)" } else { "" },
-                            m.width,
-                            m.height,
-                            m.index + 1
-                        ));
-                        if resp.clicked() && !selected {
-                            actions.push(Action::SelectMonitor(m.index));
-                        }
-                    }
-                });
-                ui.add_space(4.0);
-
                 // ---- stats
                 ui.label(RichText::new(v.stream).small().color(MUTED));
                 ui.horizontal(|ui| {
@@ -142,59 +155,12 @@ pub fn show(ctx: &egui::Context, v: &View) -> Vec<Action> {
                 } else {
                     ui.label(RichText::new("Your mouse is in control.").color(MUTED));
                 }
-                t::separator(ui);
-
-                // ---- audio
                 match &v.audio {
-                    AudioView::Disabled => {
-                        ui.label(RichText::new("Host isn't sharing audio.").color(MUTED));
-                    }
-                    AudioView::Playing { volume, muted, buffered_ms } => {
-                        ui.horizontal(|ui| {
-                            if t::toggle(ui, *muted, if *muted { "Unmute" } else { "Mute" }).clicked() {
-                                actions.push(Action::SetMuted(!*muted));
-                            }
-                            let mut vol = volume * 100.0;
-                            if t::slider(ui, &mut vol, 0.0..=150.0, 5.0, 150.0, |v| format!("{v:.0}%")).changed() {
-                                actions.push(Action::SetVolume(vol / 100.0));
-                            }
-                        });
-                        ui.label(RichText::new(format!("Audio buffer {buffered_ms:.0} ms")).small().color(MUTED));
-                    }
-                }
+                    AudioView::Disabled => ui.label(RichText::new("Host isn't sharing audio.").small().color(MUTED)),
+                    AudioView::Playing { buffered_ms, .. } => ui.label(RichText::new(format!("Audio buffer {buffered_ms:.0} ms")).small().color(MUTED)),
+                };
                 t::separator(ui);
-
-                // Two rows: the buttons don't fit side by side.
-                ui.horizontal(|ui| {
-                    if t::toggle(ui, v.game_mode, "Game mode").on_hover_text("Capture the mouse for games (Ctrl+Alt+G)").clicked() {
-                        actions.push(Action::ToggleGameMode);
-                    }
-                    if let Some(on) = v.tearing {
-                        if t::toggle(ui, on, "Allow tearing")
-                            .on_hover_text("Show each frame the moment it arrives instead of at the next screen refresh. Lowest latency; fast motion can show a seam.")
-                            .clicked()
-                        {
-                            actions.push(Action::ToggleTearing);
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if t::toggle(ui, v.smooth, "Smooth video")
-                        .on_hover_text("Show frames evenly spaced instead of the moment each arrives, so an uneven connection doesn't make motion judder. Adds about one frame of delay.")
-                        .clicked()
-                    {
-                        actions.push(Action::ToggleSmooth);
-                    }
-                    if v.ctrl_alt_del && t::button(ui, "Ctrl+Alt+Del").on_hover_text("Press Ctrl+Alt+Del on the host (Ctrl+Alt+End)").clicked() {
-                        actions.push(Action::CtrlAltDel);
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if t::button(ui, "Disconnect").clicked() {
-                            actions.push(Action::Disconnect);
-                        }
-                    });
-                });
-                ui.label(RichText::new("Ctrl+Alt+O overlay - Ctrl+Alt+G game mode - Ctrl+Alt+1-9 monitor - Ctrl+Alt+End Ctrl+Alt+Del").small().color(MUTED));
+                ui.label(RichText::new("Right-click here for the menu. Ctrl+Alt+O closes this.").small().color(MUTED));
             });
             if a.close {
                 actions.push(Action::Close);
@@ -212,11 +178,211 @@ pub fn show(ctx: &egui::Context, v: &View) -> Vec<Action> {
                 ui.ctx().request_repaint();
             }
         });
+    // Under the menu's sheet and the question, which are above everything.
+    let resp = ctx_response(ctx, id, panel.response.rect);
+    // Once the panel has its real size (not on its very first frame).
+    if local.open_menu && !settled {
+        ctx.request_repaint();
+    } else if std::mem::take(&mut local.open_menu) {
+        menu::open(ctx, resp.id, panel.response.rect.left_bottom() + egui::vec2(0.0, 4.0));
+    }
+    menu::context(&resp, |m| items(m, v, local, &mut actions));
+    if let Some((q, ask)) = &mut local.asking {
+        if let Some(yes) = q.show(ctx) {
+            if yes {
+                actions.push(Action::Computer(*ask));
+            }
+            local.asking = None;
+        }
+    }
     actions
 }
+
+/// Right-clicks anywhere on the panel.
+fn ctx_response(ctx: &egui::Context, id: egui::Id, rect: egui::Rect) -> egui::Response {
+    let ui = egui::Ui::new(ctx.clone(), id.with("menu"), egui::UiBuilder::new().layer_id(egui::LayerId::new(egui::Order::Foreground, id)).max_rect(rect));
+    ui.interact(rect, id.with("panel"), egui::Sense::CLICK)
+}
+
+fn items(m: &mut Menu, v: &View, local: &mut Local, actions: &mut Vec<Action>) {
+    if v.monitors.len() > 1 {
+        let picked = m.custom(200.0, |ui| {
+            let mut picked = None;
+            ui.horizontal_wrapped(|ui| {
+                for s in v.monitors {
+                    let on = v.current_monitor == Some(s.index);
+                    let primary = if s.primary { " (primary)" } else { "" };
+                    let tip = format!("{}{primary} - {}x{}\nCtrl+Alt+{}", s.name, s.width, s.height, s.index + 1);
+                    if t::toggle(ui, on, &format!("Screen {}", s.index + 1)).on_hover_text(tip).clicked() && !on {
+                        picked = Some(s.index);
+                    }
+                }
+            });
+            picked
+        });
+        if let Some(i) = picked.flatten() {
+            actions.push(Action::SelectMonitor(i));
+        }
+        m.separator();
+    }
+    if let AudioView::Playing { volume, muted, .. } = &v.audio {
+        m.custom(200.0, |ui| {
+            let mut vol = volume * 100.0;
+            if t::slider(ui, &mut vol, 0.0..=150.0, 5.0, 130.0, |v| format!("{v:.0}%")).on_hover_text("Volume").changed() {
+                actions.push(Action::SetVolume(vol / 100.0));
+            }
+        });
+        let mut on = *muted;
+        if m.check("Mute", &mut on) {
+            actions.push(Action::SetMuted(on));
+        }
+        m.separator();
+    }
+    let mut game = v.game_mode;
+    if m.check("Game mode (Ctrl+Alt+G)", &mut game) {
+        actions.push(Action::ToggleGameMode);
+    }
+    m.submenu("Picture", |m| {
+        let mut on = v.smooth;
+        if m.check("Smooth video", &mut on) {
+            actions.push(Action::ToggleSmooth);
+        }
+        m.note("Frames evenly spaced, so an uneven connection doesn't judder. Adds about one frame of delay.", MUTED);
+        if let Some(mut on) = v.tearing {
+            if m.check("Allow tearing", &mut on) {
+                actions.push(Action::ToggleTearing);
+            }
+            m.note("Each frame the moment it arrives. Lowest latency; fast motion can show a seam.", MUTED);
+        }
+    });
+    match v.computer {
+        Some(live) => {
+            let about = About { name: v.host_name, known: true, can_wake: false, this: "this PC" };
+            if let Some(Picked::Do(ask)) = power_and_displays(m, &about, Some(live), &mut local.force) {
+                local.asking = Some((question(v.host_name, &ask), ask));
+            }
+            match live.news() {
+                _ if live.busy => m.note("Sending...", MUTED),
+                Some(Ok(done)) => m.note(done, GOOD),
+                Some(Err(e)) => m.note(e, BAD),
+                None => {}
+            }
+        }
+        None => {
+            m.submenu(Item::new("Power").enabled(false), |_| {});
+            m.submenu(Item::new("Displays").enabled(false), |_| {});
+            m.note("For now these need its address: add it to your computers.", MUTED);
+        }
+    }
+    if v.ctrl_alt_del && m.item("Send Ctrl+Alt+Del (Ctrl+Alt+End)") {
+        actions.push(Action::CtrlAltDel);
+    }
+    m.separator();
+    if m.item(Item::new("Disconnect").bad()) {
+        actions.push(Action::Disconnect);
+    }
+}
+
 /// Keep a `size` box at `pos` fully inside `screen` (when it fits).
 fn keep_inside(pos: egui::Pos2, size: egui::Vec2, screen: egui::Rect) -> egui::Pos2 {
     let max = (screen.max - size).max(screen.min);
     egui::pos2(pos.x.clamp(screen.min.x, max.x), pos.y.clamp(screen.min.y, max.y))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{pos2, vec2, Event, Modifiers, PointerButton, Pos2};
+
+    struct Screen {
+        ctx: egui::Context,
+        local: Local,
+        time: f64,
+    }
+
+    impl Screen {
+        fn new(open_menu: bool) -> Self {
+            let ctx = egui::Context::default();
+            t::apply(&ctx);
+            Self { ctx, local: Local::new(open_menu), time: 0.0 }
+        }
+
+        fn frame(&mut self, events: Vec<Event>) -> Vec<Action> {
+            self.time += 0.05;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let live = Live::default();
+            let view = View {
+                host_name: "Office laptop",
+                monitors: &[],
+                current_monitor: None,
+                stream: "",
+                fps: 60.0,
+                mbps: 20.0,
+                rtt_ms: None,
+                latency_ms: None,
+                repaired: 0,
+                hitches: 0,
+                mouse: None,
+                audio: AudioView::Disabled,
+                game_mode: false,
+                tearing: None,
+                smooth: false,
+                host_locked: false,
+                input_off: None,
+                ctrl_alt_del: true,
+                logo: None,
+                computer: Some(&live),
+            };
+            let mut actions = Vec::new();
+            let local = &mut self.local;
+            let mut out = self.ctx.run_ui(raw, |ui| actions.extend(show(ui.ctx(), &view, local)));
+            out.textures_delta.clear();
+            actions
+        }
+
+        fn click(&mut self, p: Pos2, button: PointerButton) {
+            let b = |pressed| Event::PointerButton { pos: p, button, pressed, modifiers: Modifiers::NONE };
+            self.frame(vec![Event::PointerMoved(p)]);
+            self.frame(vec![b(true)]);
+            self.frame(vec![b(false)]);
+            self.frame(vec![]);
+        }
+    }
+
+    #[test]
+    fn calling_up_the_overlay_opens_its_menu_and_takes_the_keyboard() {
+        let mut s = Screen::new(true);
+        for _ in 0..4 {
+            s.frame(vec![]);
+        }
+        assert!(s.local.takes_keys(&s.ctx));
+        // A click on the picture closes it, and the host has the keys again.
+        s.click(pos2(100.0, 600.0), PointerButton::Primary);
+        assert!(!s.local.takes_keys(&s.ctx));
+    }
+
+    #[test]
+    fn right_clicking_the_panel_opens_the_menu() {
+        let mut s = Screen::new(false);
+        for _ in 0..4 {
+            s.frame(vec![]);
+        }
+        assert!(!s.local.takes_keys(&s.ctx));
+        s.click(pos2(1100.0, 90.0), PointerButton::Secondary);
+        assert!(s.local.takes_keys(&s.ctx));
+    }
+
+    #[test]
+    fn a_question_keeps_keys_from_the_host() {
+        let mut s = Screen::new(false);
+        let ask = Ask::new(om_remote::fleet::Action::Sleep);
+        s.local.asking = Some((question("Office laptop", &ask), ask));
+        assert!(s.frame(vec![]).is_empty(), "nothing is sent before Yes");
+        assert!(s.local.takes_keys(&s.ctx));
+    }
+}
