@@ -12,6 +12,8 @@ mod friends;
 mod hands;
 mod host;
 mod model;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod pads;
 mod phone;
 mod picture;
 mod share;

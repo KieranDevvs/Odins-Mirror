@@ -8,6 +8,7 @@ import android.media.projection.MediaProjectionConfig;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.InputDevice;
 import java.util.ArrayList;
 
 /** The app's window. Everything in it is drawn by the Rust side; this only asks Android's own questions. */
@@ -22,6 +23,14 @@ public class Main extends NativeActivity {
         // Before the Rust side starts, which is in super.onCreate.
         Phone.open(this);
         super.onCreate(state);
+        // Controllers' sticks as they move, not once per frame.
+        if (Build.VERSION.SDK_INT >= 30) getWindow().getDecorView().requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_JOYSTICK);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (!focused) Phone.controllers(false);
     }
 
     @Override

@@ -8,6 +8,7 @@
 
 pub mod arbiter;
 pub mod keymap;
+pub mod pads;
 // Phones press keys through Android itself, in their own app.
 #[cfg(not(target_os = "android"))]
 pub mod platform;

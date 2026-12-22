@@ -37,16 +37,35 @@ pub enum InputCmd {
     Allow { client: u64, allowed: Allowed },
 }
 
-/// What the host lets one viewer control. Both on when they connect.
+/// What the host lets one viewer control. All on when they connect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Allowed {
     pub keyboard: bool,
     pub mouse: bool,
+    /// Handled by [`crate::pads`].
+    pub controller: bool,
+}
+
+impl Allowed {
+    /// What they can't do, to add to a line about them: ", no mouse".
+    /// `has_controller`: they've connected one.
+    pub fn limits(&self, has_controller: bool) -> &'static str {
+        match (self.keyboard, self.mouse, self.controller || !has_controller) {
+            (true, true, true) => "",
+            (true, true, false) => ", no controller",
+            (true, false, true) => ", no mouse",
+            (false, true, true) => ", no keyboard",
+            (true, false, false) => ", only keyboard",
+            (false, true, false) => ", only mouse",
+            (false, false, _) if self.controller && has_controller => ", only controller",
+            (false, false, _) => ", view only",
+        }
+    }
 }
 
 impl Default for Allowed {
     fn default() -> Self {
-        Self { keyboard: true, mouse: true }
+        Self { keyboard: true, mouse: true, controller: true }
     }
 }
 
@@ -492,7 +511,7 @@ mod tests {
         assert_eq!(take(&injected), vec![key(true), click(true)]);
 
         // Keyboard taken away: the held key is let go, the mouse button isn't.
-        s.allow(1, Allowed { keyboard: false, mouse: true }, Some(&map));
+        s.allow(1, Allowed { keyboard: false, mouse: true, controller: true }, Some(&map));
         assert_eq!(take(&injected), vec![key(false)]);
         s.remote(1, key(true), None, map, now);
         assert!(take(&injected).is_empty(), "keys are dropped");
@@ -500,7 +519,7 @@ mod tests {
         assert_eq!(take(&injected), vec![click(false)], "the mouse still works");
 
         // Mouse taken away: movement counts as applied but isn't injected.
-        s.allow(1, Allowed { keyboard: false, mouse: false }, Some(&map));
+        s.allow(1, Allowed { keyboard: false, mouse: false, controller: true }, Some(&map));
         s.pointer(1, p(1, (5, 5), None, 0), map, now);
         assert!(take(&injected).is_empty());
         // Given back: only movement after this point is applied.

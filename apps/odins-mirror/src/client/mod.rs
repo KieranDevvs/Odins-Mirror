@@ -556,6 +556,8 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
             HostMsg::Bye { reason } => bail!("host closed: {reason}"),
             HostMsg::Welcome { .. }
             | HostMsg::AwaitingApproval
+            | HostMsg::Controller(_)
+            | HostMsg::Rumble { .. }
             | HostMsg::Trusted { .. }
             | HostMsg::Status(_)
             | HostMsg::CommandResult(_) => {}

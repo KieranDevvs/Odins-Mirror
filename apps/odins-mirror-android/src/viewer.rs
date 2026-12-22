@@ -10,7 +10,7 @@ use om_audio::playback::PlayerControls;
 use om_clip::transfers::Transfers;
 use om_clip::Policy;
 use om_net::Identity;
-use om_proto::{ClientMsg, CursorShape, HostKind, InputEvent, MonitorDesc, PhoneButton};
+use om_proto::{ClientMsg, ControllerState, CursorShape, HostKind, InputEvent, MonitorDesc, PhoneButton};
 use om_remote::media::{Frame, Hitches};
 use om_remote::remember::Memory;
 use om_remote::fleet::Target;
@@ -20,6 +20,7 @@ use om_remote::Error;
 use crate::clip;
 use crate::decode::{Decoder, Format, Route};
 use crate::model::{At, Place};
+use crate::pads;
 use crate::picture::Slot;
 use crate::typing::Typing;
 
@@ -70,6 +71,10 @@ pub struct State {
     pub locked: bool,
     /// What the computer lets us use: (keyboard, mouse).
     pub allowed: Option<(bool, bool)>,
+    /// How our controllers are doing there, once it has said.
+    pub controller: Option<ControllerState>,
+    /// When it let us in.
+    pub since: Option<Instant>,
     pub system_keys: bool,
     pub ctrl_alt_del: bool,
     /// Which way copies go.
@@ -201,7 +206,16 @@ impl Viewer {
                     clip::put(offer, fetch);
                     return;
                 }
-                if let Event::Connected { host_name, fingerprint, .. } = &e {
+                if let Event::Rumble { pad, strong, weak } = e {
+                    pads::shake(pad, strong, weak);
+                    return;
+                }
+                if let Event::Connected { host_name, fingerprint, kind } = &e {
+                    // Android has no way to be given a controller.
+                    if *kind == HostKind::Computer {
+                        pads::look();
+                        pads::give(&controls.pads);
+                    }
                     let m = learn(host_name, fingerprint);
                     *screen.lock().unwrap() = m.get().screen;
                     if let Ok(tx) = om_audio::playback::spawn(audio.clone(), m.get().volume(), m.get().muted) {
@@ -211,7 +225,8 @@ impl Viewer {
                 }
                 let mut s = state.lock().unwrap();
                 match e {
-                    Event::Frame(_) | Event::Sound(_) | Event::Copied(..) => {}
+                    Event::Frame(_) | Event::Sound(_) | Event::Copied(..) | Event::Rumble { .. } => {}
+                    Event::Controller(c) => s.controller = Some(c),
                     Event::Clipboard(p) => s.clipboard = p,
                     Event::Stream { stream_id, monitor, codec, color, width, height, fps } => {
                         tracing::info!("stream {stream_id}: monitor {monitor}, {width}x{height}, {codec:?}, {color:?}");
@@ -229,6 +244,7 @@ impl Viewer {
                         s.phone = kind == HostKind::Phone;
                         tracing::info!("watching {host_name}");
                         s.phase = Phase::On;
+                        s.since = Some(Instant::now());
                     }
                     Event::Monitors(m) => s.monitors = m,
                     Event::Audio(on) => s.sound = on,
@@ -251,7 +267,7 @@ impl Viewer {
             }
         };
         let task = {
-            let (state, drawn, transfers) = (state.clone(), drawn.clone(), transfers.clone());
+            let (state, drawn, transfers, controls) = (state.clone(), drawn.clone(), transfers.clone(), controls.clone());
             rt.spawn(async move {
                 let away = async {
                     while drawn.lock().unwrap().elapsed() < AWAY {
@@ -270,6 +286,7 @@ impl Viewer {
                     _ = look => Phase::Away,
                 };
                 transfers.owner_gone(0);
+                pads::take_back(&controls.pads);
                 tracing::info!("stopped watching: {phase:?}");
                 state.lock().unwrap().phase = phase;
                 ctx.request_repaint();
@@ -291,6 +308,28 @@ impl Viewer {
             *fingerprint = fingerprint.take().or_else(|| self.state().fingerprint.clone());
         }
         p
+    }
+
+    /// What to know about the controller connected to this phone, if there is
+    /// one, and whether it works there.
+    pub fn controller(&self) -> Option<(&'static str, bool)> {
+        if pads::count() == 0 {
+            return None;
+        }
+        let s = self.state();
+        let since = s.since?;
+        Some(match s.controller {
+            _ if s.phone => ("Your controller works with computers, not with phones.", false),
+            Some(ControllerState::Ready) => ("Your controller is connected to it, as an Xbox controller.", true),
+            Some(ControllerState::TurnedOff) => ("Its user has turned your controller off.", false),
+            Some(ControllerState::NoDriver) => ("Your controller needs a driver there. On that PC, Odin's Mirror has it under Settings, Sharing.", false),
+            Some(ControllerState::Unsupported) => ("Your controller can't be used on this kind of computer.", false),
+            Some(ControllerState::Full) => ("Your controller can't be used: four are connected to it already.", false),
+            Some(ControllerState::Failed) => ("Your controller couldn't be connected there. The log on that computer says why.", false),
+            // It answers as soon as it hears about one.
+            None if since.elapsed() > Duration::from_secs(3) => ("Your controller needs a newer Odin's Mirror on that computer.", false),
+            None => return None,
+        })
     }
 
     pub fn title(&self) -> &str {
@@ -408,6 +447,7 @@ impl Drop for Viewer {
     fn drop(&mut self) {
         // Disconnects; the computer lets go of anything still held down.
         self.task.abort();
+        pads::take_back(&self.controls.pads);
         clip::let_go();
     }
 }

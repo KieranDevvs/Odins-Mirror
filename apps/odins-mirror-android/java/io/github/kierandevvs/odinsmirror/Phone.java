@@ -47,6 +47,8 @@ final class Phone {
     private static final int MAY_INSTALL = 26;
     private static final int INSTALL = 27;
     private static final int NOTIFY = 28;
+    private static final int CONTROLLERS = 29;
+    private static final int SHAKE = 30;
 
     /** The running app, for calls that need one. */
     static Context app;
@@ -74,6 +76,9 @@ final class Phone {
     /** How installing an update went: PackageInstaller's STATUS_ and its words. */
     static native void installed(int status, String why);
 
+    /** A controller came or went, or (`here` false) the window can't hear them for now. */
+    static native void controllers(boolean here);
+
     /** A video stream begins: its size, colours and the bytes every keyframe needs before it. */
     static native void format(int width, int height, boolean hevc, boolean bt709, boolean full, byte[] head);
 
@@ -89,6 +94,7 @@ final class Phone {
         Files.begin();
         init(Phone.class);
         control(Control.now != null);
+        Controllers.listen(app);
     }
 
     static void closed(Main m) {
@@ -185,6 +191,11 @@ final class Phone {
                 if (a != 0) m.askToNotify();
                 return m.askingToNotify ? "yes" : "";
             }
+            case CONTROLLERS:
+                return Controllers.list();
+            case SHAKE:
+                Controllers.shake((int) a, (int) b, (int) c);
+                break;
             case FILES:
                 Notices.files(app, s);
                 break;

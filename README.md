@@ -42,6 +42,8 @@
   with a floating button for the keyboard, sound and every monitor, and a text box for pasting into fields that
   don't allow it. Or just put it to sleep, turn it off, wake it or switch its displays, without
   connecting to its screen. The desktop app can do the same to computers that trust it.
+- **Your phone's controller plays the PC's games.** Connect a controller to your phone, and games on the computer you're
+  watching see an Xbox one: sticks, triggers, buttons and, on a Windows PC, vibration.
 - **Phones can be shared too.** Watch and control an Android phone from another phone, or from the desktop app: touch
   it directly, type, hear its sound. Its user starts it each time, and their own touches come first.
 - **Per-app audio.** Choose which apps are streamed, so voice chat stays private and callers don't hear
@@ -50,7 +52,7 @@
   and phones, from a computer or a phone; devices find each other through UDP hole punching and video never passes through the server.
   A recovery code gets you back in if you forget your password, with no email address needed.
 - **Full control when you allow it.** System shortcuts, admin windows, UAC prompts, the lock screen and
-  Ctrl+Alt+Del, each of which the host can turn off. Each viewer's keyboard and mouse can be switched off on
+  Ctrl+Alt+Del, each of which the host can turn off. Each viewer's keyboard, mouse and controller can be switched off on
   their own, at any time, from the viewer's menu.
 - **One list of computers.** Yours, your friends' and this one (sign in to the same account and your devices list each other), each with everything it can do in its right-click
   menu. Anything dangerous or permanent asks "Are you sure?" first.
@@ -69,7 +71,7 @@ their own capture, input and audio backends, but haven't been run on real machin
 <table>
   <tr>
     <td align="center" width="50%"><img src="docs/screenshots/computers.png" alt="The Computers tab: this PC, computers added by address, a phone on the same account, and a friend's computer, each with its state"><br><sub><b>Computers</b>: this PC, your computers and your friends', in one list</sub></td>
-    <td align="center" width="50%"><img src="docs/screenshots/thispc.png" alt="This PC with someone watching, and their menu: keyboard, mouse and disconnect"><br><sub><b>Who's watching</b>: turn off their keyboard or mouse, or disconnect them</sub></td>
+    <td align="center" width="50%"><img src="docs/screenshots/thispc.png" alt="This PC with someone watching, and their menu: keyboard, mouse, controller and disconnect"><br><sub><b>Who's watching</b>: turn off their keyboard or mouse, or disconnect them</sub></td>
   </tr>
   <tr>
     <td align="center"><img src="docs/screenshots/stream.png" alt="Stream settings: frame rate, bitrate, codec and encoder"><br><sub><b>Settings › Sharing</b>: changes apply while people watch</sub></td>
@@ -86,6 +88,10 @@ their own capture, input and audio backends, but haven't been run on real machin
   <tr>
     <td align="center" valign="middle"><img src="docs/screenshots/input.png" alt="Input settings: when the host's mouse takes over, and smoothing viewers' mouse movement"><br><sub><b>Mouse and keyboard</b>: your mouse wins, and viewers' movement can be smoothed</sub></td>
     <td align="center" valign="middle"><img src="docs/screenshots/files.png" alt="A card offering files a viewer copied, with Save to Downloads"><br><sub><b>Files from a viewer</b>: save what the other computer copied, with progress</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/controllers.png" alt="The Controllers settings, saying that a driver is needed, with a button to get it"><br><sub><b>Settings › Sharing</b>: whether viewers' controllers work on this PC</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-controller.png" width="300" alt="A computer's menu on the phone, saying that the phone's controller is connected to it as an Xbox controller"><br><sub><b>Android app</b>: the phone's controller, connected to the computer</sub></td>
   </tr>
   <tr>
     <td align="center" valign="middle"><img src="docs/screenshots/trust.png" alt="A phone asking to be trusted, with the code to compare"><br><sub><b>Trusting a device</b>: compare the code with the one on its screen</sub></td>
@@ -151,6 +157,7 @@ their own capture, input and audio backends, but haven't been run on real machin
 - [Trusted devices](#trusted-devices)
 - [Power and displays](#power-and-displays)
 - [Android app](#android-app)
+- [Controllers](#controllers)
 - [Sharing a phone](#sharing-a-phone)
 - [Clipboard](#clipboard)
 - [Friends and the identity server](#friends-and-the-identity-server)
@@ -222,8 +229,8 @@ the window quit instead, untick Settings › This app › **Keep running in the 
   heading with their name. Turning off, restarting, forgetting, revoking and the like ask **Yes** or **No** first.
 - **The same computer twice.** A friend's computer you've also added by address becomes one row, once both ways in
   have shown the same fingerprint.
-- **Keyboard and mouse per viewer.** People watching are listed under this PC. Each one's menu has **Keyboard** and
-  **Mouse**, both ticked when they connect, and **Disconnect**. Untick one to take that away from them; anything they
+- **Keyboard, mouse and controller per viewer.** People watching are listed under this PC. Each one's menu has **Keyboard**,
+  **Mouse** and **Controller**, all ticked when they connect, and **Disconnect**. Untick one to take that away from them; anything they
   were holding down is let go, and their overlay says what you've turned off. Ctrl+Alt+Del goes with the
   keyboard. Mouse movement made while it's off is ignored, so the pointer doesn't jump when you give it back.
 - **Connection requests** appear at the top of the app and, when it isn't in front, as a notification in the
@@ -511,6 +518,29 @@ it again. Versions before 1.6.3 can't do this yet: install 1.6.3 or later over t
 The phone's key is in the app's private storage, and left out of backups and phone-to-phone copies: a new phone has
 to be paired itself.
 
+### Controllers
+
+Connect a controller to your phone, by Bluetooth or USB, and open a computer in the app: games there see an Xbox 360
+controller. There's nothing to turn on. Both sticks, the triggers (as far as they're pulled), the D-pad and every
+button go across, and up to four controllers at once. The menu behind the floating button says whether it's working,
+and why if it isn't; the button gets an amber ring then.
+
+| The computer | What it needs |
+|---|---|
+| Windows | [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases/latest), a free driver, installed once. Settings › Sharing says whether it's there and has a button to get it. Vibration works |
+| Linux | Nothing more than viewers' mouse and keyboard do (`packaging/linux/install.sh`). No vibration |
+| macOS | Not possible: macOS only takes drivers approved by Apple |
+
+Both ends need a version after 1.6.3. ViGEmBus works, but its makers no longer update it, and some online games'
+anti-cheat may turn virtual controllers away.
+
+The computer's own user can take the controller away from any viewer, in that viewer's menu. Unlike the mouse it isn't
+paused while they use theirs, as the two don't get in each other's way. If the connection stalls, everything is let go
+of after a second, and the controller is unplugged after five. While the app isn't in front, its buttons go to whatever is.
+
+It only goes this way: a controller on a PC isn't passed on, and phones can't be given one, as Android doesn't let apps
+do that.
+
 ### Sharing a phone
 
 A phone can be watched and controlled as a computer can, from another phone or from the desktop app. On the phone,
@@ -762,6 +792,11 @@ checks this against every GPU encoder present.
 | macOS | `CGEventTap` (listen-only) | `CGEventPost` | event source user data |
 | Linux | evdev `/dev/input/event*` | uinput virtual devices | skip our own devices |
 
+**Controllers.** Each update is a datagram with everything about one controller, sent when it changes and repeated a few
+times, so a lost one is soon made up for. The host plugs in a virtual Xbox 360 controller: through ViGEmBus on Windows,
+uinput on Linux. On Android, controllers' events are taken out of the window's input queue before the UI library reads
+it (it would take the sticks for fingers).
+
 **Look.** Both windows use a custom skinned control library, drawing
 code on egui's painter (`crates/om-ui`, shared with the Android app): near-black surfaces, glossy controls with black
 outlines, nested context menus, and a title bar with angled corner tabs, cut to shape with a window region on Windows. Text uses the
@@ -895,6 +930,10 @@ Sharing a phone is new. It was tested between two Android 15 emulators and from 
 revoking while watched, touches, swipes, holding, typing, the text box, the phone's own user taking over, turning the
 phone, locking and stopping. It hasn't been on a real phone yet, nor on older versions of Android; its sound arrived but
 wasn't listened to.
+
+Controllers are new: one made up on an Android 15 emulator was played through to a PC, both ways (vibration too), with
+the PC's end logged; and a virtual one is plugged into a real Windows and a real Linux on every push, and read back the
+way games do. A real controller on a real phone, and real games, still need trying.
 
 The phone viewer's volume, game mode, smooth video and readings were tried on the emulator; smooth video still needs
 trying over an uneven connection. H.265 from a phone was only tried on the emulator, in a small size, as was falling back to H.264.

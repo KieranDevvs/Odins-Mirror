@@ -26,6 +26,7 @@ pub use om_host::door::{ApprovalRequest, APPROVAL_TIMEOUT};
 use om_host::feed::spawn_video_forwarder;
 pub use om_host::input::Allowed;
 use om_host::input::{input_loop, Arrival, InputCmd};
+use om_host::pads::PadCmd;
 pub use om_host::{local_ip, trust};
 use om_input::{ArbiterConfig, ScreenMap};
 use om_net::quinn::{Connection, Endpoint};
@@ -58,6 +59,7 @@ pub struct HostState {
     pipelines: Mutex<Arc<Pipelines>>,
     audio_tx: broadcast::Sender<Arc<Vec<u8>>>,
     input: std_mpsc::Sender<InputCmd>,
+    pads: std_mpsc::Sender<PadCmd>,
     /// Snapshot of running pipelines for the GUI (updated by the runtime).
     pub streams: Mutex<Vec<StreamInfo>>,
     /// One-time tickets for friends the identity server introduced.
@@ -277,6 +279,7 @@ impl HostService {
             pipelines: Mutex::new(pipelines),
             audio_tx,
             input: input_tx,
+            pads: om_host::pads::start(if om_video::test_screen::enabled() { test_input::plug } else { om_input::pads::plug })?,
             streams: Mutex::new(Vec::new()),
             tickets: Arc::default(),
             clipboard: crate::clipboard::Clipboard::start(),
@@ -434,6 +437,19 @@ impl HostService {
         tracing::info!("Ctrl+C: stopping");
         self.stop_and_wait(Duration::from_secs(8));
     }
+}
+
+/// Whether viewers' controllers would work here. Cheap enough to ask while
+/// drawing: it looks every few seconds.
+pub fn controllers() -> om_proto::ControllerState {
+    static LAST: Mutex<Option<(Instant, om_proto::ControllerState)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    if let Some((_, s)) = last.filter(|(at, _)| at.elapsed() < Duration::from_secs(3)) {
+        return s;
+    }
+    let s = if om_video::test_screen::enabled() { test_input::controllers() } else { om_input::pads::available() };
+    *last = Some((Instant::now(), s));
+    s
 }
 
 /// Presses viewers' keys and moves the mouse for them, on the input thread.
@@ -660,7 +676,8 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
     let mut keys = om_input::shortcuts::SystemKeyFilter::default();
 
     let initial = state.pipelines().default_monitor();
-    let om_host::door::Seat { id, kick, mut allowed } = state.seat(&name, conn.remote_address(), initial);
+    let om_host::door::Seat { id, kick, mut allowed, pads } = state.seat(&name, conn.remote_address(), initial);
+    let _ = state.pads.send(PadCmd::Joined { client: id, say: ctl_tx.clone(), status: pads });
     let mut session = Session { id, conn: conn.clone(), ctl: ctl_tx.clone(), video: None, pipeline: None, map: watch::channel(None).0 };
     state.update_audio_active();
 
@@ -775,7 +792,9 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
                             break;
                         }
                         let a = *allowed.borrow_and_update();
-                        tracing::info!("'{name}': keyboard {}, mouse {}", if a.keyboard { "on" } else { "off" }, if a.mouse { "on" } else { "off" });
+                        let on = |b: bool| if b { "on" } else { "off" };
+                        tracing::info!("'{name}': keyboard {}, mouse {}, controller {}", on(a.keyboard), on(a.mouse), on(a.controller));
+                        let _ = state.pads.send(PadCmd::Allow { client: id, allowed: a.controller });
                         let _ = state.input.send(InputCmd::Allow { client: id, allowed: a });
                         let _ = ctl_tx.send(HostMsg::InputAccess { keyboard: a.keyboard, mouse: a.mouse });
                     }
@@ -823,6 +842,7 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
     .await;
 
     let _ = state.input.send(InputCmd::ClientGone(id));
+    let _ = state.pads.send(PadCmd::Gone(id));
     if let Some(v) = session.video.take() {
         v.abort();
     }
@@ -936,8 +956,8 @@ fn spawn_clipboard(
     [serve, forward]
 }
 
-/// The viewer's mouse updates (datagrams) to the input thread, and reports
-/// on how they're arriving back to the viewer.
+/// The viewer's mouse and controller updates (datagrams) to their threads,
+/// and reports on how the mouse is arriving back to the viewer.
 fn spawn_pointer_reader(
     state: &Arc<HostState>,
     conn: &Connection,
@@ -945,10 +965,14 @@ fn spawn_pointer_reader(
     client: u64,
     map: watch::Receiver<Option<ScreenMap>>,
 ) -> tokio::task::JoinHandle<()> {
-    let (input, conn, ctl) = (state.input.clone(), conn.clone(), ctl.clone());
+    let (input, pads, conn, ctl) = (state.input.clone(), state.pads.clone(), conn.clone(), ctl.clone());
     tokio::spawn(async move {
         let mut arrival = Arrival::default();
         while let Ok(d) = conn.read_datagram().await {
+            if let Some(update) = om_proto::parse_pad_datagram(&d) {
+                let _ = pads.send(PadCmd::Update { client, update });
+                continue;
+            }
             let Some(p) = om_proto::parse_pointer_datagram(&d) else { continue };
             arrival.add(&p, om_host::clock_us());
             if let Some(map) = *map.borrow() {

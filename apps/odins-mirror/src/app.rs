@@ -584,6 +584,7 @@ impl App {
                 self.audio_settings(ui, cfg);
                 ui.add_space(8.0);
                 input_card(ui, cfg);
+                controller_card(ui);
                 ui.add_space(8.0);
                 self.border_card(ui, cfg);
             }
@@ -1193,6 +1194,41 @@ fn input_card(ui: &mut egui::Ui, cfg: &mut HostConfig) {
         t::checkbox(ui, &mut cfg.input.smooth_mouse, "Smooth viewers' mouse movement (adds a few ms)").on_hover_text(
             "Replays viewers' mouse movement as evenly as they made it, instead of in the bunches an uneven internet connection delivers. Steadier aim in games, for 1 to 12 ms of extra delay (it adapts to the connection).",
         );
+    });
+}
+
+/// Whether viewers' controllers work here, and what's missing if not.
+fn controller_card(ui: &mut egui::Ui) {
+    use om_input::pads::{DRIVER, DRIVER_PAGE};
+    use om_proto::ControllerState::*;
+    let state = crate::host::controllers();
+    if state == Unsupported {
+        return;
+    }
+    ui.add_space(8.0);
+    card(ui, "Controllers", |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Viewers' controllers");
+            let (text, color) = match state {
+                Ready => ("Ready", t::GOOD),
+                NoDriver => ("Needs a driver", WARN),
+                _ => ("Not working", BAD),
+            };
+            t::pill(ui, text, color);
+        });
+        let about = match state {
+            Ready => "A controller on a phone that's viewing this PC works here as an Xbox controller. Right-click a viewer to turn theirs off.".to_string(),
+            NoDriver => format!("To play here with a controller that's on a phone, install {DRIVER}, a free driver. Controllers start working as soon as it's in."),
+            _ if cfg!(target_os = "linux") => "This user can't write to /dev/uinput. packaging/linux/install.sh sets that up.".to_string(),
+            _ => format!("{DRIVER} is installed, but isn't answering. Restarting the PC, or installing it again, may help."),
+        };
+        ui.label(RichText::new(about).small().color(MUTED));
+        if !cfg!(target_os = "linux") && state != Ready {
+            ui.add_space(4.0);
+            if t::button(ui, &format!("Get {DRIVER}")).on_hover_text(DRIVER_PAGE).clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(DRIVER_PAGE));
+            }
+        }
     });
 }
 

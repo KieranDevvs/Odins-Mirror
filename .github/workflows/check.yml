@@ -42,6 +42,48 @@ jobs:
       - name: Test
         run: cargo test -p odins-mirror -p om-proto -p om-sign --no-default-features --features odins-mirror/ffmpeg
 
+  # Plugs a viewer's controller in for real and reads it back as games do.
+  # Not part of the usual tests: every game on the computer would see it.
+  controllers:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: The controller driver
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $f = "$env:RUNNER_TEMP\ViGEmBus.exe"
+          Invoke-WebRequest https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe -OutFile $f
+          $s = Get-AuthenticodeSignature $f
+          "$($s.Status): $($s.SignerCertificate.Subject)"
+          if ($s.Status -ne 'Valid') { throw 'not signed by its maker' }
+          $p = Start-Process $f -ArgumentList '/exenoui','/qn','/norestart' -Wait -PassThru
+          "installer: $($p.ExitCode)"
+
+      - name: Allow virtual devices
+        if: runner.os == 'Linux'
+        run: |
+          sudo modprobe uinput
+          sudo chmod 666 /dev/uinput
+          sudo usermod -aG input $USER
+
+      - name: Test
+        if: runner.os == 'Windows'
+        run: cargo test -p om-input --lib -- --include-ignored --test-threads=1
+
+      - name: Test
+        if: runner.os == 'Linux'
+        run: |
+          cargo test -p om-input --lib --no-run
+          sudo -E "$(command -v cargo)" test -p om-input --lib -- --include-ignored --test-threads=1
+
   # The phone app, built the way scripts/build-android.sh does it by hand.
   android:
     runs-on: ubuntu-24.04

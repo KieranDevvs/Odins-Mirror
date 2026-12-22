@@ -25,6 +25,11 @@ pub enum Do<'a> {
     /// Update to the APK at this path. Empty if Android didn't take it;
     /// `updates::installed` hears how it went.
     Install(&'a str),
+    /// Every game controller: its number, a tab, and "1" if its triggers are
+    /// analogue, a line each.
+    Controllers,
+    /// Shake one until told otherwise: its strong motor and its weak one.
+    Shake { id: i32, strong: u8, weak: u8 },
     /// `apps`: separated by commas, the `only` ones to hear or the ones not to.
     Sound { on: bool, only: bool, apps: &'a str },
     /// Places on the screen are 0..1.
@@ -158,6 +163,8 @@ impl Do<'_> {
             Do::MayInstall { ask } => (26, [yes(ask), 0.0, 0.0, 0.0], ""),
             Do::Install(s) => (27, [0.0; 4], s),
             Do::Notify { ask } => (28, [yes(ask), 0.0, 0.0, 0.0], ""),
+            Do::Controllers => (29, [0.0; 4], ""),
+            Do::Shake { id, strong, weak } => (30, [id as f32, strong as f32, weak as f32, 0.0], ""),
             Do::Apps => (14, [0.0; 4], ""),
             Do::ControlSettings => (15, [0.0; 4], ""),
             Do::AppSettings => (15, [1.0, 0.0, 0.0, 0.0], ""),
@@ -256,6 +263,15 @@ mod android {
     #[unsafe(no_mangle)]
     extern "system" fn Java_io_github_kierandevvs_odinsmirror_Phone_control<'a>(_: EnvUnowned<'a>, _: JClass<'a>, on: jboolean) {
         CONTROL.send_replace(on);
+    }
+
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_io_github_kierandevvs_odinsmirror_Phone_controllers<'a>(_: EnvUnowned<'a>, _: JClass<'a>, here: jboolean) {
+        if here {
+            crate::pads::look();
+        } else {
+            crate::pads::let_go();
+        }
     }
 
     #[unsafe(no_mangle)]

@@ -551,7 +551,9 @@ impl Watch {
     }
 
     fn draw_button(&self, ui: &Ui, at: Pos2, lit: bool) {
-        let warn = {
+        // (Asked first: it looks at the same state.)
+        let controller = self.viewer.controller().is_some_and(|(_, works)| !works) && !self.viewer.state().phone;
+        let warn = controller || {
             let s = self.viewer.state();
             s.locked || s.view_only || s.allowed.is_some_and(|(k, m)| !k || !m)
         };
@@ -805,6 +807,10 @@ impl Watch {
             Some((_, Some(Ok(done)))) => m.note(done, GOOD),
             Some((_, Some(Err(e)))) => m.note(e, BAD),
             _ => {}
+        }
+        let controller = self.viewer.controller();
+        if let Some((says, works)) = controller {
+            m.note(says, if works { MUTED } else { WARN });
         }
         if view_only {
             m.note("Its user can let you touch and type there: under This phone in the app.", MUTED);

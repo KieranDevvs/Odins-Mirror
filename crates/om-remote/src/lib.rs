@@ -8,6 +8,7 @@
 pub mod fleet;
 pub mod remember;
 pub mod media;
+pub mod pads;
 pub mod pointer;
 pub mod releases;
 pub mod view;

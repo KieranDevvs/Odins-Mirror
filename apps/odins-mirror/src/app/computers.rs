@@ -11,6 +11,8 @@ use om_remote::Error;
 use super::{how_long, App, Pending, SettingsPage, SharingKey, Tab};
 use om_friends::account::{AccountState, Cmd as AccountCmd};
 use om_friends::upnp::UpnpStatus;
+use om_proto::ControllerState;
+
 use crate::host::{Allowed, HostConfig, Sharing};
 use crate::launcher::{self, RecentHost, SessionStatus, Target, Via, ViewerSession};
 use crate::ui_theme::menu::{self, Item, Menu};
@@ -161,7 +163,7 @@ impl App {
         let service = self.service.clone();
         let watchers: Vec<_> = service
             .iter()
-            .flat_map(|s| s.state.clients.lock().unwrap().iter().map(|c| (c.id, c.name.clone(), c.addr, c.monitor, c.since, c.allowed())).collect::<Vec<_>>())
+            .flat_map(|s| s.state.clients.lock().unwrap().iter().map(|c| (c.id, c.name.clone(), c.addr, c.monitor, c.since, c.allowed(), c.controller())).collect::<Vec<_>>())
             .collect();
         let watching = match watchers.len() {
             0 => String::new(),
@@ -194,20 +196,16 @@ impl App {
                 ui.colored_label(BAD, "Your mouse can't take priority (the input monitor failed to start).");
             }
             let streams = s.state.streams.lock().unwrap().clone();
-            for (id, name, addr, monitor, since, allowed) in &watchers {
-                let limits = match (allowed.keyboard, allowed.mouse) {
-                    (true, true) => "",
-                    (true, false) => ", no mouse",
-                    (false, true) => ", no keyboard",
-                    (false, false) => ", view only",
-                };
-                let detail = format!("Screen {}, {}{limits}", monitor + 1, how_long(since.elapsed()));
+            for (id, name, addr, monitor, since, allowed, controller) in &watchers {
+                let limits = allowed.limits(controller.is_some());
+                let plays = if *controller == Some(ControllerState::Ready) { ", controller" } else { "" };
+                let detail = format!("Screen {}, {}{plays}{limits}", monitor + 1, how_long(since.elapsed()));
                 let (row, ()) = list_item(ui, ("watcher", id), ListItem { title: name, detail: &detail, detail_color: MUTED, child: true }, |ui| {
                     pill(ui, "Watching", GOOD);
                 });
                 menu::context(&row, |m| {
                     let mut now = *allowed;
-                    let changed = m.check("Keyboard", &mut now.keyboard) | m.check("Mouse", &mut now.mouse);
+                    let changed = m.check("Keyboard", &mut now.keyboard) | m.check("Mouse", &mut now.mouse) | m.check("Controller", &mut now.controller);
                     if changed {
                         s.state.allow(*id, Allowed { ..now });
                     }
@@ -220,6 +218,11 @@ impl App {
                     format!("\n{} {}x{} - {} - {} - {} watching this screen", st.name, st.width, st.height, st.encoder, st.capture, st.viewers)
                 });
                 row.on_hover_text(format!("From {}{}", addr.ip(), screen.unwrap_or_default()));
+            }
+            if watchers.iter().any(|w| w.6 == Some(ControllerState::NoDriver)) {
+                ui.label(RichText::new("A viewer's controller needs a driver on this PC. Settings > Sharing has it.").color(WARN));
+            } else if watchers.iter().any(|w| w.6 == Some(ControllerState::Failed)) {
+                ui.label(RichText::new("A viewer's controller couldn't be connected to this PC. The log says why.").color(WARN));
             }
             if !watchers.is_empty() {
                 // Always one line here: it changes as soon as you touch your

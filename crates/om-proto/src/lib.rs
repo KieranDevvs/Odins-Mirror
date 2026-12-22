@@ -10,8 +10,8 @@
 //!   when something the other copied is pasted: a `ClipRequest` up, then a
 //!   `ClipReply` header and the bytes down (see `ClipOffer`);
 //! - QUIC datagrams (unreliable, never held up by a lost packet): audio and
-//!   video repair data down (see `FecHeader`), the viewer's mouse position up
-//!   (see `Pointer`).
+//!   video repair data down (see `FecHeader`), the viewer's mouse position and
+//!   controllers up (see `Pointer` and `PadUpdate`).
 
 use serde::{Deserialize, Serialize};
 
@@ -198,6 +198,86 @@ pub fn parse_pointer_datagram(d: &[u8]) -> Option<Pointer> {
         Some((&DATAGRAM_POINTER, rest)) => decode(rest).ok(),
         _ => None,
     }
+}
+
+/// A controller, as an Xbox 360 one has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Pad {
+    /// The buttons held, by the numbers below (Windows' own).
+    pub buttons: u16,
+    pub left_trigger: u8,
+    pub right_trigger: u8,
+    /// The sticks: (x, y), right and up positive.
+    pub left: (i16, i16),
+    pub right: (i16, i16),
+}
+
+impl Pad {
+    pub const UP: u16 = 0x0001;
+    pub const DOWN: u16 = 0x0002;
+    pub const LEFT: u16 = 0x0004;
+    pub const RIGHT: u16 = 0x0008;
+    pub const START: u16 = 0x0010;
+    pub const BACK: u16 = 0x0020;
+    pub const LEFT_STICK: u16 = 0x0040;
+    pub const RIGHT_STICK: u16 = 0x0080;
+    pub const LB: u16 = 0x0100;
+    pub const RB: u16 = 0x0200;
+    pub const GUIDE: u16 = 0x0400;
+    pub const A: u16 = 0x1000;
+    pub const B: u16 = 0x2000;
+    pub const X: u16 = 0x4000;
+    pub const Y: u16 = 0x8000;
+}
+
+/// Controllers one viewer can have, and one host takes: what games can see.
+pub const MAX_PADS: usize = 4;
+
+/// One of the viewer's controllers, in full. Sent when it changes and
+/// repeated a few times a second while it's connected. A host from before
+/// controllers ignores it; one that knows them answers with
+/// `HostMsg::Controller`, which is never sent to a viewer that hasn't sent
+/// this (it may not know that message).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PadUpdate {
+    /// Which one: 0..MAX_PADS.
+    pub pad: u8,
+    /// Goes up with every change; older ones are ignored.
+    pub seq: u32,
+    pub connected: bool,
+    pub now: Pad,
+}
+
+/// `[DATAGRAM_PAD][postcard PadUpdate]`, viewer -> host.
+pub const DATAGRAM_PAD: u8 = 4;
+
+pub fn pad_datagram(p: &PadUpdate) -> Vec<u8> {
+    let mut v = vec![DATAGRAM_PAD];
+    v.extend_from_slice(&encode(p).unwrap_or_default());
+    v
+}
+
+pub fn parse_pad_datagram(d: &[u8]) -> Option<PadUpdate> {
+    match d.split_first() {
+        Some((&DATAGRAM_PAD, rest)) => decode(rest).ok(),
+        _ => None,
+    }
+}
+
+/// How a viewer's controllers are doing at the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControllerState {
+    /// Games there see it.
+    Ready,
+    /// The host's user has turned it off for this viewer.
+    TurnedOff,
+    /// Windows needs a driver for it that isn't installed.
+    NoDriver,
+    /// This kind of host can't have one.
+    Unsupported,
+    /// As many as games can see are in use already.
+    Full,
+    Failed,
 }
 
 /// Repair data for one video frame, host -> viewer:
@@ -521,6 +601,11 @@ pub enum HostMsg {
     /// Answer to `ClientMsg::Command`. Sleeping, turning off and restarting
     /// are answered just before they happen.
     CommandResult(Result<(), String>),
+    /// How the viewer's controllers are doing (see `PadUpdate`).
+    Controller(ControllerState),
+    /// Shake one of the viewer's controllers, until the next of these: the
+    /// strong (left) and weak motor, 0..=255.
+    Rumble { pad: u8, strong: u8, weak: u8 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -595,6 +680,15 @@ mod tests {
         assert_eq!(parse_pointer_datagram(&d), Some(p));
         assert_eq!(parse_pointer_datagram(&audio_datagram(1, &[1])), None);
         assert!(d.len() < 40, "small enough to send every millisecond");
+    }
+
+    #[test]
+    fn pad_datagram_roundtrip() {
+        let now = Pad { buttons: Pad::A | Pad::Y, left_trigger: 255, right_trigger: 1, left: (i16::MIN, i16::MAX), right: (0, -5) };
+        let u = PadUpdate { pad: 3, seq: 9, connected: true, now };
+        let d = pad_datagram(&u);
+        assert_eq!(parse_pad_datagram(&d), Some(u));
+        assert_eq!(parse_pointer_datagram(&d), None, "older hosts ignore it");
     }
 
     #[test]

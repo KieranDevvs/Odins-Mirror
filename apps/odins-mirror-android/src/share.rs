@@ -92,12 +92,7 @@ pub fn this_phone(ui: &mut Ui, host: &Host, name: &str, guide: &mut Option<Guide
         menu::context(&row, |m| revoke = phone_menu(m, host, address.as_deref(), control, guide));
 
         for (id, name, since, allowed) in &watchers {
-            let limits = match (allowed.keyboard, allowed.mouse) {
-                (true, true) => "",
-                (true, false) => ", no mouse",
-                (false, true) => ", no keyboard",
-                (false, false) => ", view only",
-            };
+            let limits = allowed.limits(false);
             let detail = format!("{}{limits}", how_long(since.elapsed()));
             let (row, ()) = list_item(ui, ("watcher", id), ListItem { title: name, detail: &detail, detail_color: MUTED, child: true }, |ui| {
                 pill(ui, "Watching", GOOD);

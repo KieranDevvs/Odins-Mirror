@@ -10,10 +10,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use om_net::quinn::{Connection, RecvStream, SendStream};
-use om_proto::{Auth, ClientMsg, HostCommand, HostMsg, HostStatus, PROTOCOL_VERSION};
+use om_proto::{Auth, ClientMsg, ControllerState, HostCommand, HostMsg, HostStatus, PROTOCOL_VERSION};
 use tokio::sync::{oneshot, watch, Notify};
 
 use crate::input::Allowed;
+use crate::pads;
 use crate::trust::TrustStore;
 
 /// How long a viewer waits for the host's answer before being turned away.
@@ -33,11 +34,17 @@ pub struct ClientInfo {
     kick: Arc<Notify>,
     /// What this viewer may control (see [`Door::allow`]).
     allowed: watch::Sender<Allowed>,
+    /// How their controllers are doing, if they have any.
+    pads: pads::Status,
 }
 
 impl ClientInfo {
     pub fn allowed(&self) -> Allowed {
         *self.allowed.borrow()
+    }
+
+    pub fn controller(&self) -> Option<ControllerState> {
+        *self.pads.lock().unwrap()
     }
 }
 
@@ -122,6 +129,7 @@ pub struct Seat {
     pub id: u64,
     pub kick: Arc<Notify>,
     pub allowed: watch::Receiver<Allowed>,
+    pub pads: pads::Status,
 }
 
 impl Door {
@@ -153,7 +161,7 @@ impl Door {
         }
     }
 
-    /// Give a watching viewer the keyboard and mouse, or take either away.
+    /// Give a watching viewer the keyboard, mouse and controller, or take any away.
     pub fn allow(&self, id: u64, allowed: Allowed) {
         if let Some(c) = self.clients.lock().unwrap().iter().find(|c| c.id == id) {
             c.allowed.send_replace(allowed);
@@ -161,9 +169,13 @@ impl Door {
     }
 
     /// A viewer has the keyboard or mouse, so could be the one clicking:
-    /// nobody can be trusted right now.
+    /// nobody can be trusted right now. (Or a controller: Steam, for one, can
+    /// have those move the mouse.)
     pub fn trust_blocked(&self) -> bool {
-        self.clients.lock().unwrap().iter().any(|c| c.allowed() != Allowed { keyboard: false, mouse: false })
+        self.clients.lock().unwrap().iter().any(|c| {
+            let a = c.allowed();
+            a.keyboard || a.mouse || (a.controller && c.controller().is_some())
+        })
     }
 
     /// Trust the device behind a waiting request from now on, and let it in.
@@ -307,6 +319,7 @@ impl Door {
         let id = self.next_client.fetch_add(1, Ordering::Relaxed);
         let kick = Arc::new(Notify::new());
         let (tx, allowed) = watch::channel(Allowed::default());
+        let pads = pads::Status::default();
         self.clients.lock().unwrap().push(ClientInfo {
             id,
             name: name.into(),
@@ -315,8 +328,9 @@ impl Door {
             since: Instant::now(),
             kick: kick.clone(),
             allowed: tx,
+            pads: pads.clone(),
         });
-        Seat { id, kick, allowed }
+        Seat { id, kick, allowed, pads }
     }
 
     pub fn leave(&self, id: u64) {

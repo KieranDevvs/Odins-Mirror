@@ -8,10 +8,11 @@ use std::time::Duration;
 use om_clip::{Fetch, Local, Policy, QuicFetch};
 use om_friends::route;
 use om_net::{Bytes, Identity};
-use om_proto::{Auth, ClientMsg, ClipOffer, Codec, ColorInfo, CursorShape, HostKind, HostMsg, InputEvent, MonitorDesc, PROTOCOL_VERSION};
+use om_proto::{Auth, ClientMsg, ClipOffer, Codec, ColorInfo, ControllerState, CursorShape, HostKind, HostMsg, InputEvent, MonitorDesc, PROTOCOL_VERSION};
 use tokio::sync::{mpsc, watch};
 
 use crate::media::{self, Frame, HostClock};
+use crate::pads::PadsOut;
 use crate::pointer::PointerOut;
 use crate::Error;
 
@@ -40,6 +41,10 @@ pub enum Event {
     /// The host's own user has the mouse; ours is ignored meanwhile.
     Locked(bool),
     Allowed { keyboard: bool, mouse: bool },
+    /// How our controllers are doing there.
+    Controller(ControllerState),
+    /// Shake controller `pad` until told otherwise: strong and weak motor.
+    Rumble { pad: u8, strong: u8, weak: u8 },
     /// `view_only`: a phone that can't be controlled until its user turns that on.
     /// How our mouse is arriving there.
     Mouse { delay_us: u32, stalls: u32, worst_stall_ms: u32 },
@@ -58,6 +63,7 @@ pub enum Event {
 pub struct Controls {
     tx: mpsc::UnboundedSender<ClientMsg>,
     pub pointer: Arc<PointerOut>,
+    pub pads: Arc<PadsOut>,
     pub clock: Arc<HostClock>,
 }
 
@@ -70,7 +76,7 @@ impl Controls {
             let clock = clock.clone();
             move || clock.now_us().unwrap_or(0)
         });
-        let c = Self { tx, pointer, clock };
+        let c = Self { tx, pointer, pads: Arc::default(), clock };
         (c.clone(), Outbox { rx, controls: c })
     }
 
@@ -104,11 +110,12 @@ pub async fn run(id: &Identity, to: &To, name: &str, out: Outbox, copies: Copies
 }
 
 /// Ends everything belonging to the connection, however `session` ends.
-struct CloseOnDrop(om_net::quinn::Connection, Arc<PointerOut>);
+struct CloseOnDrop(om_net::quinn::Connection, Controls);
 
 impl Drop for CloseOnDrop {
     fn drop(&mut self) {
-        self.1.close();
+        self.1.pointer.close();
+        self.1.pads.close();
         self.0.close(0u32.into(), b"done");
     }
 }
@@ -131,7 +138,7 @@ async fn session(
     };
     let crate::Link { _endpoint, conn, mut send, mut recv } = link;
     let fingerprint = om_net::peer_fingerprint(&conn).ok_or(Error::Other("The computer has no key.".into()))?;
-    let _close = CloseOnDrop(conn.clone(), c.pointer.clone());
+    let _close = CloseOnDrop(conn.clone(), c.clone());
     om_net::write_msg(&mut send, &ClientMsg::Hello { version: PROTOCOL_VERSION, name: name.into(), auth }).await?;
     loop {
         match crate::next(&conn, &mut recv).await? {
@@ -144,6 +151,7 @@ async fn session(
         }
     }
     c.pointer.start(conn.clone());
+    c.pads.start(conn.clone());
     media::receive(
         &conn,
         {
@@ -212,6 +220,8 @@ async fn session(
             HostMsg::Audio { enabled } => on(Event::Audio(enabled)),
             HostMsg::InputLock { locked } => on(Event::Locked(locked)),
             HostMsg::InputAccess { keyboard, mouse } => on(Event::Allowed { keyboard, mouse }),
+            HostMsg::Controller(s) => on(Event::Controller(s)),
+            HostMsg::Rumble { pad, strong, weak } => on(Event::Rumble { pad, strong, weak }),
             HostMsg::InputStats { delay_us, stalls, worst_stall_ms } => on(Event::Mouse { delay_us, stalls, worst_stall_ms }),
             HostMsg::Access { system_keys, ctrl_alt_del, view_only } => on(Event::Access { system_keys, ctrl_alt_del, view_only }),
             HostMsg::CursorShape(s) => on(Event::CursorShape(s)),

@@ -551,7 +551,7 @@ impl Host {
         let _ = ctl.send(HostMsg::Cursor { visible: true, shape: 1, x: 0.5, y: 0.5 });
 
         // Takes them off the list however this ends.
-        let Seat { id, kick, mut allowed } = self.door.seat(&name, conn.remote_address(), 0);
+        let Seat { id, kick, mut allowed, .. } = self.door.seat(&name, conn.remote_address(), 0);
         let _leave = Leave(self.clone(), id);
         self.watchers_changed();
 

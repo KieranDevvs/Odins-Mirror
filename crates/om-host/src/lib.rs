@@ -2,6 +2,7 @@
 //! - [`door`]: who gets in, and who is watching;
 //! - [`trust`]: devices that get in without asking;
 //! - [`input`]: viewers' mouse and keys, with the host's own user first;
+//! - [`pads`]: viewers' controllers;
 //! - [`feed`]: sending a viewer video without falling behind.
 //!
 //! Capturing, encoding and pressing keys is up to each app.
@@ -10,6 +11,7 @@ pub mod congestion;
 pub mod door;
 pub mod feed;
 pub mod input;
+pub mod pads;
 pub mod trust;
 
 use std::sync::{Arc, OnceLock};

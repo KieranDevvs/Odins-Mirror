@@ -4,8 +4,9 @@
 
 use std::sync::OnceLock;
 
+use om_input::pads::{Rumble, VirtualPad};
 use om_input::{Injector, ScreenMap};
-use om_proto::{InputEvent, MouseButton};
+use om_proto::{ControllerState, InputEvent, MouseButton, Pad};
 use om_video::test_screen;
 use tokio::sync::watch;
 
@@ -45,5 +46,38 @@ impl Injector for TestInjector {
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// A controller that's only logged. It shakes back as hard as its triggers are
+/// pulled. `ODINS_MIRROR_TEST_NO_DRIVER`: there's no driver for it.
+struct TestPad(Rumble);
+
+pub fn plug(rumble: Rumble) -> Result<Box<dyn VirtualPad>, ControllerState> {
+    match controllers() {
+        ControllerState::Ready => Ok(Box::new(TestPad(rumble))),
+        why => Err(why),
+    }
+}
+
+pub fn controllers() -> ControllerState {
+    if std::env::var_os("ODINS_MIRROR_TEST_NO_DRIVER").is_some() {
+        ControllerState::NoDriver
+    } else {
+        ControllerState::Ready
+    }
+}
+
+impl VirtualPad for TestPad {
+    fn set(&mut self, p: &Pad) -> anyhow::Result<()> {
+        tracing::info!("test controller: {p:?}");
+        (self.0)(p.left_trigger, p.right_trigger);
+        Ok(())
+    }
+}
+
+impl Drop for TestPad {
+    fn drop(&mut self) {
+        tracing::info!("test controller unplugged");
     }
 }
