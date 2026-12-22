@@ -2,12 +2,15 @@
 //! trackpad (see `touch`), under a floating button that opens the menu. Keys
 //! are on a panel that stays, to use along with the picture.
 
+use std::sync::{Arc, Mutex};
+
 use egui::{pos2, vec2, Color32, Event, Key, Pos2, Rect, RichText, Sense, Ui, UiBuilder, Vec2};
 use om_input::keymap::char_to_hid;
 use om_input::shortcuts as keys;
 use om_proto::{HidKey, InputEvent};
 use om_remote::fleet::Ask;
 use om_ui::computer::{power_and_displays, About, Picked};
+use om_ui::icon::{self, icon_button, Icon};
 use om_ui::menu::{self, Item};
 use om_ui::modal::Question;
 use om_ui::{self as t, pill, BACK, BAD, GOOD, MUTED, WARN};
@@ -15,6 +18,8 @@ use om_ui::{self as t, pill, BACK, BAD, GOOD, MUTED, WARN};
 use crate::model::Model;
 use crate::picture::Screen;
 use crate::touch::{Act, Fingers};
+use crate::typing::{self, Typing};
+use crate::ui::System;
 use crate::viewer::{Phase, Viewer};
 
 const MAX_ZOOM: f32 = 8.0;
@@ -23,6 +28,11 @@ const NOTCH: f32 = 45.0;
 /// The floating button's width, and the gap between things, in points.
 const BUTTON: f32 = 54.0;
 const GAP: f32 = 6.0;
+/// Around the text box, and its "clear" cross.
+const SLIM: f32 = 3.0;
+const CLEAR: f32 = 16.0;
+/// The most the text box takes: about a minute's typing.
+const LONGEST: usize = 20_000;
 /// After moving the pointer, how long its place on the host may still lag.
 const SETTLE: f64 = 0.7;
 
@@ -73,6 +83,20 @@ enum Page {
     More,
 }
 
+/// The box to write or paste in, sent as a whole.
+#[derive(Default)]
+struct TextBox {
+    open: bool,
+    text: String,
+    /// On its way to the computer.
+    sending: Option<Typing>,
+    /// From the clipboard, for the next frame.
+    pasted: Arc<Mutex<Option<String>>>,
+    note: &'static str,
+    height: f32,
+    focused: bool,
+}
+
 pub struct Watch {
     viewer: Viewer,
     screen: Screen,
@@ -96,6 +120,8 @@ pub struct Watch {
     /// The floating button: its middle in the room (0..1), and its picture.
     button: Vec2,
     icon: Option<egui::TextureId>,
+    /// Where the floating button was last drawn.
+    spot: Rect,
     /// Places touches don't reach the picture: the button, keys and menu.
     covers: Vec<Rect>,
     /// The picture's area when last drawn.
@@ -104,6 +130,7 @@ pub struct Watch {
     /// The on-screen keyboard is wanted; whether it has come up yet.
     typing: bool,
     typing_seen: bool,
+    text_box: TextBox,
     /// Space below the app without the keyboard, in points.
     below: f32,
     cursor: Option<(u64, egui::TextureHandle)>,
@@ -211,11 +238,13 @@ impl Watch {
             asking: None,
             button: button.map_or(vec2(1.0, 0.75), |[x, y]| vec2(x, y)),
             icon,
+            spot: Rect::NOTHING,
             covers: Vec::new(),
             area: Vec2::ZERO,
             page: Page::None,
             typing: false,
             typing_seen: false,
+            text_box: TextBox::default(),
             below: 0.0,
             cursor: None,
         }
@@ -294,7 +323,7 @@ impl Watch {
     }
 
     /// Draws everything; true when the user is done with it.
-    pub fn show(&mut self, ui: &mut Ui, model: &Model, insets: [f32; 4], back: bool) -> bool {
+    pub fn show(&mut self, ui: &mut Ui, model: &Model, system: &System, insets: [f32; 4], back: bool) -> bool {
         let ctx = ui.ctx().clone();
         self.viewer.drawing();
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
@@ -322,6 +351,8 @@ impl Watch {
             if self.asking.take().is_some() || menu::back(&ctx) {
             } else if self.typing {
                 self.typing = false;
+            } else if self.text_box.open {
+                self.text_box.open = false;
             } else if self.page != Page::None {
                 self.close_keys();
             } else {
@@ -337,13 +368,22 @@ impl Watch {
             return self.not_connected(ui, model, room, &phase);
         }
 
+        // The text box takes its place from the picture and the button.
+        let (whole, mut room) = (room, room);
+        if self.text_box.open {
+            room.max.y = (room.max.y - self.text_box.height).max(room.min.y);
+        }
         self.picture(ui, room, all.height() - insets[1] - self.below);
         self.covers.clear();
         let leave = self.menu(ui, model, room);
-        if !menu::any_open(&ctx) && self.asking.is_none() {
+        let busy = menu::any_open(&ctx) || self.asking.is_some();
+        if self.text_box.open {
+            self.text_box(ui, system, whole, busy);
+        } else if !busy {
             self.keyboard(ui);
         }
-        if self.typing {
+        // (A focused text box asks for the keyboard itself.)
+        if self.typing && ctx.output(|o| o.ime.is_none()) {
             let r = Rect::from_min_size(room.left_bottom(), vec2(1.0, 1.0));
             let ime = egui::output::IMEOutput {
                 purpose: egui::IMEPurpose::Terminal,
@@ -417,6 +457,7 @@ impl Watch {
             // Not even the touch that puts the menu away reaches the picture.
             self.covers.push(Rect::EVERYTHING);
         }
+        self.spot = Rect::from_center_size(at, Vec2::splat(BUTTON));
         self.draw_button(ui, at, r.is_pointer_button_down_on() || open);
         leave
     }
@@ -510,6 +551,121 @@ impl Watch {
         }
     }
 
+    /// Write or paste here; nothing goes to the computer until Send.
+    fn text_box(&mut self, ui: &mut Ui, system: &System, room: Rect, busy: bool) {
+        let ctx = ui.ctx().clone();
+        let allowed = self.viewer.state().allowed.is_none_or(|(keyboard, _)| keyboard);
+        let b = &mut self.text_box;
+        let panel = Rect::from_min_max(pos2(room.min.x, room.max.y - b.height), room.max);
+        self.covers.push(panel);
+        ui.interact(panel, ui.scope_id().with("text box"), Sense::click_and_drag());
+        ui.painter().rect_filled(panel, 0.0, BACK);
+
+        // Goes in where the cursor is, once the box has it.
+        let pasted = b.pasted.lock().unwrap().take_if(|_| b.focused);
+        if let Some(new) = pasted {
+            let new = typing::tidy(&new);
+            b.note = if new.is_empty() { "There's no text on the clipboard." } else { "" };
+            ctx.input_mut(|i| i.events.push(Event::Paste(new)));
+        }
+        if let Some((sent, all)) = b.sending.as_ref().map(Typing::progress) {
+            if sent >= all {
+                b.sending = None;
+                b.text.clear();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
+
+        let used = ui.scope_builder(UiBuilder::new().max_rect(panel.shrink(SLIM)), |ui| {
+            let note = if allowed { b.note } else { "The computer has turned your keyboard off." };
+            if !note.is_empty() {
+                ui.add(egui::Label::new(RichText::new(note).small().color(if allowed { MUTED } else { WARN })).wrap());
+            }
+            ui.spacing_mut().item_spacing.x = SLIM;
+            ui.horizontal(|ui| {
+                // The buttons, then the text in what's left.
+                let field = ui.available_width() - 2.0 * (icon::SIZE.x + SLIM);
+                if let Some((sent, all)) = b.sending.as_ref().map(Typing::progress) {
+                    let (r, _) = ui.allocate_exact_size(vec2(field + icon::SIZE.x + SLIM, icon::SIZE.y), Sense::hover());
+                    let done = Rect::from_min_max(pos2(r.min.x, r.max.y - 2.0), pos2(r.min.x + r.width() * sent as f32 / all.max(1) as f32, r.max.y));
+                    ui.painter().rect_filled(done, 0.0, GOOD);
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    ui.painter().text(r.left_center() + vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, format!("Typing {sent} of {all}"), font, MUTED);
+                    if icon_button(ui, Icon::Stop, "Stop", true, Some(WARN)).clicked() {
+                        b.text = b.sending.take().map(Typing::stop).unwrap_or_default();
+                    }
+                    return;
+                }
+                let clear = if b.text.is_empty() { 0.0 } else { CLEAR };
+                let r = ui.push_id("text to send", |ui| t::text_area(ui, &mut b.text, "Write or paste, then send", field - 16.0 - clear, clear, 3)).inner;
+                if clear > 0.0 {
+                    // Inside the box, at its end.
+                    let x = Rect::from_center_size(pos2(ui.min_rect().right() - CLEAR / 2.0 - 4.0, ui.min_rect().center().y), Vec2::splat(CLEAR + 8.0));
+                    if ui.interact(x, ui.scope_id().with("clear"), Sense::click()).clicked() {
+                        (b.text, b.note) = (String::new(), "");
+                    }
+                    icon::draw(ui, Icon::Close, Rect::from_center_size(x.center(), Vec2::splat(12.0)), MUTED);
+                }
+                if b.text.chars().count() > LONGEST {
+                    b.text = b.text.chars().take(LONGEST).collect();
+                    b.note = "Cut to 20,000 characters: send the rest after.";
+                } else if r.changed() && !b.text.is_empty() {
+                    b.note = "";
+                }
+                if r.clicked() || (!self.typing && r.gained_focus()) {
+                    (self.typing, self.typing_seen) = (true, false);
+                }
+                // Moving the pointer or pressing Paste doesn't put the keyboard away.
+                if self.typing && !busy && !r.has_focus() {
+                    r.request_focus();
+                } else if !self.typing && r.has_focus() {
+                    r.surrender_focus();
+                }
+                b.focused = r.has_focus();
+                if icon_button(ui, Icon::Paste, "Paste", true, None).clicked() {
+                    let (to, ctx) = (b.pasted.clone(), ctx.clone());
+                    (system.paste)(Box::new(move |text| {
+                        *to.lock().unwrap() = Some(text);
+                        ctx.request_repaint();
+                    }));
+                    (self.typing, self.typing_seen) = (true, false);
+                }
+                if icon_button(ui, Icon::Send, "Send", allowed && !b.text.is_empty(), Some(GOOD)).clicked() {
+                    b.note = "";
+                    b.sending = Some(self.viewer.type_out(&b.text));
+                }
+            });
+            ui.min_rect().height()
+        });
+        let h = used.inner + 2.0 * SLIM;
+        if (h - self.text_box.height).abs() > 0.5 {
+            self.text_box.height = h;
+            ctx.request_repaint();
+        }
+
+        // Above it, over the picture: the plain keyboard instead, and close. On
+        // the right, unless the floating button is there.
+        let size = vec2(2.0 * icon::SIZE.x + SLIM, icon::SIZE.y);
+        let at = |x: f32| Rect::from_min_size(pos2(x, panel.min.y - SLIM - size.y), size);
+        let right = at(room.max.x - SLIM - size.x);
+        let over = right.expand(SLIM).intersects(self.spot);
+        let corner = if over { at(room.min.x + SLIM) } else { right };
+        self.covers.push(corner);
+        ui.scope_builder(UiBuilder::new().max_rect(corner), |ui| {
+            ui.spacing_mut().item_spacing.x = SLIM;
+            ui.horizontal(|ui| {
+                if icon_button(ui, Icon::Keyboard, "Keyboard without the text box", true, None).clicked() {
+                    self.text_box.open = false;
+                    (self.typing, self.typing_seen) = (true, false);
+                }
+                if icon_button(ui, Icon::Close, "Close", true, None).clicked() {
+                    (self.text_box.open, self.typing) = (false, false);
+                }
+            });
+        });
+    }
+
     /// What's in the menu; true to leave.
     fn items(&mut self, m: &mut menu::Menu, model: &Model) -> bool {
         let (screens, now, sound, locked, allowed, cad) = {
@@ -558,12 +714,21 @@ impl Watch {
                 m.close();
             }
         }
-        if m.item(if self.typing { "Hide the keyboard" } else { "Keyboard" }) {
-            self.typing = !self.typing;
+        let plain = self.typing && !self.text_box.open;
+        if m.item(if plain { "Hide the keyboard" } else { "Keyboard" }) {
+            self.typing = !plain;
+            self.text_box.open = false;
             self.typing_seen = false;
             if self.typing {
                 // Out of the way, keeping Ctrl and the like held for what's typed.
                 self.page = Page::None;
+            }
+        }
+        if m.item(if self.text_box.open { "Hide the text box" } else { "Keyboard with a text box" }) {
+            self.text_box.open = !self.text_box.open;
+            (self.typing, self.typing_seen) = (self.text_box.open, false);
+            if self.typing {
+                self.close_keys();
             }
         }
         if m.item(if self.page == Page::None { "Keys" } else { "Hide the keys" }) {

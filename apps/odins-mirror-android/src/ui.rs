@@ -18,7 +18,11 @@ pub struct System {
     pub insets: Box<dyn Fn() -> [i32; 4]>,
     /// Keep the screen from turning itself off, or stop doing so.
     pub stay_on: Box<dyn Fn(bool)>,
+    /// Read the clipboard's text, now or in a moment (empty: it has none).
+    pub paste: Box<dyn Fn(Give)>,
 }
+
+pub type Give = Box<dyn FnOnce(String) + Send>;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -60,6 +64,24 @@ pub fn style(ctx: &egui::Context) {
     t::use_touch();
     t::apply(ctx);
     ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+    ctx.add_plugin(KeepKeyboard);
+}
+
+/// Whenever the focus moves, egui has the keyboard put away and brought back, to
+/// end half-composed text. Android doesn't give us any, and there it blinks out
+/// (or stays away).
+struct KeepKeyboard;
+
+impl egui::Plugin for KeepKeyboard {
+    fn debug_name(&self) -> &'static str {
+        "keep the keyboard up"
+    }
+
+    fn output_hook(&mut self, _ctx: &egui::Context, out: &mut egui::FullOutput) {
+        if let Some(ime) = &mut out.platform_output.ime {
+            ime.should_interrupt_composition = false;
+        }
+    }
 }
 
 /// The icon, on the floating button.
@@ -285,7 +307,7 @@ impl eframe::App for App {
         t::set_safe_area(&ctx, egui::Rect::from_min_max(whole.min + egui::vec2(covered[0], covered[1]), whole.max - egui::vec2(covered[2], covered[3])));
         if let Some(w) = &mut self.watch {
             let back = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack));
-            let done = egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| w.show(ui, &self.model, covered, back)).inner;
+            let done = egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| w.show(ui, &self.model, &self.system, covered, back)).inner;
             if done {
                 self.watch = None;
                 (self.system.stay_on)(false);

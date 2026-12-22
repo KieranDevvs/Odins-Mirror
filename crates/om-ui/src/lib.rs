@@ -15,6 +15,7 @@
 
 pub mod auto;
 pub mod computer;
+pub mod icon;
 pub mod menu;
 pub mod modal;
 
@@ -1058,6 +1059,15 @@ pub fn password_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) ->
     text_field_ex(ui, text, hint, width, true)
 }
 
+/// The text is a thin line in the middle of its box; a finger on the rest of
+/// the box means it too.
+fn tap_anywhere(ui: &Ui, whole: Rect, text: &Response) {
+    let tapped = |i: &egui::InputState| i.pointer.primary_clicked() && i.pointer.interact_pos().is_some_and(|p| whole.contains(p));
+    if touch() && !text.has_focus() && ui.is_enabled() && ui.ctx().layer_id_at(whole.center()) == Some(ui.layer_id()) && ui.input(tapped) {
+        text.request_focus();
+    }
+}
+
 fn text_field_ex(ui: &mut Ui, text: &mut String, hint: &str, width: f32, password: bool) -> Response {
     let slot = ui.painter().add(Shape::Noop);
     let inner = egui::Frame::NONE.inner_margin(if touch() { egui::Margin::symmetric(8, 13) } else { egui::Margin::symmetric(6, 4) }).show(ui, |ui| {
@@ -1072,12 +1082,45 @@ fn text_field_ex(ui: &mut Ui, text: &mut String, hint: &str, width: f32, passwor
         )
     });
     let r = inner.response.rect;
+    tap_anywhere(ui, r, &inner.inner);
     if auto::enabled() {
         let mut value = if password { "*".repeat(text.chars().count()) } else { text.clone() };
         if inner.inner.has_focus() {
             value += " [focused]";
         }
         auto::record_labelled(ui, "text", hint, &value, r);
+    }
+    let mut cv = Canvas::new(ui);
+    cv.fill(r, FIELD);
+    cv.border(r, OUTLINE, 1.0);
+    cv.border(r, g(20), 0.0);
+    cv.paint_at(ui.painter(), slot);
+    inner.inner
+}
+
+/// A box for several lines: as tall as its text, up to `most` lines, then it
+/// scrolls. `end`: room kept at the end of the box, for a button.
+pub fn text_area(ui: &mut Ui, text: &mut String, hint: &str, width: f32, end: f32, most: usize) -> Response {
+    let slot = ui.painter().add(Shape::Noop);
+    let row = ui.text_style_height(&egui::TextStyle::Body);
+    // One line is as tall as the icon buttons next to it.
+    let mut margin = if touch() { egui::Margin::symmetric(8, ((icon::SIZE.y - row) / 2.0) as i8) } else { egui::Margin::symmetric(6, 4) };
+    margin.right += end as i8;
+    let inner = egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let lines = ui.painter().layout(text.clone(), font, TEXT, width).rows.len().clamp(1, most);
+        let tall = row * lines as f32;
+        let scroll = egui::ScrollArea::vertical().max_height(tall).min_scrolled_height(tall);
+        scroll
+            .show(ui, |ui| {
+                ui.add(egui::TextEdit::multiline(text).hint_text(hint).frame(egui::Frame::NONE).desired_rows(1).desired_width(width))
+            })
+            .inner
+    });
+    let r = inner.response.rect;
+    tap_anywhere(ui, r, &inner.inner);
+    if auto::enabled() {
+        auto::record_labelled(ui, "text", hint, text, r);
     }
     let mut cv = Canvas::new(ui);
     cv.fill(r, FIELD);

@@ -39,7 +39,8 @@
 - **Except devices you trust.** Trust your own devices once and they connect without asking, until you revoke them.
   Only the host decides, and a device is known by a key it has to prove it holds, not by a name or address.
 - **An Android app.** See and control a computer from your phone: the screen is a trackpad you can pinch to zoom,
-  with a floating button for the keyboard, sound and every monitor. Or just put it to sleep, turn it off, wake it or switch its displays, without
+  with a floating button for the keyboard, sound and every monitor, and a text box for pasting into fields that
+  don't allow it. Or just put it to sleep, turn it off, wake it or switch its displays, without
   connecting to its screen. The desktop app can do the same to computers that trust it.
 - **Per-app audio.** Choose which apps are streamed, so voice chat stays private and callers don't hear
   themselves.
@@ -90,6 +91,10 @@ their own capture, input and audio backends, but haven't been run on real machin
   <tr>
     <td align="center" valign="middle"><img src="docs/screenshots/phone-view.png" width="300" alt="A computer's screen on the phone, with a floating button and its open menu: each screen, keyboard, keys, sound, power and displays"><br><sub><b>Android app</b>: a computer's screen, with the floating button's menu open (a test picture here)</sub></td>
     <td align="center" valign="middle"><img src="docs/screenshots/phone-typing.png" width="300" alt="Typing on a computer with the phone's keyboard, under its screen"><br><sub><b>Android app</b>: typing with the phone's own keyboard</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-text-box.png" width="300" alt="A text box above the phone's keyboard with buttons to paste and send, under the computer's screen"><br><sub><b>Android app</b>: write or paste first, then send it all</sub></td>
+    <td></td>
   </tr>
   <tr>
     <td align="center" valign="middle"><img src="docs/screenshots/controls.png" alt="A computer's right-click menu with Power open, and turning it off"><br><sub><b>A computer's menu</b>: power and displays of one that trusts this PC</sub></td>
@@ -411,12 +416,19 @@ phone's own hardware:
 | Pinch | Zooms the picture, up to 8 times; it follows the pointer. Works from the middle of a scroll too |
 
 Everything else is behind a round button floating over the picture. Drag it anywhere out of the way (it's remembered),
-and tap it to open its menu: each **Screen**; the phone's **Keyboard**; **Keys** it doesn't have (Esc, Ctrl, Alt, Win,
+and tap it to open its menu: each **Screen**; the phone's **Keyboard**; **Keyboard with a text box** (below); **Keys** it doesn't have (Esc, Ctrl, Alt, Win,
 arrows, F1 to F12), which stay up to use along with the picture; **Whole screen**, to undo zooming; **Sound**;
 the computer's **Power** and **Displays**; **Send Ctrl+Alt+Del**; and **Disconnect**. Android's back
 gesture opens and closes the menu too, so a swipe near the edge doesn't end the session. Ctrl, Alt, Shift and Win stay
 down for the next key, so Ctrl and then C copies; the button has a green ring meanwhile, and an amber one when
 someone at the computer is using it or has switched your keyboard or mouse off.
+
+**Keyboard with a text box** puts a box above the phone's keyboard to write in first, or to paste into with the
+clipboard button. Nothing goes to the computer until you press send; then it's all typed there key by key, about 300
+characters a second. So it works in fields that don't let you paste, such as some password boxes. New lines and tabs
+arrive as Enter and Tab, so check what a form does with them. The square stops it halfway and gives you back what
+wasn't typed. It takes up to 20,000 characters at a time. The two buttons above the box swap to the plain
+keyboard, which sends each key as you press it, and close the box.
 
 Whoever is at the computer still has priority with the mouse, and can switch the phone's keyboard and mouse off, as
 for any viewer. **Speed readings** in the menu shows how the video is doing. The app remembers, for each
@@ -424,7 +436,8 @@ computer, whether its sound was on, which screen you were watching and whether t
 switch for that). If a phone's
 decoder gives no picture, the app tries another way of decoding by itself. The video stops while the app is in the
 background, and comes back with it. The on-screen keyboard can only type what's on a US keyboard: letters like é and
-signs like £ don't arrive.
+signs like £ don't arrive. Pasted into the text box they do, except on a Linux host, which only takes what's on a US
+keyboard.
 
 Build it with `scripts/build-android.sh` ([Building](#building)) and install `dist/Odins-Mirror-Android.apk`. Type the
 address shown under This PC on the computer's Computers tab, press **Add**, then compare the codes as
@@ -709,7 +722,8 @@ connected), and the sleep, turn off, display and screens off commands were teste
 from an Android 15 emulator and from a second copy of the desktop app, but with the commands logged rather than carried out: really sleeping, turning
 off, restarting, locking, switching displays and waking still need trying. The phone's viewer (video, touch, typing,
 switching screens, rotating, going to the background, and being revoked while watching) was tested from the same
-emulator with a test picture and logged input; its sound was received but not listened to. Its video also
+emulator with a test picture and logged input; its sound was received but not listened to. The text box was tested
+there too, with 2,141 characters arriving complete and in order, but not yet typing into real programs. Its video also
 works on a real Snapdragon phone; the floating button and the better pinch were only tried on the emulator. The macOS
 and Linux versions of the commands still need trying.
 

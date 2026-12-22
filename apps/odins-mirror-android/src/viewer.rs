@@ -17,6 +17,7 @@ use om_remote::Error;
 use crate::decode::{Decoder, Format, Route};
 use crate::model::Computer;
 use crate::picture::Slot;
+use crate::typing::Typing;
 
 /// Not drawn for this long: the app isn't on screen, so stop the video.
 const AWAY: Duration = Duration::from_secs(4);
@@ -78,6 +79,7 @@ pub struct Viewer {
     audio: Arc<Mutex<Option<PlayerControls>>>,
     drawn: Arc<Mutex<Instant>>,
     task: tokio::task::JoinHandle<()>,
+    rt: tokio::runtime::Handle,
 }
 
 enum Job {
@@ -171,7 +173,7 @@ impl Viewer {
                 ctx.request_repaint();
             })
         };
-        Self { computer, memory, state, controls, slot, received, audio, drawn, task }
+        Self { computer, memory, state, controls, slot, received, audio, drawn, task, rt: rt.handle().clone() }
     }
 
     pub fn state(&self) -> MutexGuard<'_, State> {
@@ -181,6 +183,11 @@ impl Viewer {
     /// The screen is being drawn: keep the video coming.
     pub fn drawing(&self) {
         *self.drawn.lock().unwrap() = Instant::now();
+    }
+
+    /// Type a whole text there, key by key.
+    pub fn type_out(&self, text: &str) -> Typing {
+        Typing::start(&self.rt, self.controls.clone(), text)
     }
 
     pub fn input(&self, ev: InputEvent) {

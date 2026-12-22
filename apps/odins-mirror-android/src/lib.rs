@@ -9,6 +9,7 @@ mod decode;
 mod model;
 mod picture;
 mod touch;
+mod typing;
 mod ui;
 mod viewer;
 mod watch;
@@ -57,7 +58,9 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     });
     let window = app.clone();
     let stay_on = Box::new(move |on| keep_screen_on(&window, on));
-    let system = ui::System { insets, stay_on };
+    let clip = app.clone();
+    let paste = Box::new(move |give: ui::Give| read_clipboard(&clip, give));
+    let system = ui::System { insets, stay_on, paste };
     let options = eframe::NativeOptions { android_app: Some(app), ..Default::default() };
     if let Err(e) = run(dir, name.unwrap_or_else(|| "Android phone".into()), options, system) {
         log::error!("{e}");
@@ -88,6 +91,61 @@ fn keep_screen_on(app: &winit::platform::android::activity::AndroidApp, on: bool
         });
         if let Err(e) = r {
             log::warn!("keep the screen on ({on}): {e}");
+        }
+    }));
+}
+
+/// The clipboard's text (nothing if it has none), also on Android's main
+/// thread. Android itself shows a note that the app read it.
+#[cfg(target_os = "android")]
+fn read_clipboard(app: &winit::platform::android::activity::AndroidApp, give: ui::Give) {
+    use jni::objects::{JObject, JString};
+
+    let inner = app.clone();
+    app.run_on_java_main_thread(Box::new(move || {
+        // SAFETY: as in `keep_screen_on`.
+        let vm = unsafe { jni::JavaVM::from_raw(inner.vm_as_ptr().cast()) };
+        let r = vm.attach_current_thread(|env| -> jni::errors::Result<Option<String>> {
+            let activity = unsafe { JObject::from_raw(env, inner.activity_as_ptr().cast()) };
+            let service = env.new_string("clipboard")?;
+            let manager = env
+                .call_method(
+                    &activity,
+                    jni::jni_str!("getSystemService"),
+                    jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+                    &[(&service).into()],
+                )?
+                .l()?;
+            let clip = env
+                .call_method(&manager, jni::jni_str!("getPrimaryClip"), jni::jni_sig!("()Landroid/content/ClipData;"), &[])?
+                .l()?;
+            if clip.is_null() {
+                return Ok(None);
+            }
+            let item = env
+                .call_method(&clip, jni::jni_str!("getItemAt"), jni::jni_sig!("(I)Landroid/content/ClipData$Item;"), &[0i32.into()])?
+                .l()?;
+            let text = env
+                .call_method(
+                    &item,
+                    jni::jni_str!("coerceToText"),
+                    jni::jni_sig!("(Landroid/content/Context;)Ljava/lang/CharSequence;"),
+                    &[(&activity).into()],
+                )?
+                .l()?;
+            if text.is_null() {
+                return Ok(None);
+            }
+            let text = env.call_method(&text, jni::jni_str!("toString"), jni::jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
+            let text = env.cast_local::<JString>(text)?;
+            Ok(Some(text.try_to_string(env)?))
+        });
+        match r {
+            Ok(text) => give(text.unwrap_or_default()),
+            Err(e) => {
+                log::warn!("read the clipboard: {e}");
+                give(String::new());
+            }
         }
     }));
 }
