@@ -7,6 +7,7 @@
 //! itself. Hosting and viewing open their own (see `presence` and `route`);
 //! each finds its own public UDP address with STUN (`om_net::nat`).
 
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -15,7 +16,9 @@ use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use om_proto::identity::{FriendList, IdEvent, IdRequest, DEFAULT_ID_PORT, ID_PATH};
 use serde::{Deserialize, Serialize};
+use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
@@ -305,25 +308,64 @@ fn tls_connector() -> tokio_rustls::TlsConnector {
     tokio_rustls::TlsConnector::from(cfg.clone())
 }
 
+/// Connect to whichever of a server's addresses answers first. IPv6 and IPv4
+/// take turns, each a moment after the one before: on many a network, phones'
+/// above all, one of the two leads nowhere, and only waiting would tell.
+/// TLS (with `name`) is part of it: some let the connection through but not
+/// the bigger packets that follow.
+async fn connect_any(addrs: Vec<SocketAddr>, name: Option<ServerName<'static>>) -> Result<Box<dyn Io>> {
+    let first_v6 = addrs.first().is_some_and(|a| a.is_ipv6());
+    let (one, other): (Vec<_>, Vec<_>) = addrs.into_iter().partition(|a| a.is_ipv6() == first_v6);
+    let mut turns: Vec<_> = one.into_iter().map(|a| (0, a)).enumerate().chain(other.into_iter().map(|a| (1, a)).enumerate()).collect();
+    turns.sort_by_key(|(n, (family, _))| (*n, *family));
+    let mut tries = tokio::task::JoinSet::new();
+    for (n, (_, (_, addr))) in turns.into_iter().enumerate() {
+        let name = name.clone();
+        tries.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250) * n as u32).await;
+            let tcp = TcpStream::connect(addr).await.with_context(|| format!("connect to {addr}"))?;
+            let _ = tcp.set_nodelay(true);
+            Ok::<Box<dyn Io>, anyhow::Error>(match name {
+                Some(n) => Box::new(tls_connector().connect(n, tcp).await.context("TLS")?),
+                None => Box::new(tcp),
+            })
+        });
+    }
+    let mut failed = None;
+    while let Some(r) = tries.join_next().await {
+        match r? {
+            Ok(io) => return Ok(io),
+            Err(e) => failed = Some(e),
+        }
+    }
+    Err(failed.unwrap_or_else(|| anyhow::anyhow!("it has no address")))
+}
+
 impl IdLink {
     pub async fn open(server: &str) -> Result<Self> {
         let (tls, host, port, url) = parse_server(server)?;
+        let unreachable = || format!("Couldn't reach the identity server at {server}");
+        let addrs = match tokio::time::timeout(Duration::from_secs(10), tokio::net::lookup_host((host.as_str(), port))).await {
+            Ok(Ok(a)) => a.collect(),
+            Ok(Err(e)) => {
+                tracing::info!("look up {host}: {e}");
+                bail!("{}: there's no {host} to be found. Check the address, and that you're online.", unreachable())
+            }
+            Err(_) => bail!("{}: looking up {host} got no answer.", unreachable()),
+        };
+        let name = tls.then(|| ServerName::try_from(host.clone()).context("bad server name")).transpose()?;
+        let io = match tokio::time::timeout(Duration::from_secs(15), connect_any(addrs, name)).await {
+            Ok(io) => io.with_context(unreachable)?,
+            Err(_) => bail!("{}: {host} doesn't answer on port {port}.", unreachable()),
+        };
         let connect = async {
-            let tcp = tokio::net::TcpStream::connect((host.as_str(), port)).await.with_context(|| format!("connect to {host}:{port}"))?;
-            let _ = tcp.set_nodelay(true);
-            let io: Box<dyn Io> = if tls {
-                let name = rustls::pki_types::ServerName::try_from(host.clone()).context("bad server name")?;
-                Box::new(tls_connector().connect(name, tcp).await.context("TLS")?)
-            } else {
-                Box::new(tcp)
-            };
             let cfg = WebSocketConfig::default().max_message_size(Some(om_proto::MAX_CONTROL_MSG));
             let (ws, _) = tokio_tungstenite::client_async_with_config(url.as_str(), io, Some(cfg)).await.context("WebSocket")?;
             anyhow::Ok(ws)
         };
         let ws = match tokio::time::timeout(Duration::from_secs(15), connect).await {
             Ok(Ok(ws)) => ws,
-            Ok(Err(e)) => return Err(e.context(format!("Couldn't reach the identity server at {server}"))),
+            Ok(Err(e)) => return Err(e.context(unreachable())),
             Err(_) => bail!("No reply from the identity server at {server}."),
         };
         let (mut sink, mut stream) = ws.split();
@@ -411,6 +453,17 @@ async fn next_binary(stream: &mut SplitStream<Ws>) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_address_that_leads_nowhere_holds_nothing_up() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good = listener.local_addr().unwrap();
+        // Set aside for documentation: nothing is there.
+        let nowhere = ["[2001:db8::1]:443", "[2001:db8::2]:443", "192.0.2.1:443"].map(|a| a.parse().unwrap());
+        let addrs = nowhere.into_iter().chain([good]).collect();
+        assert!(tokio::time::timeout(Duration::from_secs(5), connect_any(addrs, None)).await.expect("in time").is_ok());
+        assert!(connect_any(vec![], None).await.is_err());
+    }
 
     #[tokio::test]
     async fn letting_go_of_a_link_closes_it() {

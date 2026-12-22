@@ -577,7 +577,7 @@ from the Computers tab, in the desktop app and the [Android app](#android-app) a
 The server only introduces computers to each other:
 
 1. Apps reach it over a WebSocket (`wss://<host>/v1`), so it can sit behind Cloudflare and never expose its own
-   address.
+   address. They try its IPv6 and IPv4 addresses side by side, so a network where one of the two is broken doesn't matter.
 2. While signed in, each computer learns its public UDP address by asking a STUN server from its streaming
    socket (Cloudflare's, with Google's as a fallback).
 3. When a friend connects, the server gives each side the other's address and a one-time ticket. Addresses only
