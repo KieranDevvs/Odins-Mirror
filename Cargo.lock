@@ -3590,7 +3590,7 @@ dependencies = [
 
 [[package]]
 name = "odins-mirror"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3634,7 +3634,7 @@ dependencies = [
 
 [[package]]
 name = "odins-mirror-android"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "android_logger",
  "anyhow",
@@ -3673,7 +3673,7 @@ dependencies = [
 
 [[package]]
 name = "om-audio"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -3697,7 +3697,7 @@ dependencies = [
 
 [[package]]
 name = "om-clip"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "anyhow",
  "om-net",
@@ -3709,7 +3709,7 @@ dependencies = [
 
 [[package]]
 name = "om-friends"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -3728,7 +3728,7 @@ dependencies = [
 
 [[package]]
 name = "om-host"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "anyhow",
  "om-input",
@@ -3742,7 +3742,7 @@ dependencies = [
 
 [[package]]
 name = "om-identity"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3762,7 +3762,7 @@ dependencies = [
 
 [[package]]
 name = "om-input"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "anyhow",
  "core-foundation 0.10.1",
@@ -3775,7 +3775,7 @@ dependencies = [
 
 [[package]]
 name = "om-net"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3795,7 +3795,7 @@ dependencies = [
 
 [[package]]
 name = "om-proto"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "postcard",
  "serde",
@@ -3804,7 +3804,7 @@ dependencies = [
 
 [[package]]
 name = "om-remote"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "anyhow",
  "om-clip",
@@ -3823,7 +3823,7 @@ dependencies = [
 
 [[package]]
 name = "om-sign"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "anyhow",
  "ed25519-dalek",
@@ -3833,7 +3833,7 @@ dependencies = [
 
 [[package]]
 name = "om-ui"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "anyhow",
  "egui",
@@ -3845,7 +3845,7 @@ dependencies = [
 
 [[package]]
 name = "om-video"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "anyhow",
  "ffmpeg-next",
