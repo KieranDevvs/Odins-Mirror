@@ -32,6 +32,8 @@ final class Screen {
     private boolean wanted;
     private int kbps = 8000;
     private int fps = 60;
+    /** H.265 rather than H.264. */
+    private boolean hevc;
     private MediaCodec codec;
     private Surface surface;
     /** Android allows one of these for each time the user agrees to share, so it's kept. */
@@ -75,11 +77,12 @@ final class Screen {
         });
     }
 
-    void settings(int newKbps, int newFps) {
+    void settings(int newKbps, int newFps, boolean newHevc) {
         work.post(() -> {
-            boolean restart = newFps != fps;
+            boolean restart = newFps != fps || newHevc != hevc;
             kbps = newKbps;
             fps = newFps;
+            hevc = newHevc;
             if (codec == null) return;
             if (restart) {
                 reopen();
@@ -145,28 +148,31 @@ final class Screen {
         screenW = m.widthPixels;
         screenH = m.heightPixels;
         Throwable last = null;
-        for (int longest : LONGEST) {
-            try {
-                open(longest);
-                return;
-            } catch (Exception e) {
-                Log.i(Phone.TAG, "encoder at " + longest + ": " + e);
-                last = e;
-                shut();
+        // H.264, which every phone encodes, if H.265 won't do.
+        for (String type : hevc ? new String[] {MediaFormat.MIMETYPE_VIDEO_HEVC, MediaFormat.MIMETYPE_VIDEO_AVC} : new String[] {MediaFormat.MIMETYPE_VIDEO_AVC}) {
+            for (int longest : LONGEST) {
+                try {
+                    open(type, longest);
+                    return;
+                } catch (Exception e) {
+                    Log.i(Phone.TAG, type + " encoder at " + longest + ": " + e);
+                    last = e;
+                    shut();
+                }
             }
         }
         Phone.state(Phone.STATE_FAILED, "This phone's video encoder didn't start: " + last);
     }
 
-    private void open(int longest) throws Exception {
-        MediaCodec c = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+    private void open(String type, int longest) throws Exception {
+        MediaCodec c = MediaCodec.createEncoderByType(type);
         codec = c;
-        MediaCodecInfo.VideoCapabilities can = c.getCodecInfo().getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).getVideoCapabilities();
+        MediaCodecInfo.VideoCapabilities can = c.getCodecInfo().getCapabilitiesForType(type).getVideoCapabilities();
         float scale = Math.min(1f, longest / (float) Math.max(screenW, screenH));
         int ax = Math.max(2, can.getWidthAlignment()), ay = Math.max(2, can.getHeightAlignment());
         int w = Math.round(screenW * scale / ax) * ax, h = Math.round(screenH * scale / ay) * ay;
         if (!can.isSizeSupported(w, h)) throw new IllegalArgumentException(w + "x" + h + " isn't supported");
-        MediaFormat f = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h);
+        MediaFormat f = MediaFormat.createVideoFormat(type, w, h);
         f.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         f.setInteger(MediaFormat.KEY_BIT_RATE, kbps * 1000);
         f.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
@@ -183,7 +189,7 @@ final class Screen {
         f.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709);
         f.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
         f.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO);
-        c.setCallback(new Out(w, h), work);
+        c.setCallback(new Out(w, h, type.equals(MediaFormat.MIMETYPE_VIDEO_HEVC)), work);
         c.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
         surface = c.createInputSurface();
         c.start();
@@ -198,10 +204,12 @@ final class Screen {
 
     private final class Out extends MediaCodec.Callback {
         private final int w, h;
+        private final boolean hevc;
 
-        Out(int w, int h) {
+        Out(int w, int h, boolean hevc) {
             this.w = w;
             this.h = h;
+            this.hevc = hevc;
         }
 
         @Override
@@ -217,7 +225,7 @@ final class Screen {
             if (b > 0) pps.duplicate().get(head, a, b);
             boolean bt709 = f.getInteger(MediaFormat.KEY_COLOR_STANDARD, 0) == MediaFormat.COLOR_STANDARD_BT709;
             boolean full = f.getInteger(MediaFormat.KEY_COLOR_RANGE, 0) == MediaFormat.COLOR_RANGE_FULL;
-            Phone.format(w, h, bt709, full, head);
+            Phone.format(w, h, hevc, bt709, full, head);
         }
 
         @Override

@@ -388,7 +388,7 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
                 tracing::info!("connected to {host_name}");
                 connected_to = host_name.clone();
                 if args.status_pipe {
-                    report(&format!("connected {fp} {host_name}"));
+                    report(&format!("connected {} {fp} {host_name}", if kind == HostKind::Phone { "phone" } else { "computer" }));
                 }
                 let _ = net.proxy.send_event(UiEvent::Connected { host_name, fingerprint: fp.clone(), phone: kind == HostKind::Phone });
                 break;

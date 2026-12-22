@@ -3811,11 +3811,14 @@ dependencies = [
  "om-friends",
  "om-net",
  "om-proto",
+ "semver",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "toml",
  "tracing",
+ "ureq",
 ]
 
 [[package]]

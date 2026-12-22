@@ -18,6 +18,7 @@ use om_remote::view::To;
 use serde::{Deserialize, Serialize};
 
 use crate::host::Host;
+use crate::updates::Updates;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Computer {
@@ -81,6 +82,9 @@ struct Saved {
     /// Evenly spaced frames, unless a computer is set otherwise.
     #[serde(default)]
     smooth_video: bool,
+    /// Don't look for a newer version by itself.
+    #[serde(default)]
+    no_update_check: bool,
     /// Identity server sign-in, if any.
     account: Option<SavedAccount>,
     #[serde(default)]
@@ -117,6 +121,7 @@ pub struct Shared {
     pub button: Option<[f32; 2]>,
     pub no_remember: bool,
     pub smooth_video: bool,
+    pub no_update_check: bool,
     pub signed_in: Option<SavedAccount>,
     /// Bumped to make an abandoned pairing attempt's news irrelevant.
     attempt: u64,
@@ -129,6 +134,7 @@ pub struct Model {
     pub host: Arc<Host>,
     /// The sign-in, and friends.
     pub account: Account,
+    pub updates: Updates,
     shared: Arc<Mutex<Shared>>,
     id: Arc<Identity>,
     path: PathBuf,
@@ -138,7 +144,7 @@ pub struct Model {
 }
 
 fn save(s: &Shared, path: &Path) {
-    let saved = Saved { device_name: Some(s.device_name.clone()), button: s.button, no_remember: s.no_remember, smooth_video: s.smooth_video, account: s.signed_in.clone(), computer: s.computers.clone() };
+    let saved = Saved { device_name: Some(s.device_name.clone()), button: s.button, no_remember: s.no_remember, smooth_video: s.smooth_video, no_update_check: s.no_update_check, account: s.signed_in.clone(), computer: s.computers.clone() };
     if let Err(e) = saved.save(path) {
         eprintln!("save {}: {e:#}", path.display());
     }
@@ -154,6 +160,7 @@ impl Model {
             button: saved.button,
             no_remember: saved.no_remember,
             smooth_video: saved.smooth_video,
+            no_update_check: saved.no_update_check,
             device_name: saved.device_name.unwrap_or(default_name),
             signed_in: saved.account,
             ..Default::default()
@@ -165,6 +172,8 @@ impl Model {
         let account = Account::start(rt.handle(), shared.signed_in.clone(), move || repaint.request_repaint());
         let repaint = ctx.clone();
         let host = Host::new(&dir, shared.device_name.clone(), rt.handle().clone(), account.saved.clone(), move || repaint.request_repaint())?;
+        let repaint = ctx.clone();
+        let updates = Updates::start(rt.handle(), !shared.no_update_check, move || repaint.request_repaint());
         let shared = Arc::new(Mutex::new(shared));
         // Keep the sign-in when it changes (signed in, out, or expired).
         let (mut saved, keep, to) = (account.saved.clone(), shared.clone(), path.clone());
@@ -175,7 +184,7 @@ impl Model {
                 save(&s, &to);
             }
         });
-        Ok(Self { fleet, host, account, shared, id, path, rt, pairing_task: Mutex::new(None), ctx })
+        Ok(Self { fleet, host, account, updates, shared, id, path, rt, pairing_task: Mutex::new(None), ctx })
     }
 
     pub fn get(&self) -> MutexGuard<'_, Shared> {
@@ -205,6 +214,22 @@ impl Model {
         let mut s = self.get();
         s.no_remember = !on;
         save(&s, &self.path);
+    }
+
+    pub fn set_update_check(&self, on: bool) {
+        let mut s = self.get();
+        s.no_update_check = !on;
+        save(&s, &self.path);
+        self.updates.set_auto(on);
+    }
+
+    /// Whether a computer on the list turned out to be a phone.
+    pub fn set_phone(&self, fingerprint: &str, phone: bool) {
+        let mut s = self.get();
+        if let Some(c) = s.computers.iter_mut().find(|c| c.fingerprint == fingerprint && c.phone != phone) {
+            c.phone = phone;
+            save(&s, &self.path);
+        }
     }
 
     pub fn set_smooth_video(&self, on: bool) {

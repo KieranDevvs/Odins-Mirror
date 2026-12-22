@@ -46,7 +46,10 @@ pub struct Config {
     pub port: u16,
     pub fps: u32,
     pub bitrate_kbps: u32,
+    /// H.265 rather than H.264, if the phone can.
+    pub hevc: bool,
     pub sound: bool,
+    pub sound_kbps: u32,
     /// Apps by package name.
     pub filter: AudioFilter,
     /// Text viewers copy goes on this phone's clipboard.
@@ -55,12 +58,16 @@ pub struct Config {
     pub files: bool,
     /// Ask the router to forward the port while sharing.
     pub upnp: bool,
+    /// Viewers' touches wait until this long after your own.
+    pub cooldown_ms: u64,
+    /// And what they type.
+    pub block_keyboard: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
         let filter = AudioFilter { mode: FilterMode::Exclude, apps: vec!["com.discord".into()] };
-        Self { port: om_remote::DEFAULT_PORT, fps: 60, bitrate_kbps: 10_000, sound: true, filter, clipboard: true, files: true, upnp: true }
+        Self { port: om_remote::DEFAULT_PORT, fps: 60, bitrate_kbps: 10_000, hevc: false, sound: true, sound_kbps: 128, filter, clipboard: true, files: true, upnp: true, cooldown_ms: 500, block_keyboard: false }
     }
 }
 
@@ -69,6 +76,10 @@ impl Config {
     /// come in.
     fn copies(&self) -> Policy {
         Policy { send: false, receive: self.clipboard, files: self.files && clip::can_save() }
+    }
+
+    fn arbiter(&self) -> ArbiterConfig {
+        ArbiterConfig { cooldown: Duration::from_millis(self.cooldown_ms), block_keyboard: self.block_keyboard, ..Default::default() }
     }
 
     fn load(path: &Path) -> Self {
@@ -95,6 +106,7 @@ pub enum Sharing {
 /// What the encoder is producing.
 struct Stream {
     id: u32,
+    codec: Codec,
     width: u32,
     height: u32,
     color: ColorInfo,
@@ -161,12 +173,13 @@ impl Host {
         let config = Config::load(&path);
         let (input, input_rx) = std_mpsc::channel();
         let (lock_tx, locked) = watch::channel(false);
-        let encoder = om_audio::codec::OpusEncoder::new(128_000)?;
+        let encoder = om_audio::codec::OpusEncoder::new(config.sound_kbps as i32 * 1000)?;
+        let rules = config.arbiter();
         std::thread::Builder::new().name("om-input".into()).spawn(move || {
             let mut hands = Hands::new(|d| {
                 phone::call(d);
             });
-            input_loop(ArbiterConfig::default(), false, input_rx, lock_tx, move |ev, map| hands.event(ev, map));
+            input_loop(rules, false, input_rx, lock_tx, move |ev, map| hands.event(ev, map));
         })?;
         let host = Arc::new_cyclic(|me: &std::sync::Weak<Self>| Self {
             door: Arc::new(Door::new(name, TrustStore::load(&dir.join("trusted.toml")))),
@@ -236,7 +249,15 @@ impl Host {
             tracing::warn!("save {}: {e:#}", self.path.display());
         }
         self.rate.set_configured(c.bitrate_kbps);
-        self.config.send_replace(c);
+        let old = self.config.send_replace(c.clone());
+        if (c.cooldown_ms, c.block_keyboard) != (old.cooldown_ms, old.block_keyboard) {
+            let _ = self.input.send(InputCmd::Config(c.arbiter()));
+        }
+        if c.sound_kbps != old.sound_kbps {
+            if let Err(e) = self.encoder.lock().unwrap().0.set_bitrate(c.sound_kbps as i32 * 1000) {
+                tracing::warn!("sound bitrate: {e:#}");
+            }
+        }
         self.update_sound();
     }
 
@@ -305,7 +326,7 @@ impl Host {
             News::On => {
                 let c = self.config();
                 self.rate.set_configured(c.bitrate_kbps);
-                phone::call(Do::Video { kbps: self.rate.effective(), fps: c.fps });
+                phone::call(Do::Video { kbps: self.rate.effective(), fps: c.fps, hevc: c.hevc });
                 match self.listen(c.port) {
                     Ok(port) => self.set_sharing(Sharing::On(port)),
                     Err(e) => {
@@ -329,12 +350,13 @@ impl Host {
             News::Touched => {
                 let _ = self.input.send(InputCmd::Host(HostActivity::Button));
             }
-            News::Stream { width, height, bt709, full, head } => {
+            News::Stream { width, height, hevc, bt709, full, head } => {
                 let matrix = if bt709 { ColorMatrix::Bt709 } else { ColorMatrix::Bt601 };
                 let id = self.streams.fetch_add(1, Ordering::Relaxed) + 1;
-                tracing::info!("stream {id}: {width}x{height}, {matrix:?}, full range {full}");
+                let codec = if hevc { Codec::H265 } else { Codec::H264 };
+                tracing::info!("stream {id}: {codec:?} {width}x{height}, {matrix:?}, full range {full}");
                 let color = ColorInfo { matrix, full_range: full };
-                let s = Stream { id, width, height, color, head, seq: AtomicU64::new(0), frames: broadcast::channel(16).0 };
+                let s = Stream { id, codec, width, height, color, head, seq: AtomicU64::new(0), frames: broadcast::channel(16).0 };
                 self.stream.send_replace(Some(Arc::new(s)));
             }
             News::Frame { data, keyframe, age_us } => {
@@ -438,7 +460,7 @@ impl Host {
                 continue;
             }
             tokio::time::sleep(PUMP).await;
-            let want = (self.rate.effective(), self.config.borrow().fps);
+            let want = { let c = self.config.borrow(); (self.rate.effective(), c.fps, c.hevc) };
             let key = asked.is_none_or(|t| t.elapsed() > KEYFRAME_EVERY) && self.force_keyframe.swap(false, Ordering::Relaxed);
             if key {
                 asked = Some(Instant::now());
@@ -448,7 +470,7 @@ impl Host {
                 sent = Some(want);
                 let _ = tokio::task::spawn_blocking(move || {
                     if new {
-                        phone::call(Do::Video { kbps: want.0, fps: want.1 });
+                        phone::call(Do::Video { kbps: want.0, fps: want.1, hevc: want.2 });
                     }
                     if key {
                         phone::call(Do::Keyframe);
@@ -595,7 +617,7 @@ impl Host {
                     let _ = ctl.send(HostMsg::Stream {
                         stream_id: s.id,
                         monitor: 0,
-                        codec: Codec::H264,
+                        codec: s.codec,
                         color: s.color,
                         width: s.width,
                         height: s.height,

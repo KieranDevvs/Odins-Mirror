@@ -41,6 +41,7 @@ final class Phone {
     private static final int FINISH = 22;
     private static final int DOWNLOADS = 23;
     private static final int FILES = 24;
+    private static final int BROWSE = 25;
 
     /** The running app, for calls that need one. */
     static Context app;
@@ -66,7 +67,7 @@ final class Phone {
     static native void picked(int stage, String what);
 
     /** A video stream begins: its size, colours and the bytes every keyframe needs before it. */
-    static native void format(int width, int height, boolean bt709, boolean full, byte[] head);
+    static native void format(int width, int height, boolean hevc, boolean bt709, boolean full, byte[] head);
 
     /** An encoded picture, captured `age` microseconds ago. */
     static native void frame(ByteBuffer data, int offset, int size, boolean key, long age);
@@ -114,7 +115,7 @@ final class Phone {
                 if (sharing != null) sharing.watchers((int) a);
                 break;
             case VIDEO:
-                if (sharing != null) sharing.screen.settings((int) a, (int) b);
+                if (sharing != null) sharing.screen.settings((int) a, (int) b, c != 0);
                 break;
             case KEYFRAME:
                 if (sharing != null) sharing.screen.keyframe();
@@ -162,6 +163,9 @@ final class Phone {
                 return Files.finish(s, a != 0);
             case DOWNLOADS:
                 Files.showDownloads();
+                break;
+            case BROWSE:
+                if (s.startsWith("https://")) app.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(s)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
                 break;
             case FILES:
                 Notices.files(app, s);

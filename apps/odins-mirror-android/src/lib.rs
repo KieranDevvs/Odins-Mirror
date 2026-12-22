@@ -18,6 +18,7 @@ mod share;
 mod touch;
 mod typing;
 mod ui;
+mod updates;
 mod viewer;
 mod watch;
 

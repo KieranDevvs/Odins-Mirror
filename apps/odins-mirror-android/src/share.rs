@@ -296,6 +296,20 @@ impl Share {
             let mut mbps = c.bitrate_kbps / 1000;
             t::slider(ui, &mut mbps, 2..=40, 1.0, w, |v| format!("{v} Mbit/s"));
             c.bitrate_kbps = mbps * 1000;
+            note(ui, "Video format", MUTED);
+            ui.horizontal(|ui| {
+                t::radio_value(ui, &mut c.hevc, false, "H.264");
+                ui.add_space(12.0);
+                t::radio_value(ui, &mut c.hevc, true, "H.265");
+            });
+            note(ui, "H.265 looks better in the same data, but some phones make it more slowly, or not at all: those use H.264.", MUTED);
+
+            t::separator(ui);
+            note(ui, "Your touches come first. Viewers' wait until you've stopped for", MUTED);
+            t::slider(ui, &mut c.cooldown_ms, 100..=3000, 50.0, w, |v| format!("{v} ms"));
+            t::checkbox(ui, &mut c.block_keyboard, "So does what they type");
+
+            t::separator(ui);
             t::checkbox(ui, &mut c.clipboard, "Viewers can copy text and pictures to it");
             if clip::can_save() {
                 ui.add_enabled_ui(c.clipboard, |ui| t::checkbox(ui, &mut c.files, "And files, to save in Downloads"));
@@ -305,6 +319,8 @@ impl Share {
             t::separator(ui);
             t::checkbox(ui, &mut c.sound, "Share sound");
             if c.sound {
+                note(ui, "Sound quality", MUTED);
+                t::slider(ui, &mut c.sound_kbps, 64..=320, 32.0, w, |v| format!("{v} kbit/s"));
                 t::radio_value(ui, &mut c.filter.mode, FilterMode::Exclude, "From every app but those chosen");
                 t::radio_value(ui, &mut c.filter.mode, FilterMode::Include, "Only from those chosen");
                 let n = c.filter.apps.len();

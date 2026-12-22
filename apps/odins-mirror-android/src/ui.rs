@@ -5,15 +5,18 @@ use egui::{Color32, RichText, Ui};
 use om_friends::account::Cmd;
 use om_proto::identity::{FriendList, Machine};
 use om_remote::fleet::{self, describe, Live, Target};
+use om_remote::releases::REPO;
 use om_remote::Error;
 use om_ui::computer::{power_and_displays, About, Picked};
 use om_ui::menu::{self, Item};
 use om_ui::modal::Question;
-use om_ui::{self as t, card, list_item, pill, ListItem, BACK, BAD, GOOD, MUTED, WARN};
+use om_ui::{self as t, card, list_item, pill, ListItem, BACK, BAD, GOOD, MUTED, TEXT, WARN};
 
 use crate::friends::{self, only_an_address, shared_by, SignIn};
 use crate::model::{At, Computer, Model, Pairing, Place};
+use crate::phone::{self, Do};
 use crate::share::{self, Share};
+use crate::updates::State;
 use crate::watch::Watch;
 
 /// What the app needs from the phone it runs on.
@@ -176,6 +179,7 @@ impl App {
             note(ui, n, WARN);
         }
         ui.add_space(6.0);
+        self.update_card(ui);
         self.pairing(ui);
         friends::requests(ui, &friends, &mut acts);
 
@@ -453,7 +457,49 @@ impl App {
             note(ui, "Frames evenly spaced, so an uneven connection doesn't judder. Adds about one frame of delay. Each viewer's menu can differ.", MUTED);
         });
         ui.add_space(4.0);
-        card(ui, "Odin's Mirror", |ui| note(ui, concat!("Version ", env!("CARGO_PKG_VERSION")), MUTED));
+        card(ui, "Odin's Mirror", |ui| {
+            note(ui, concat!("Version ", env!("CARGO_PKG_VERSION")), MUTED);
+            let mut on = !self.model.get().no_update_check;
+            if t::checkbox(ui, &mut on, "Check for updates automatically").changed() {
+                self.model.set_update_check(on);
+            }
+            let (says, color) = match self.model.updates.state() {
+                State::Idle => (String::new(), MUTED),
+                State::Checking => ("Checking...".into(), MUTED),
+                State::Latest => ("There's no newer version for phones.".into(), GOOD),
+                State::Available(r) => (format!("Version {} is available.", r.version), WARN),
+                State::Failed(e) => (e, BAD),
+            };
+            if !says.is_empty() {
+                note(ui, says, color);
+            }
+            if let State::Available(r) = self.model.updates.state() {
+                if wide(ui, "Get it", Some(GOOD)) {
+                    phone::call(Do::Browse(&r.page));
+                }
+            }
+            if ui.add_enabled_ui(self.model.updates.state() != State::Checking, |ui| wide(ui, "Check now", None)).inner {
+                self.model.updates.check_now();
+            }
+            if wide(ui, "Source on GitHub", None) {
+                phone::call(Do::Browse(&format!("https://github.com/{REPO}")));
+            }
+        });
+    }
+
+    fn update_card(&self, ui: &mut Ui) {
+        let Some(r) = self.model.updates.news() else { return };
+        card(ui, "Update available", |ui| {
+            note(ui, format!("Odin's Mirror {} is out. You have {}.", r.version, env!("CARGO_PKG_VERSION")), TEXT);
+            note(ui, "Get the Android app from its page and open it to install. Update your computers too, so they keep working together.", MUTED);
+            if wide(ui, "Get it", Some(GOOD)) {
+                phone::call(Do::Browse(&r.page));
+            }
+            if wide(ui, "Later", None) {
+                self.model.updates.later(&r);
+            }
+        });
+        ui.add_space(4.0);
     }
 }
 
@@ -488,6 +534,10 @@ impl eframe::App for App {
             let back = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack));
             let done = egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| w.show(ui, &self.model, &self.system, covered, back)).inner;
             if done {
+                // Its menu here goes by what it is, also when it doesn't trust this phone.
+                if let (Some(f), phone) = w.what() {
+                    self.model.set_phone(&f, phone);
+                }
                 self.watch = None;
                 (self.system.stay_on)(false);
                 self.model.fleet.refresh();

@@ -559,6 +559,31 @@ pub fn slider<T: egui::emath::Numeric>(
     ui.horizontal(|ui| slider_row(ui, value, range, step, width, fmt)).inner
 }
 
+/// Whether a drag that began on a slider moves it. A finger going up or down
+/// scrolls the page instead, as it does from anywhere else.
+fn slides(ui: &Ui, resp: &Response) -> bool {
+    if !touch() {
+        return true;
+    }
+    let way = resp.id.with("way");
+    if resp.drag_started() {
+        ui.data_mut(|d| d.remove::<bool>(way));
+    }
+    let known = ui.data(|d| d.get_temp::<bool>(way));
+    let across = known.or_else(|| {
+        let gone = ui.input(|i| i.pointer.interact_pos().zip(i.pointer.press_origin())).map_or(egui::Vec2::ZERO, |(now, from)| now - from);
+        (gone.length() > 6.0).then_some(gone.x.abs() > gone.y.abs())
+    });
+    let Some(across) = across else { return false };
+    if !across {
+        // All of it, once it's clear.
+        let gone = if known.is_none() { resp.total_drag_delta().unwrap_or_default() } else { resp.drag_delta() };
+        ui.scroll_with_delta_animation(vec2(0.0, gone.y), egui::style::ScrollAnimation::none());
+    }
+    ui.data_mut(|d| d.insert_temp(way, across));
+    across
+}
+
 fn slider_row<T: egui::emath::Numeric>(
     ui: &mut Ui,
     value: &mut T,
@@ -569,7 +594,7 @@ fn slider_row<T: egui::emath::Numeric>(
 ) -> Response {
     let (lo, hi) = (range.start().to_f64(), range.end().to_f64());
     let (rect, mut resp) = ui.allocate_exact_size(vec2(width, 20.0), Sense::click_and_drag());
-    if let (true, Some(p)) = (resp.dragged() || resp.clicked(), resp.interact_pointer_pos()) {
+    if let (true, Some(p)) = (resp.clicked() || resp.dragged() && slides(ui, &resp), resp.interact_pointer_pos()) {
         let t = ((p.x - rect.left() - 3.0) / (rect.width() - 6.0)).clamp(0.0, 1.0) as f64;
         let mut v = lo + t * (hi - lo);
         if step > 0.0 {

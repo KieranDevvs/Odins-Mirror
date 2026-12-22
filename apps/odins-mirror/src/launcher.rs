@@ -154,7 +154,7 @@ pub enum SessionStatus {
     /// The host is asking its user to allow this connection.
     /// For the host's yes; the code both screens show meanwhile.
     Waiting(String),
-    Connected { host_name: String, fingerprint: String },
+    Connected { host_name: String, fingerprint: String, phone: bool },
     Closed(String),
 }
 
@@ -312,8 +312,9 @@ pub fn parse_status(line: &str) -> Option<SessionStatus> {
         return Some(SessionStatus::Waiting(code.to_string()));
     }
     if let Some(r) = rest.strip_prefix("connected ") {
+        let (kind, r) = r.split_once(' ')?;
         let (fp, host) = r.split_once(' ').unwrap_or((r, ""));
-        return Some(SessionStatus::Connected { host_name: host.to_string(), fingerprint: fp.to_string() });
+        return Some(SessionStatus::Connected { host_name: host.to_string(), fingerprint: fp.to_string(), phone: kind == "phone" });
     }
     rest.strip_prefix("closed ").map(|r| SessionStatus::Closed(r.to_string()))
 }
@@ -339,9 +340,10 @@ mod tests {
     #[test]
     fn status_lines() {
         assert_eq!(
-            parse_status("@status connected AA:BB My PC"),
-            Some(SessionStatus::Connected { host_name: "My PC".into(), fingerprint: "AA:BB".into() })
+            parse_status("@status connected computer AA:BB My PC"),
+            Some(SessionStatus::Connected { host_name: "My PC".into(), fingerprint: "AA:BB".into(), phone: false })
         );
+        assert!(matches!(parse_status("@status connected phone AA:BB Mine"), Some(SessionStatus::Connected { phone: true, .. })));
         assert_eq!(parse_status("@status closed the host declined"), Some(SessionStatus::Closed("the host declined".into())));
         assert_eq!(parse_status("random log line"), None);
         assert_eq!(parse_status("@status waiting ABCD-2345"), Some(SessionStatus::Waiting("ABCD-2345".into())));

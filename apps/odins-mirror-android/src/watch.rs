@@ -248,6 +248,12 @@ fn special(k: Key) -> Option<u16> {
 }
 
 impl Watch {
+    /// Its fingerprint, once known, and whether it's a phone.
+    pub fn what(&self) -> (Option<String>, bool) {
+        let s = self.viewer.state();
+        (s.fingerprint.clone(), s.phone)
+    }
+
     /// Has it just begun or stopped letting us control it?
     pub fn control_changed(&mut self) -> bool {
         let now = self.viewer.state().view_only;

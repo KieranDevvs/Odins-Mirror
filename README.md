@@ -111,8 +111,11 @@ their own capture, input and audio backends, but haven't been run on real machin
     <td align="center" valign="middle"><img src="docs/screenshots/phone-readings.png" width="300" alt="Speed readings over a computer's screen on the phone: frame rate, bitrate, round trip, latency and repairs"><br><sub><b>Android app</b>: the speed readings</sub></td>
   </tr>
   <tr>
-    <td align="center" valign="middle"><img src="docs/screenshots/phone-settings.png" width="300" alt="Settings for sharing a phone: frame rate, picture quality, what viewers can copy to it, sound and which apps, port"><br><sub><b>Android app › Settings</b>: how this phone is shared</sub></td>
-    <td align="center" valign="middle"><img src="docs/screenshots/phone-on-pc.png" alt="A phone's screen in a viewer window on a PC, with the menu open"><br><sub><b>A phone on a PC</b>: the same viewer window</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-settings.png" width="300" alt="Settings for sharing a phone: frame rate, picture quality, video format, when viewers' touches wait, what they can copy to it and sound"><br><sub><b>Android app › Settings</b>: how this phone is shared</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-app.png" width="300" alt="The This app page: the phone's name, viewing settings and updates"><br><sub><b>Android app › Settings › This app</b>: its name, viewing, and updates</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle" colspan="2"><img src="docs/screenshots/phone-on-pc.png" alt="A phone's screen in a viewer window on a PC, with the menu open"><br><sub><b>A phone on a PC</b>: the same viewer window</sub></td>
   </tr>
   <tr>
     <td align="center" valign="middle"><img src="docs/screenshots/controls.png" alt="A computer's right-click menu with Power open, and turning it off"><br><sub><b>A computer's menu</b>: power and displays of one that trusts this PC</sub></td>
@@ -476,6 +479,10 @@ need this version or later. From outside your home network, connect through a fr
 public address with its port forwarded, or a VPN. Some mobile networks block the direct connection that
 friends' devices make; Wi-Fi usually works then.
 
+**Updates.** The app looks for a new release when it starts and every few hours, as the desktop app does, and says so on the list if there's one with an
+Android app in it. **Get it** opens its page: Android has you install it yourself. Settings › This app turns this off,
+or checks now.
+
 The phone's key is in the app's private storage, and left out of backups and phone-to-phone copies: a new phone has
 to be paired itself.
 
@@ -513,7 +520,9 @@ only change a field's text, without arrow keys or shortcuts.
 router to forward its port (UPnP). Hold a finger on This phone's name for its addresses, **Copy invite** and
 **Sharing details**, which says whether friends can see it and how it's reached.
 
-**Settings › Sharing** has the frame rate, picture quality, whether viewers can copy text, pictures and files to it, sound and
+**Settings › Sharing** has the frame rate, picture quality, H.264 or H.265 video (H.265 looks better in the same data, but
+not every phone can make it; those use H.264), how long after your own touches viewers' count again and whether their
+typing waits too, whether viewers can copy text, pictures and files to it, sound, its quality and
 which apps it comes from, the port, and router forwarding.
 
 ### Clipboard
@@ -812,7 +821,7 @@ phone, locking and stopping. It hasn't been on a real phone yet, nor on older ve
 wasn't listened to.
 
 The phone viewer's volume, game mode, smooth video and readings were tried on the emulator; smooth video still needs
-trying over an uneven connection.
+trying over an uneven connection. H.265 from a phone was only tried on the emulator, in a small size, as was falling back to H.264.
 
 Copying to and from phones is new as well: text, pictures, files and folders were tried between an emulator and a PC
 in both directions, and files from one emulator to another, all arriving intact. Pictures in other formats than PNG weren't tried.

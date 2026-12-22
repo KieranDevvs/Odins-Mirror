@@ -12,8 +12,10 @@ pub enum Do<'a> {
     Stop,
     /// How many are watching: the screen is only captured for someone.
     Watchers(usize),
-    Video { kbps: u32, fps: u32 },
+    Video { kbps: u32, fps: u32, hevc: bool },
     Keyframe,
+    /// Open a web page.
+    Browse(&'a str),
     /// `apps`: separated by commas, the `only` ones to hear or the ones not to.
     Sound { on: bool, only: bool, apps: &'a str },
     /// Places on the screen are 0..1.
@@ -84,7 +86,7 @@ pub enum News<'a> {
     /// Someone touched the phone itself.
     Touched,
     /// A video stream begins; `head` goes before every keyframe.
-    Stream { width: u32, height: u32, bt709: bool, full: bool, head: Vec<u8> },
+    Stream { width: u32, height: u32, hevc: bool, bt709: bool, full: bool, head: Vec<u8> },
     /// A picture, captured `age_us` ago.
     Frame { data: &'a [u8], keyframe: bool, age_us: u64 },
     /// 10 ms, 48 kHz stereo.
@@ -123,7 +125,7 @@ impl Do<'_> {
             Do::Start => (1, [0.0; 4], ""),
             Do::Stop => (2, [0.0; 4], ""),
             Do::Watchers(n) => (3, [n as f32, 0.0, 0.0, 0.0], ""),
-            Do::Video { kbps, fps } => (4, [kbps as f32, fps as f32, 0.0, 0.0], ""),
+            Do::Video { kbps, fps, hevc } => (4, [kbps as f32, fps as f32, yes(hevc), 0.0], ""),
             Do::Keyframe => (5, [0.0; 4], ""),
             Do::Sound { on, only, apps } => (6, [yes(on), yes(only), 0.0, 0.0], apps),
             Do::Touch(f, x, y) => (7, [f as i32 as f32, x, y, 0.0], ""),
@@ -143,6 +145,7 @@ impl Do<'_> {
             Do::Discard(s) => (22, [0.0; 4], s),
             Do::ShowDownloads => (23, [0.0; 4], ""),
             Do::Files(s) => (24, [0.0; 4], s),
+            Do::Browse(s) => (25, [0.0; 4], s),
             Do::Apps => (14, [0.0; 4], ""),
             Do::ControlSettings => (15, [0.0; 4], ""),
             Do::AppSettings => (15, [1.0, 0.0, 0.0, 0.0], ""),
@@ -245,13 +248,14 @@ mod android {
         _: JClass<'a>,
         width: jint,
         height: jint,
+        hevc: jboolean,
         bt709: jboolean,
         full: jboolean,
         head: JByteArray<'a>,
     ) {
         env.with_env(|env| -> Result<()> {
             let head = env.convert_byte_array(&head)?;
-            tell(News::Stream { width: width as u32, height: height as u32, bt709, full, head });
+            tell(News::Stream { width: width as u32, height: height as u32, hevc, bt709, full, head });
             Ok(())
         })
         .resolve::<LogErrorAndDefault>()

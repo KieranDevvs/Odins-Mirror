@@ -17,13 +17,9 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context as _, Result};
-use serde::Deserialize;
+use om_remote::releases::{self, agent, CHECK_EVERY};
+pub use om_remote::releases::{current_version, Release, REPO};
 use sha2::{Digest, Sha256};
-
-/// The public repository releases come from.
-pub const REPO: &str = "KieranDevvs/Odins-Mirror";
-/// How often the app looks for a new release.
-const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// The release file for this platform.
 pub fn asset_name() -> Option<&'static str> {
@@ -36,83 +32,20 @@ pub fn asset_name() -> Option<&'static str> {
     }
 }
 
-pub fn current_version() -> semver::Version {
-    semver::Version::parse(om_proto::APP_VERSION).unwrap_or_else(|_| semver::Version::new(0, 0, 0))
-}
-
 /// Only the installed copy updates itself (`ODINS_MIRROR_UPDATES=1` forces it, for testing).
 pub fn applies_here() -> bool {
     crate::setup::is_installed_copy() || std::env::var("ODINS_MIRROR_UPDATES").ok().as_deref() == Some("1")
 }
 
-#[derive(Clone, Debug)]
-pub struct Release {
-    pub version: semver::Version,
-    /// The release's page on GitHub ("what's new").
-    pub page: String,
-    asset_url: String,
-    sha_url: String,
-    pub size: u64,
-}
-
-#[derive(Deserialize)]
-struct GhRelease {
-    tag_name: String,
-    html_url: String,
-    #[serde(default)]
-    draft: bool,
-    #[serde(default)]
-    prerelease: bool,
-    assets: Vec<GhAsset>,
-}
-
-#[derive(Deserialize)]
-struct GhAsset {
-    name: String,
-    browser_download_url: String,
-    size: u64,
-}
-
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(30))
-        .user_agent(&format!("odins-mirror-updater/{}", om_proto::APP_VERSION))
-        .build()
-}
-
 /// The latest release, if it's newer than this one and has a file for this platform.
 pub fn check() -> Result<Option<Release>> {
-    // ODINS_MIRROR_RELEASES_URL: a stand-in for GitHub's "latest release" (testing).
-    let url = std::env::var("ODINS_MIRROR_RELEASES_URL").unwrap_or_else(|_| format!("https://api.github.com/repos/{REPO}/releases/latest"));
-    let resp = match agent().get(&url).set("Accept", "application/vnd.github+json").call() {
-        Ok(r) => r,
-        // No releases yet.
-        Err(ureq::Error::Status(404, _)) => return Ok(None),
-        Err(e) => return Err(anyhow!("{e}")).context("ask GitHub for the latest release"),
-    };
-    let rel: GhRelease = serde_json::from_reader(resp.into_reader()).context("read the release")?;
-    if rel.draft || rel.prerelease {
-        return Ok(None);
-    }
-    let version = semver::Version::parse(rel.tag_name.trim_start_matches('v')).with_context(|| format!("release tag '{}'", rel.tag_name))?;
-    if version <= current_version() {
-        return Ok(None);
-    }
     let Some(name) = asset_name() else { return Ok(None) };
-    let file = rel.assets.iter().find(|a| a.name == name);
-    let sha = rel.assets.iter().find(|a| a.name == format!("{name}.sha256"));
-    let (Some(file), Some(sha)) = (file, sha) else {
-        tracing::info!("release {version} has no {name} (or its checksum) yet");
+    let rel = releases::newer(name)?;
+    if rel.as_ref().is_some_and(|r| r.sha_url.is_none()) {
+        tracing::info!("the new release has no checksum for {name} yet");
         return Ok(None);
-    };
-    Ok(Some(Release {
-        version,
-        page: rel.html_url,
-        asset_url: file.browser_download_url.clone(),
-        sha_url: sha.browser_download_url.clone(),
-        size: file.size,
-    }))
+    }
+    Ok(rel)
 }
 
 /// Download the release next to the running program and check it.
@@ -120,7 +53,8 @@ pub fn check() -> Result<Option<Release>> {
 fn download(rel: &Release, progress: &AtomicU32) -> Result<PathBuf> {
     let me = std::env::current_exe()?;
     let expected = {
-        let text = agent().get(&rel.sha_url).call().map_err(|e| anyhow!("{e}")).context("download the checksum")?.into_string()?;
+        let url = rel.sha_url.as_ref().context("the release has no checksum")?;
+        let text = agent().get(url).call().map_err(|e| anyhow!("{e}")).context("download the checksum")?.into_string()?;
         let hex = text.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
         if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             bail!("the release's checksum file is malformed");

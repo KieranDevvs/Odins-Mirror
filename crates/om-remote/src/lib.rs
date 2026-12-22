@@ -9,6 +9,7 @@ pub mod fleet;
 pub mod remember;
 pub mod media;
 pub mod pointer;
+pub mod releases;
 pub mod view;
 
 use std::net::{Ipv4Addr, SocketAddr};

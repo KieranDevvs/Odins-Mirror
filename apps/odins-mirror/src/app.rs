@@ -499,10 +499,15 @@ impl App {
     fn poll_sessions(&mut self) {
         let mut changed = false;
         for s in self.sessions.iter().filter(|s| !s.is_friend()) {
-            if let SessionStatus::Connected { host_name, fingerprint } = s.status() {
+            if let SessionStatus::Connected { host_name, fingerprint, phone } = s.status() {
                 let known = self.client.find(&s.address);
                 if known.is_none_or(|r| r.host_name != host_name || r.fingerprint.is_none()) {
                     self.client.remember(&s.address, &host_name, &fingerprint);
+                    changed = true;
+                }
+                // Its menu goes by this, also when it doesn't trust this PC.
+                if let Some(r) = self.client.recent.iter_mut().find(|r| r.fingerprint.as_ref() == Some(&fingerprint) && r.phone != phone) {
+                    r.phone = phone;
                     changed = true;
                 }
             }
