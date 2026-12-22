@@ -31,7 +31,7 @@ pub enum Event {
     Connected { host_name: String, kind: HostKind, fingerprint: String },
     Monitors(Vec<MonitorDesc>),
     /// A new video stream; frames of others are stale.
-    Stream { stream_id: u32, monitor: u32, codec: Codec, color: ColorInfo, width: u32, height: u32 },
+    Stream { stream_id: u32, monitor: u32, codec: Codec, color: ColorInfo, width: u32, height: u32, fps: u32 },
     Frame(Frame),
     /// The host sends sound (or doesn't).
     Audio(bool),
@@ -41,6 +41,8 @@ pub enum Event {
     Locked(bool),
     Allowed { keyboard: bool, mouse: bool },
     /// `view_only`: a phone that can't be controlled until its user turns that on.
+    /// How our mouse is arriving there.
+    Mouse { delay_us: u32, stalls: u32, worst_stall_ms: u32 },
     Access { system_keys: bool, ctrl_alt_del: bool, view_only: bool },
     CursorShape(CursorShape),
     /// Which way copies go, from this side's view: the host's choice.
@@ -202,14 +204,15 @@ async fn session(
     loop {
         match crate::next(&conn, &mut recv).await? {
             HostMsg::Monitors { list } => on(Event::Monitors(list)),
-            HostMsg::Stream { stream_id, monitor, codec, color, width, height, .. } => {
-                on(Event::Stream { stream_id, monitor, codec, color, width, height });
+            HostMsg::Stream { stream_id, monitor, codec, color, width, height, fps } => {
+                on(Event::Stream { stream_id, monitor, codec, color, width, height, fps });
                 // The first keyframe may have raced ahead of this message.
                 c.send(ClientMsg::RequestKeyframe);
             }
             HostMsg::Audio { enabled } => on(Event::Audio(enabled)),
             HostMsg::InputLock { locked } => on(Event::Locked(locked)),
             HostMsg::InputAccess { keyboard, mouse } => on(Event::Allowed { keyboard, mouse }),
+            HostMsg::InputStats { delay_us, stalls, worst_stall_ms } => on(Event::Mouse { delay_us, stalls, worst_stall_ms }),
             HostMsg::Access { system_keys, ctrl_alt_del, view_only } => on(Event::Access { system_keys, ctrl_alt_del, view_only }),
             HostMsg::CursorShape(s) => on(Event::CursorShape(s)),
             HostMsg::Cursor { visible, shape, x, y } => on(Event::Cursor { visible, shape, x, y }),

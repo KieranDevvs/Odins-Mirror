@@ -1,12 +1,17 @@
 //! Decoded pictures and drawing them.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use egui::Rect;
 use om_proto::ColorMatrix;
+use om_remote::media::{HostClock, Pacer};
 
 /// NV12: full-resolution luma, then half-resolution interleaved Cb and Cr.
 pub struct Picture {
+    /// When the host captured it, on its clock.
+    pub capture_us: u64,
     pub width: u32,
     pub height: u32,
     pub y: Vec<u8>,
@@ -17,47 +22,97 @@ pub struct Picture {
     pub full_range: bool,
 }
 
-/// The newest decoded picture on its way to the screen. Older ones are
-/// skipped, and their memory is used again.
+/// Decoded pictures on their way to the screen: the newest, or while they're
+/// evenly spaced a couple more. Older ones are skipped, and their memory is
+/// used again.
 #[derive(Default)]
-pub struct Slot(Mutex<Waiting>);
+pub struct Slot {
+    waiting: Mutex<Waiting>,
+    /// The host's, to know how old a picture is.
+    clock: Arc<HostClock>,
+}
+
+/// Pictures kept while they're evenly spaced: the one due next, and one in hand.
+const PACED: usize = 3;
 
 #[derive(Default)]
 struct Waiting {
-    newest: Option<Picture>,
+    ready: VecDeque<Picture>,
+    /// Smooth video: the time from one to the next.
+    spacing: Option<Duration>,
+    pacer: Pacer,
     spare: Vec<(Vec<u8>, Vec<u8>)>,
     count: u64,
     drawn: u64,
+    /// Capture to display: how long in all, and for how many.
+    ages: (u64, u64),
     /// The decoder in use, or the last thing that went wrong.
     note: String,
 }
 
 impl Slot {
-    pub fn put(&self, p: Picture) {
-        let mut w = self.0.lock().unwrap();
-        w.count += 1;
-        if let Some(old) = w.newest.replace(p) {
-            w.recycle(old);
+    pub fn new(clock: Arc<HostClock>) -> Self {
+        Self { clock, ..Default::default() }
+    }
+
+    /// Show pictures evenly, this far apart; `None`: each as soon as it's there.
+    pub fn space(&self, by: Option<Duration>) {
+        let mut w = self.waiting.lock().unwrap();
+        if w.spacing != by {
+            (w.spacing, w.pacer) = (by, Pacer::default());
         }
     }
 
+    /// How long until the next one that's waiting is due.
+    pub fn wait(&self) -> Option<Duration> {
+        let w = self.waiting.lock().unwrap();
+        w.spacing.filter(|_| !w.ready.is_empty())?;
+        Some(w.pacer.next.map_or(Duration::ZERO, |t| t.saturating_duration_since(Instant::now())))
+    }
+
+    /// How old pictures were when they were drawn, since the last call.
+    pub fn latency_ms(&self) -> Option<f32> {
+        let (sum, n) = std::mem::take(&mut self.waiting.lock().unwrap().ages);
+        (n > 0).then(|| sum as f32 / n as f32 / 1000.0)
+    }
+
+    pub fn put(&self, p: Picture) {
+        let mut w = self.waiting.lock().unwrap();
+        w.count += 1;
+        w.ready.push_back(p);
+        let keep = if w.spacing.is_some() { PACED } else { 1 };
+        while w.ready.len() > keep {
+            let old = w.ready.pop_front();
+            old.into_iter().for_each(|p| w.recycle(p));
+        }
+    }
+
+    /// The one to draw now, if it's a new one.
     pub fn take(&self) -> Option<Picture> {
-        self.0.lock().unwrap().newest.take()
+        let w = &mut *self.waiting.lock().unwrap();
+        if w.spacing.is_some_and(|by| !w.pacer.due(Instant::now(), w.ready.len(), by)) {
+            return None;
+        }
+        let p = w.ready.pop_front()?;
+        if let Some(age) = self.clock.now_us().map(|now| now.saturating_sub(p.capture_us)).filter(|a| *a < 5_000_000) {
+            w.ages = (w.ages.0 + age, w.ages.1 + 1);
+        }
+        Some(p)
     }
 
     /// Empty buffers to fill (with their memory, if some came back).
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn buffers(&self) -> (Vec<u8>, Vec<u8>) {
-        self.0.lock().unwrap().spare.pop().unwrap_or_default()
+        self.waiting.lock().unwrap().spare.pop().unwrap_or_default()
     }
 
     pub fn give_back(&self, p: Picture) {
-        self.0.lock().unwrap().recycle(p);
+        self.waiting.lock().unwrap().recycle(p);
     }
 
     /// Remember what's going on, for when someone asks why there's no picture.
     pub fn note(&self, note: String) {
-        let mut w = self.0.lock().unwrap();
+        let mut w = self.waiting.lock().unwrap();
         if w.note != note {
             tracing::info!("{note}");
             w.note = note;
@@ -65,28 +120,28 @@ impl Slot {
     }
 
     pub fn drew(&self) {
-        self.0.lock().unwrap().drawn += 1;
+        self.waiting.lock().unwrap().drawn += 1;
     }
 
     pub fn showing(&self) -> bool {
-        self.0.lock().unwrap().drawn > 0
+        self.waiting.lock().unwrap().drawn > 0
     }
 
     /// How it's going, in a few words.
     pub fn report(&self) -> String {
-        let w = self.0.lock().unwrap();
+        let w = self.waiting.lock().unwrap();
         format!("{} decoded, {} drawn. {}", w.count, w.drawn, w.note)
     }
 
     /// Pictures decoded so far.
     pub fn count(&self) -> u64 {
-        self.0.lock().unwrap().count
+        self.waiting.lock().unwrap().count
     }
 }
 
 impl Waiting {
     fn recycle(&mut self, mut p: Picture) {
-        if self.spare.len() < 3 {
+        if self.spare.len() < PACED {
             p.y.clear();
             p.uv.clear();
             self.spare.push((p.y, p.uv));
@@ -318,8 +373,27 @@ mod plain {
         use super::*;
 
         #[test]
+        fn smooth_video_keeps_one_in_hand() {
+            let p = |n| Picture { capture_us: n, width: 0, height: 0, y: vec![], y_stride: 0, uv: vec![], uv_stride: 0, matrix: ColorMatrix::Bt709, full_range: false };
+            let next = |s: &Slot| s.take().map(|p| p.capture_us);
+            let s = Slot::default();
+            (1..=3).for_each(|n| s.put(p(n)));
+            assert_eq!((next(&s), next(&s), s.wait()), (Some(3), None, None));
+
+            s.space(Some(Duration::from_secs(5)));
+            (4..=5).for_each(|n| s.put(p(n)));
+            assert_eq!((next(&s), next(&s)), (Some(4), None));
+            assert!(s.wait().is_some_and(|w| w > Duration::from_secs(4)));
+            // More than it keeps: the oldest go.
+            (6..=9).for_each(|n| s.put(p(n)));
+            s.space(None);
+            assert_eq!(next(&s), Some(7));
+        }
+
+        #[test]
         fn colours() {
             let p = |y, cb, cr, matrix| Picture {
+                capture_us: 0,
                 width: 2,
                 height: 2,
                 y: vec![y; 4],

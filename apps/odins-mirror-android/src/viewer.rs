@@ -1,8 +1,8 @@
 //! One open connection to a computer's screen: what it has told us, and the
 //! threads that decode its video and play its sound.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,7 @@ use om_clip::transfers::Transfers;
 use om_clip::Policy;
 use om_net::Identity;
 use om_proto::{ClientMsg, CursorShape, HostKind, InputEvent, MonitorDesc, PhoneButton};
-use om_remote::media::Frame;
+use om_remote::media::{Frame, Hitches};
 use om_remote::remember::Memory;
 use om_remote::fleet::Target;
 use om_remote::view::{self, Controls, Event, To};
@@ -62,6 +62,10 @@ pub struct State {
     pub monitors: Vec<MonitorDesc>,
     /// The monitor being shown and the video's size.
     pub stream: Option<(u32, u32, u32)>,
+    /// Its frames in a second.
+    pub fps: u32,
+    /// Our mouse's way there: the delay in microseconds, hold-ups, and the worst in ms.
+    pub mouse: Option<(u32, u32, u32)>,
     pub sound: bool,
     pub locked: bool,
     /// What the computer lets us use: (keyboard, mouse).
@@ -79,7 +83,40 @@ pub struct State {
     pub problem: Option<String>,
 }
 
+/// How the video is arriving.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Readings {
+    pub fps: f32,
+    pub mbps: f32,
+    /// From the screen there to the screen here.
+    pub latency_ms: Option<f32>,
+    /// Frames held up on the way, and rebuilt from repair data, lately.
+    pub hitches: u64,
+    pub repaired: u64,
+}
+
+/// What has arrived since the start.
+#[derive(Default)]
+struct Arrived {
+    frames: AtomicUsize,
+    bytes: AtomicU64,
+    hitches: AtomicU64,
+    repaired: AtomicU64,
+}
+
+/// Works out the readings, once a second.
+struct Meter {
+    since: Instant,
+    /// Pictures and bytes there were then.
+    before: (u64, u64),
+    /// Hitches and repairs there were in each of the last seconds.
+    lately: VecDeque<(u64, u64)>,
+    now: Readings,
+}
+
 pub struct Viewer {
+    /// Smooth video, unless this computer was set otherwise.
+    pub smooth: bool,
     place: Place,
     /// How this computer was left last time (once it's known which it is).
     memory: Arc<Mutex<Memory>>,
@@ -88,7 +125,8 @@ pub struct Viewer {
     pub slot: Arc<Slot>,
     /// Files copied there, to save here.
     pub transfers: Arc<Transfers>,
-    received: Arc<AtomicUsize>,
+    arrived: Arc<Arrived>,
+    meter: Mutex<Meter>,
     audio: Arc<Mutex<Option<PlayerControls>>>,
     drawn: Arc<Mutex<Instant>>,
     task: tokio::task::JoinHandle<()>,
@@ -114,7 +152,7 @@ impl Viewer {
     ) -> Self {
         let (controls, outbox) = Controls::new();
         let state: Arc<Mutex<State>> = Arc::default();
-        let slot: Arc<Slot> = Arc::default();
+        let slot = Arc::new(Slot::new(controls.clock.clone()));
         let audio: Arc<Mutex<Option<PlayerControls>>> = Arc::default();
         let drawn = Arc::new(Mutex::new(Instant::now()));
         let transfers = {
@@ -128,16 +166,21 @@ impl Viewer {
         // Once it's connected: the player, and the screen that was on last time.
         let sound: OnceLock<mpsc::Sender<Vec<u8>>> = OnceLock::new();
         let screen = Mutex::new(None);
-        let received = Arc::new(AtomicUsize::new(0));
+        let arrived: Arc<Arrived> = Arc::default();
+        let held_up = Mutex::new(Hitches::default());
         let on = {
-            let (state, ctx, received, controls) = (state.clone(), ctx.clone(), received.clone(), controls.clone());
+            let (state, ctx, arrived, controls) = (state.clone(), ctx.clone(), arrived.clone(), controls.clone());
             let (memory, audio, transfers, title) = (memory.clone(), audio.clone(), transfers.clone(), place.title.clone());
             move |e: Event| {
                 // The busy ones first, without waiting on the screen's lock.
                 let e = match e {
                     Event::Frame(f) => {
                         queued.fetch_add(1, Ordering::Relaxed);
-                        received.fetch_add(1, Ordering::Relaxed);
+                        arrived.frames.fetch_add(1, Ordering::Relaxed);
+                        arrived.bytes.fetch_add(f.data.len() as u64, Ordering::Relaxed);
+                        arrived.repaired.fetch_add(f.repaired as u64, Ordering::Relaxed);
+                        let late = held_up.lock().unwrap().held_up(f.capture_us, Instant::now());
+                        arrived.hitches.fetch_add(late as u64, Ordering::Relaxed);
                         let _ = jobs.send(Job::Frame(f));
                         return;
                     }
@@ -170,9 +213,10 @@ impl Viewer {
                 match e {
                     Event::Frame(_) | Event::Sound(_) | Event::Copied(..) => {}
                     Event::Clipboard(p) => s.clipboard = p,
-                    Event::Stream { stream_id, monitor, codec, color, width, height } => {
+                    Event::Stream { stream_id, monitor, codec, color, width, height, fps } => {
                         tracing::info!("stream {stream_id}: monitor {monitor}, {width}x{height}, {codec:?}, {color:?}");
                         s.stream = Some((monitor, width, height));
+                        s.fps = fps;
                         if let Some(index) = screen.lock().unwrap().take().filter(|i| *i != monitor) {
                             controls.send(ClientMsg::SelectMonitor { index });
                         }
@@ -189,6 +233,7 @@ impl Viewer {
                     Event::Monitors(m) => s.monitors = m,
                     Event::Audio(on) => s.sound = on,
                     Event::Locked(l) => s.locked = l,
+                    Event::Mouse { delay_us, stalls, worst_stall_ms } => s.mouse = Some((delay_us, stalls, worst_stall_ms)),
                     Event::Allowed { keyboard, mouse } => s.allowed = Some((keyboard, mouse)),
                     Event::Access { system_keys, ctrl_alt_del, view_only } => {
                         (s.system_keys, s.ctrl_alt_del, s.view_only) = (system_keys, ctrl_alt_del, view_only);
@@ -230,7 +275,8 @@ impl Viewer {
                 ctx.request_repaint();
             })
         };
-        Self { place, memory, state, controls, slot, transfers, received, audio, drawn, task, rt: rt.handle().clone() }
+        let meter = Mutex::new(Meter { since: Instant::now(), before: (0, 0), lately: VecDeque::new(), now: Readings::default() });
+        Self { smooth: false, place, memory, state, controls, slot, transfers, arrived, meter, audio, drawn, task, rt: rt.handle().clone() }
     }
 
     pub fn state(&self) -> MutexGuard<'_, State> {
@@ -304,18 +350,57 @@ impl Viewer {
 
     /// How the video is doing, for when there's no picture.
     pub fn report(&self) -> String {
-        format!("{} frames received, {}", self.received.load(Ordering::Relaxed), self.slot.report())
+        format!("{} frames received, {}", self.arrived.frames.load(Ordering::Relaxed), self.slot.report())
     }
 
     pub fn round_trip_ms(&self) -> Option<u64> {
         Some(self.controls.clock.rtt_us()).filter(|r| *r > 0).map(|r| r.div_ceil(1000))
     }
 
-    /// Call every time it's drawn: the player only starts with the first sound.
-    pub fn set_muted(&self, muted: bool) {
-        if let Some(a) = self.audio.lock().unwrap().as_ref() {
-            a.set_muted(muted);
+    /// Call at least once a second while they show.
+    pub fn readings(&self) -> Readings {
+        let mut m = self.meter.lock().unwrap();
+        let secs = m.since.elapsed().as_secs_f32();
+        if secs >= 1.0 {
+            let load = |n: &AtomicU64| n.load(Ordering::Relaxed);
+            let (pictures, bytes) = (self.slot.count(), load(&self.arrived.bytes));
+            let bad = (load(&self.arrived.hitches), load(&self.arrived.repaired));
+            m.lately.push_back(bad);
+            if m.lately.len() > 6 {
+                m.lately.pop_front();
+            }
+            let first = m.lately.front().copied().unwrap_or(bad);
+            m.now = Readings {
+                fps: (pictures - m.before.0) as f32 / secs,
+                mbps: (bytes - m.before.1) as f32 * 8.0 / 1e6 / secs,
+                latency_ms: self.slot.latency_ms(),
+                hitches: bad.0 - first.0,
+                repaired: bad.1 - first.1,
+            };
+            (m.since, m.before) = (Instant::now(), (pictures, bytes));
         }
+        m.now
+    }
+
+    /// Whether frames are evenly spaced.
+    pub fn smooth(&self) -> bool {
+        self.memory().get().smooth_video.unwrap_or(self.smooth)
+    }
+
+    /// Call every time it's drawn, for what's been changed: the player only
+    /// starts with the first sound.
+    pub fn apply(&self) {
+        let fps = self.state().fps.clamp(1, 240);
+        self.slot.space(self.smooth().then(|| Duration::from_secs(1) / fps));
+        let m = self.memory();
+        if let Some(a) = self.audio.lock().unwrap().as_ref() {
+            a.set_muted(m.get().muted);
+            a.set_volume(m.get().volume());
+        }
+    }
+
+    pub fn sound_buffered_ms(&self) -> Option<f32> {
+        self.audio.lock().unwrap().as_ref().map(PlayerControls::buffered_ms)
     }
 }
 

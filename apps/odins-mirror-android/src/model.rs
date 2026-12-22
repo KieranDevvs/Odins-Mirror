@@ -78,6 +78,9 @@ struct Saved {
     /// Don't remember how each computer's viewer was left.
     #[serde(default)]
     no_remember: bool,
+    /// Evenly spaced frames, unless a computer is set otherwise.
+    #[serde(default)]
+    smooth_video: bool,
     /// Identity server sign-in, if any.
     account: Option<SavedAccount>,
     #[serde(default)]
@@ -113,6 +116,7 @@ pub struct Shared {
     pub device_name: String,
     pub button: Option<[f32; 2]>,
     pub no_remember: bool,
+    pub smooth_video: bool,
     pub signed_in: Option<SavedAccount>,
     /// Bumped to make an abandoned pairing attempt's news irrelevant.
     attempt: u64,
@@ -134,7 +138,7 @@ pub struct Model {
 }
 
 fn save(s: &Shared, path: &Path) {
-    let saved = Saved { device_name: Some(s.device_name.clone()), button: s.button, no_remember: s.no_remember, account: s.signed_in.clone(), computer: s.computers.clone() };
+    let saved = Saved { device_name: Some(s.device_name.clone()), button: s.button, no_remember: s.no_remember, smooth_video: s.smooth_video, account: s.signed_in.clone(), computer: s.computers.clone() };
     if let Err(e) = saved.save(path) {
         eprintln!("save {}: {e:#}", path.display());
     }
@@ -149,6 +153,7 @@ impl Model {
             computers: saved.computer,
             button: saved.button,
             no_remember: saved.no_remember,
+            smooth_video: saved.smooth_video,
             device_name: saved.device_name.unwrap_or(default_name),
             signed_in: saved.account,
             ..Default::default()
@@ -199,6 +204,12 @@ impl Model {
     pub fn set_remember(&self, on: bool) {
         let mut s = self.get();
         s.no_remember = !on;
+        save(&s, &self.path);
+    }
+
+    pub fn set_smooth_video(&self, on: bool) {
+        let mut s = self.get();
+        s.smooth_video = on;
         save(&s, &self.path);
     }
 
@@ -279,9 +290,9 @@ impl Model {
 
     /// Show its screen and control it.
     pub fn watch(&self, place: Place) -> crate::viewer::Viewer {
-        let (name, remember, account) = {
+        let (name, remember, smooth, account) = {
             let s = self.get();
-            (s.device_name.clone(), !s.no_remember, s.signed_in.clone().unwrap_or_default())
+            (s.device_name.clone(), !s.no_remember, s.smooth_video, s.signed_in.clone().unwrap_or_default())
         };
         let to = match &place.at {
             At::Address { address, fingerprint } => To::Address { address: address.clone(), pin: fingerprint.clone() },
@@ -310,7 +321,9 @@ impl Model {
             save(&s, &path);
             Memory::open(&dir, fingerprint, remember)
         };
-        crate::viewer::Viewer::open(&self.rt, self.id.clone(), place, to, name, learn, self.ctx.clone())
+        let mut v = crate::viewer::Viewer::open(&self.rt, self.id.clone(), place, to, name, learn, self.ctx.clone());
+        v.smooth = smooth;
+        v
     }
 
     /// Take a computer off this phone's list. (The computer still trusts the

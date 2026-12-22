@@ -101,9 +101,9 @@ mod hardware {
             slot.note(format!("{route:?} decoder"));
             let done = {
                 let slot = slot.clone();
-                move |p: Result<Picture>| match p {
+                move |p: Result<Picture>, capture_us: u64| match p {
                     Ok(p) => {
-                        slot.put(p);
+                        slot.put(Picture { capture_us, ..p });
                         shown();
                     }
                     Err(e) => slot.note(format!("a decoded picture couldn't be read: {e:#}")),
@@ -115,7 +115,11 @@ mod hardware {
                 let (slot, done) = (slot.clone(), done.clone());
                 reader.set_image_listener(Box::new(move |r| match r.acquire_latest_image() {
                     // Skips to the newest if several are waiting.
-                    Ok(AcquireResult::Image(image)) => done(from_image(&image, f.color, &slot)),
+                    Ok(AcquireResult::Image(image)) => {
+                        // It's passed along with each picture, here in nanoseconds.
+                        let captured = image.timestamp().map_or(0, |t| t.max(0) as u64 / 1000);
+                        done(from_image(&image, f.color, &slot), captured)
+                    }
                     Ok(_) => {}
                     Err(e) => slot.note(format!("no picture from the reader: {e}")),
                 }))?;
@@ -183,7 +187,7 @@ mod hardware {
 
     /// Send each decoded picture on (to the reader, if there is one) as soon as
     /// it's ready.
-    fn collect(s: &Shared, f: Format, route: Route, slot: &Slot, done: &dyn Fn(Result<Picture>)) {
+    fn collect(s: &Shared, f: Format, route: Route, slot: &Slot, done: &dyn Fn(Result<Picture>, u64)) {
         let surface = route == Route::Surface;
         let mut layout = None;
         while !s.stop.load(Ordering::Relaxed) {
@@ -195,7 +199,8 @@ mod hardware {
                         let layout = layout.get_or_insert_with(|| Layout::of(&s.codec.output_format(), f));
                         let data = b.buffer();
                         let data = data.get(from..from + size).unwrap_or(data);
-                        done(layout.planes(data).and_then(|p| copy(p, (0, 0), (f.width as usize, f.height as usize), f.color, slot)));
+                        let p = layout.planes(data).and_then(|p| copy(p, (0, 0), (f.width as usize, f.height as usize), f.color, slot));
+                        done(p, b.info().presentation_time_us().max(0) as u64);
                     }
                     if let Err(e) = s.codec.release_output_buffer(b, surface) {
                         tracing::warn!("releasing a picture: {e}");
@@ -305,6 +310,7 @@ mod hardware {
             }
         }
         Ok(Picture {
+            capture_us: 0,
             width: w as u32,
             height: h as u32,
             y,
@@ -334,9 +340,10 @@ mod software {
             Ok(Self { dec: om_video::open_decoder(f.codec)?, color: f.color, slot, shown })
         }
 
-        pub fn decode(&mut self, data: &[u8], _capture_us: u64) -> Result<()> {
+        pub fn decode(&mut self, data: &[u8], capture_us: u64) -> Result<()> {
             if let Some(f) = self.dec.decode(data)? {
                 self.slot.put(Picture {
+                    capture_us,
                     width: f.width,
                     height: f.height,
                     y: f.y,

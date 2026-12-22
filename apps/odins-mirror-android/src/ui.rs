@@ -445,7 +445,12 @@ impl App {
             if t::checkbox(ui, &mut on, "Remember how I leave each one").changed() {
                 self.model.set_remember(on);
             }
-            note(ui, "Sound, which screen and the speed readings are the same next time you open it.", MUTED);
+            note(ui, "Sound, volume, which screen, smooth video and the speed readings are the same next time you open it.", MUTED);
+            let mut on = self.model.get().smooth_video;
+            if t::checkbox(ui, &mut on, "Smooth video").changed() {
+                self.model.set_smooth_video(on);
+            }
+            note(ui, "Frames evenly spaced, so an uneven connection doesn't judder. Adds about one frame of delay. Each viewer's menu can differ.", MUTED);
         });
         ui.add_space(4.0);
         card(ui, "Odin's Mirror", |ui| note(ui, concat!("Version ", env!("CARGO_PKG_VERSION")), MUTED));

@@ -138,6 +138,8 @@ pub struct Watch {
     files_h: f32,
     /// Force programs to close (while the menu asking about it is open).
     force: bool,
+    /// Move the mouse itself, whatever the pointer there is doing.
+    game: bool,
     open_menu: bool,
     /// Waiting for Yes or No.
     asking: Option<(Question, Ask)>,
@@ -267,6 +269,7 @@ impl Watch {
             panel_h: t::TOUCH_H * 3.0,
             files_h: 0.0,
             force: false,
+            game: false,
             open_menu: false,
             asking: None,
             button: button.map_or(vec2(1.0, 0.75), |[x, y]| vec2(x, y)),
@@ -360,7 +363,7 @@ impl Watch {
         let ctx = ui.ctx().clone();
         self.viewer.drawing();
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
-        self.viewer.set_muted(self.viewer.memory().get().muted);
+        self.viewer.apply();
         let phase = self.viewer.state().phase.clone();
         if phase == Phase::Away {
             // Back from the background: pick up where it was.
@@ -854,17 +857,41 @@ impl Watch {
         if m.item(Item::new("Send files").enabled(takes_files && matches!(clip::sending(), Sending::No | Sending::Offered(..) | Sending::Failed(..)))) {
             clip::send();
         }
-        if m.item(Item::new("Whole screen").enabled(self.zoom != 1.0)) {
-            (self.zoom, self.centre) = (1.0, Vec2::splat(0.5));
-        }
         if sound {
             let mut on = !self.viewer.memory().get().muted;
             m.check("Sound", &mut on);
             self.viewer.memory().set(|k| k.muted = !on);
+            if on {
+                let mut v = self.viewer.memory().get().volume() * 100.0;
+                let changed = m.custom(200.0, |ui| {
+                    let w = ui.available_width() - 60.0;
+                    t::slider(ui, &mut v, 0.0..=150.0, 5.0, w, |v| format!("{v:.0}%")).changed()
+                });
+                if changed == Some(true) {
+                    self.viewer.memory().set(|k| k.volume = Some(v / 100.0).filter(|v| (v - 1.0).abs() > 0.001));
+                }
+            }
         }
-        let mut on = self.viewer.memory().get().readings;
-        m.check("Speed readings", &mut on);
-        self.viewer.memory().set(|k| k.readings = on);
+        if !phone && !view_only {
+            m.check("Game mode", &mut self.game);
+            if self.game {
+                m.note("Fingers turn the view instead of moving a pointer. It comes on by itself when a game hides the pointer.", MUTED);
+            }
+        }
+        m.submenu("Picture", |m| {
+            if m.item(Item::new("Whole screen").enabled(self.zoom != 1.0)) {
+                (self.zoom, self.centre) = (1.0, Vec2::splat(0.5));
+            }
+            let mut on = self.viewer.memory().get().readings;
+            m.check("Speed readings", &mut on);
+            self.viewer.memory().set(|k| k.readings = on);
+            let mut on = self.viewer.smooth();
+            if m.check("Smooth video", &mut on) {
+                let usual = self.viewer.smooth;
+                self.viewer.memory().set(|k| k.smooth_video = Some(on).filter(|on| *on != usual));
+            }
+            m.note("Frames evenly spaced, so an uneven connection doesn't judder. Adds about one frame of delay.", MUTED);
+        });
         self.viewer.memory().save();
         m.separator();
         if live.is_some() {
@@ -913,7 +940,7 @@ impl Watch {
         // The host says where its pointer is; while we move it, we know sooner.
         if let Some(p) = pointer.filter(|p| p.visible) {
             let here = (0.0..=1.0).contains(&p.x) && (0.0..=1.0).contains(&p.y);
-            if here && !self.fingers.any() && now - self.moved > SETTLE {
+            if here && (self.game || !self.fingers.any() && now - self.moved > SETTLE) {
                 let at = vec2(p.x, p.y);
                 if at != self.at {
                     self.at = at;
@@ -921,7 +948,7 @@ impl Watch {
                 }
             }
         }
-        let game = pointer.is_some_and(|p| !p.visible);
+        let game = !phone && (self.game || pointer.is_some_and(|p| !p.visible));
 
         for act in self.read_fingers(ui, area, now) {
             let size = base * self.zoom;
@@ -968,12 +995,18 @@ impl Watch {
         let shown = r.intersect(area);
         let part = Rect::from_min_max(((shown.min - r.min) / size).to_pos2(), ((shown.max - r.min) / size).to_pos2());
         self.screen.draw(ui, &self.viewer.slot, shown, part);
-        if self.viewer.memory().get().readings || !self.viewer.slot.showing() {
+        if let Some(wait) = self.viewer.slot.wait() {
+            ui.ctx().request_repaint_after(wait);
+        }
+        if !self.viewer.slot.showing() {
             ui.scope_builder(UiBuilder::new().max_rect(area.shrink(12.0)), |ui| {
-                let wait = if self.viewer.memory().get().readings { "" } else { "Waiting for the picture...\n" };
-                let text = format!("{wait}{sw}x{sh}, {}", self.viewer.report());
+                let text = format!("Waiting for the picture...\n{sw}x{sh}, {}", self.viewer.report());
                 ui.add(egui::Label::new(RichText::new(text).color(MUTED).background_color(BACK)).wrap().selectable(false));
             });
+        }
+
+        if self.viewer.memory().get().readings {
+            self.readings(ui, area, (sw, sh));
         }
 
         // The video leaves the pointer out, except while the host's own user
@@ -981,6 +1014,50 @@ impl Watch {
         if let Some(p) = pointer.filter(|p| p.visible && !locked) {
             self.draw_pointer(ui, shown, r.min + self.at * size, p.shape, size.x / sw as f32);
         }
+    }
+
+    /// How the connection is doing, over the picture.
+    fn readings(&self, ui: &mut Ui, area: Rect, (w, h): (u32, u32)) {
+        let r = self.viewer.readings();
+        let (sound, mouse, meant) = {
+            let s = self.viewer.state();
+            (s.sound, s.mouse, s.fps)
+        };
+        let at_least = |v: f32, good: f32| if v < good { GOOD } else { WARN };
+        let mut say = vec![(format!("{w}x{h}"), MUTED)];
+        // (A still screen sends few frames, and that's fine.)
+        say.push((format!("{:.0} of {meant} fps", r.fps), MUTED));
+        say.push((format!("{:.1} Mbit/s", r.mbps), MUTED));
+        if let Some(ms) = self.viewer.round_trip_ms() {
+            say.push((format!("{ms} ms RTT"), at_least(ms as f32, 30.0)));
+        }
+        if let Some(ms) = r.latency_ms {
+            say.push((format!("{ms:.0} ms latency"), at_least(ms, 60.0)));
+        }
+        say.push(if r.hitches == 0 { ("Video smooth".into(), GOOD) } else { (format!("{} video hitches", r.hitches), WARN) });
+        if r.repaired > 0 {
+            say.push((format!("{} frames repaired", r.repaired), MUTED));
+        }
+        if let Some((delay, stalls, worst)) = mouse {
+            if delay > 0 {
+                let ms = delay as f32 / 1000.0;
+                say.push((format!("Mouse {ms:.0} ms to host"), at_least(ms, 25.0)));
+            }
+            if stalls > 0 {
+                say.push((format!("{stalls} mouse hold-ups, worst {worst} ms"), WARN));
+            }
+        }
+        if let Some(ms) = self.viewer.sound_buffered_ms().filter(|_| sound) {
+            say.push((format!("Audio buffer {ms:.0} ms"), MUTED));
+        }
+        ui.scope_builder(UiBuilder::new().max_rect(area.shrink(8.0)), |ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for (text, color) in &say {
+                    pill(ui, text, *color);
+                }
+            });
+        });
     }
 
     fn draw_pointer(&mut self, ui: &Ui, clip: Rect, tip: Pos2, shape: u64, scale: f32) {

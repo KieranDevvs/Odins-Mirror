@@ -91,7 +91,7 @@ their own capture, input and audio backends, but haven't been run on real machin
     <td align="center" valign="middle"><img src="docs/screenshots/phone-pair.png" width="300" alt="The Android app showing the same code"><br><sub><b>Android app</b>: the same code, on the phone</sub></td>
   </tr>
   <tr>
-    <td align="center" valign="middle"><img src="docs/screenshots/phone-view.png" width="300" alt="A computer's screen on the phone, with a floating button and its open menu: each screen, keyboard, keys, sound, power and displays"><br><sub><b>Android app</b>: a computer's screen, with the floating button's menu open (a test picture here)</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-view.png" width="300" alt="A computer's screen on the phone, with a floating button and its open menu: each screen, keyboard, keys, sending files, volume, game mode, picture, power and displays"><br><sub><b>Android app</b>: a computer's screen, with the floating button's menu open (a test picture here)</sub></td>
     <td align="center" valign="middle"><img src="docs/screenshots/phone-typing.png" width="300" alt="Typing on a computer with the phone's keyboard, under its screen"><br><sub><b>Android app</b>: typing with the phone's own keyboard</sub></td>
   </tr>
   <tr>
@@ -108,7 +108,7 @@ their own capture, input and audio backends, but haven't been run on real machin
   </tr>
   <tr>
     <td align="center" valign="middle"><img src="docs/screenshots/phone-files.png" width="300" alt="Files copied on a computer, offered on the phone with Save to Downloads"><br><sub><b>Android app</b>: files copied on the computer, to save on the phone</sub></td>
-    <td></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-readings.png" width="300" alt="Speed readings over a computer's screen on the phone: frame rate, bitrate, round trip, latency and repairs"><br><sub><b>Android app</b>: the speed readings</sub></td>
   </tr>
   <tr>
     <td align="center" valign="middle"><img src="docs/screenshots/phone-settings.png" width="300" alt="Settings for sharing a phone: frame rate, picture quality, what viewers can copy to it, sound and which apps, port"><br><sub><b>Android app › Settings</b>: how this phone is shared</sub></td>
@@ -443,7 +443,8 @@ phone's own hardware:
 
 Everything else is behind a round button floating over the picture. Drag it anywhere out of the way (it's remembered),
 and tap it to open its menu: each **Screen**; the phone's **Keyboard**; **Keyboard with a text box** (below); **Keys** it doesn't have (Esc, Ctrl, Alt, Win,
-arrows, F1 to F12), which stay up to use along with the picture; **Send files** ([copying](#clipboard)); **Whole screen**, to undo zooming; **Sound**;
+arrows, F1 to F12), which stay up to use along with the picture; **Send files** ([copying](#clipboard)); **Sound** and its volume, up to 150%;
+**Game mode**; **Picture**, with **Whole screen** to undo zooming, **Speed readings** and **Smooth video**;
 the computer's **Power** and **Displays**; **Send Ctrl+Alt+Del**; and **Disconnect**. Android's back
 gesture opens and closes the menu too, so a swipe near the edge doesn't end the session. Ctrl, Alt, Shift and Win stay
 down for the next key, so Ctrl and then C copies; the button has a green ring meanwhile, and an amber one when
@@ -457,9 +458,12 @@ wasn't typed. It takes up to 20,000 characters at a time. The two buttons above 
 keyboard, which sends each key as you press it, and close the box.
 
 Whoever is at the computer still has priority with the mouse, and can switch the phone's keyboard and mouse off, as
-for any viewer. **Speed readings** in the menu shows how the video is doing. The app remembers, for each
-computer, whether its sound was on, which screen you were watching and whether the readings were up (Settings has a
-switch for that). If a phone's
+for any viewer. **Speed readings** shows the frame rate, bitrate, round trip, latency, hitches and repairs, as the
+desktop viewer's overlay does. **Smooth video** is the [desktop's](#over-the-internet-mouse-and-video) too, and Settings › This app has it for every computer.
+**Game mode** makes your finger turn the view in games. It comes on by itself when a game hides the pointer; switch it
+on for one that doesn't. Tearing can't be allowed: Android always shows whole frames. The app remembers, for each
+computer, its sound and volume, which screen you were watching, smooth video and whether the readings were up
+(Settings has a switch for that). If a phone's
 decoder gives no picture, the app tries another way of decoding by itself. The video stops while the app is in the
 background, and comes back with it. The on-screen keyboard can only type what's on a US keyboard: letters like é and
 signs like £ don't arrive. Pasted into the text box they do, except on a Linux host, which only takes what's on a US
@@ -806,6 +810,9 @@ Sharing a phone is new. It was tested between two Android 15 emulators and from 
 revoking while watched, touches, swipes, holding, typing, the text box, the phone's own user taking over, turning the
 phone, locking and stopping. It hasn't been on a real phone yet, nor on older versions of Android; its sound arrived but
 wasn't listened to.
+
+The phone viewer's volume, game mode, smooth video and readings were tried on the emulator; smooth video still needs
+trying over an uneven connection.
 
 Copying to and from phones is new as well: text, pictures, files and folders were tried between an emulator and a PC
 in both directions, and files from one emulator to another, all arriving intact. Pictures in other formats than PNG weren't tried.
