@@ -48,7 +48,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, ubuntu-24.04]
+        # Windows 11: the driver's installer doesn't take Windows Server.
+        os: [windows-11-arm, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -64,8 +65,11 @@ jobs:
           $s = Get-AuthenticodeSignature $f
           "$($s.Status): $($s.SignerCertificate.Subject)"
           if ($s.Status -ne 'Valid') { throw 'not signed by its maker' }
-          $p = Start-Process $f -ArgumentList '/exenoui','/qn','/norestart' -Wait -PassThru
-          "installer: $($p.ExitCode)"
+          $p = Start-Process $f -ArgumentList '/exenoui','/qn','/norestart','/L*v',"$env:RUNNER_TEMP\vigem.log" -Wait -PassThru
+          if ($p.ExitCode -notin 0, 3010) {
+            Select-String -Path "$env:RUNNER_TEMP\vigem.log" -Pattern 'error|return value 3' -Context 4,1 | Select-Object -Last 8
+            throw "installer: $($p.ExitCode)"
+          }
 
       - name: Allow virtual devices
         if: runner.os == 'Linux'

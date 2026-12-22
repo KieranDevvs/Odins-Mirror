@@ -932,7 +932,7 @@ phone, locking and stopping. It hasn't been on a real phone yet, nor on older ve
 wasn't listened to.
 
 Controllers are new: one made up on an Android 15 emulator was played through to a PC, both ways (vibration too), with
-the PC's end logged; and a virtual one is plugged into a real Windows and a real Linux on every push, and read back the
+the PC's end logged; and a virtual one is plugged into a real Windows 11 and a real Linux on every push, and read back the
 way games do. A real controller on a real phone, and real games, still need trying.
 
 The phone viewer's volume, game mode, smooth video and readings were tried on the emulator; smooth video still needs
