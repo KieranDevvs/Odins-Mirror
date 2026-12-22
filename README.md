@@ -38,8 +38,8 @@
   or in a notification in the corner of the screen.
 - **Except devices you trust.** Trust your own devices once and they connect without asking, until you revoke them.
   Only the host decides, and a device is known by a key it has to prove it holds, not by a name or address.
-- **An Android app.** See and control a computer from your phone: the screen is a trackpad, with your phone's
-  keyboard, sound and every monitor. Or just put it to sleep, turn it off, wake it or switch its displays, without
+- **An Android app.** See and control a computer from your phone: the screen is a trackpad you can pinch to zoom,
+  with a floating button for the keyboard, sound and every monitor. Or just put it to sleep, turn it off, wake it or switch its displays, without
   connecting to its screen.
 - **Per-app audio.** Choose which apps are streamed, so voice chat stays private and callers don't hear
   themselves.
@@ -86,7 +86,7 @@ their own capture, input and audio backends, but haven't been run on real machin
     <td align="center" valign="middle"><img src="docs/screenshots/phone-pair.png" width="300" alt="The Android app showing the same code"><br><sub><b>Android app</b>: the same code, on the phone</sub></td>
   </tr>
   <tr>
-    <td align="center" valign="middle"><img src="docs/screenshots/phone-view.png" width="300" alt="A computer's screen on the phone, with buttons for the keyboard, keys, sound and each screen"><br><sub><b>Android app</b>: a computer's screen, with a finger as the mouse (a test picture here)</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-view.png" width="300" alt="A computer's screen on the phone, with a floating button and its open menu: keyboard, keys, sound and each screen"><br><sub><b>Android app</b>: a computer's screen, with the floating button's menu open (a test picture here)</sub></td>
     <td align="center" valign="middle"><img src="docs/screenshots/phone-typing.png" width="300" alt="Typing on a computer with the phone's keyboard, under its screen"><br><sub><b>Android app</b>: typing with the phone's own keyboard</sub></td>
   </tr>
   <tr>
@@ -361,15 +361,20 @@ phone's own hardware:
 | Tap, then drag | Drags |
 | Tap with two fingers | Right-clicks |
 | Drag two fingers | Scrolls |
-| Pinch | Zooms the picture; it follows the pointer |
+| Pinch | Zooms the picture, up to 8 times; it follows the pointer. Works from the middle of a scroll too |
 
-The buttons below bring up the phone's **Keyboard**; **Keys** it doesn't have (Esc, Ctrl, Alt, Win, arrows, F1 to
-F12, Ctrl+Alt+Del); **Sound**; and each **Screen**. Ctrl, Alt, Shift and Win stay down for the next key, so Ctrl and
-then C copies. **Hide** leaves only the picture and a Menu button. Whoever is at the computer still
-has priority with the mouse, and can switch the phone's keyboard and mouse off, as for any
-viewer. Touch the round trip time (such as **3 ms**) to see how the video is doing. If a phone's decoder gives no
-picture, the app tries another way of decoding by itself. The video stops while the app is in the background, and comes back with it. The on-screen keyboard can only
-type what's on a US keyboard: letters like é and signs like £ don't arrive.
+Everything else is behind a round button floating over the picture. Drag it anywhere out of the way (it's remembered),
+and tap it to open or close its menu: the phone's **Keyboard**; **Keys** it doesn't have (Esc, Ctrl, Alt, Win, arrows,
+F1 to F12, Ctrl+Alt+Del); **Sound**; each **Screen**; **Whole screen**, to undo zooming; and **Leave**. Android's back
+gesture opens and closes the menu too, so a swipe near the edge doesn't end the session. Ctrl, Alt, Shift and Win stay
+down for the next key, so Ctrl and then C copies; the button has a green ring meanwhile, and an amber one when
+someone at the computer is using it or has switched your keyboard or mouse off.
+
+Whoever is at the computer still has priority with the mouse, and can switch the phone's keyboard and mouse off, as
+for any viewer. Touch the round trip time (such as **3 ms**) in the menu to see how the video is doing. If a phone's
+decoder gives no picture, the app tries another way of decoding by itself. The video stops while the app is in the
+background, and comes back with it. The on-screen keyboard can only type what's on a US keyboard: letters like é and
+signs like £ don't arrive.
 
 The rest needs no connection to the screen, so it's quick and nobody at the computer sees a viewer:
 
@@ -656,8 +661,9 @@ connected), and the sleep, turn off, display and screens off commands were teste
 and from an Android 15 emulator, but with the commands logged rather than carried out: really sleeping, turning
 off, restarting, locking, switching displays and waking still need trying. The phone's viewer (video, touch, typing,
 switching screens, rotating, going to the background, and being revoked while watching) was tested from the same
-emulator with a test picture and logged input; its sound was received but not listened to. A real phone, with
-its own video decoder and a real network, still needs trying, as do the macOS and Linux versions of the commands.
+emulator with a test picture and logged input; its sound was received but not listened to. Its video also
+works on a real Snapdragon phone; the floating button and the better pinch were only tried on the emulator. The macOS
+and Linux versions of the commands still need trying.
 
 Next:
 1. HDR and 10-bit (P010) end to end.

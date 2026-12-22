@@ -31,6 +31,8 @@ pub struct Computer {
 struct Saved {
     /// What computers call this phone when it asks to be trusted.
     device_name: Option<String>,
+    /// Where the floating button is on a computer's screen (0..1 of the room).
+    button: Option<[f32; 2]>,
     #[serde(default)]
     computer: Vec<Computer>,
 }
@@ -76,6 +78,7 @@ pub struct Shared {
     pub live: HashMap<String, Live>,
     pub pairing: Option<Pairing>,
     pub device_name: String,
+    pub button: Option<[f32; 2]>,
     /// Bumped to make an abandoned pairing attempt's news irrelevant.
     attempt: u64,
 }
@@ -90,7 +93,7 @@ pub struct Model {
 }
 
 fn save(s: &Shared, path: &Path) {
-    let saved = Saved { device_name: Some(s.device_name.clone()), computer: s.computers.clone() };
+    let saved = Saved { device_name: Some(s.device_name.clone()), button: s.button, computer: s.computers.clone() };
     if let Err(e) = saved.save(path) {
         eprintln!("save {}: {e:#}", path.display());
     }
@@ -103,6 +106,7 @@ impl Model {
         let saved = Saved::load(&path);
         let shared = Shared {
             computers: saved.computer,
+            button: saved.button,
             device_name: saved.device_name.unwrap_or(default_name),
             ..Default::default()
         };
@@ -112,6 +116,17 @@ impl Model {
 
     pub fn get(&self) -> MutexGuard<'_, Shared> {
         self.shared.lock().unwrap()
+    }
+
+    pub fn button(&self) -> Option<[f32; 2]> {
+        self.get().button
+    }
+
+    /// Remember where the floating button was left.
+    pub fn place_button(&self, at: [f32; 2]) {
+        let mut s = self.get();
+        s.button = Some(at);
+        save(&s, &self.path);
     }
 
     pub fn rename_device(&self, name: String) {

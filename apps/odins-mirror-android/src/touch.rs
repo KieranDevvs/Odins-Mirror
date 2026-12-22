@@ -18,6 +18,8 @@ pub enum Act {
 
 /// A finger that moved less than this hasn't moved.
 const SLOP: f32 = 8.0;
+/// While scrolling, how much of the way there still counts towards a pinch.
+const RECENT: f32 = 40.0;
 /// Fingers down for less than this can be a tap, in seconds.
 const TAP: f64 = 0.25;
 /// A tap followed by a finger within this holds the button for a drag.
@@ -162,18 +164,28 @@ impl Fingers {
         };
 
         let (mid, apart) = self.two();
-        if self.mode == Mode::Still {
+        // Both fingers' news comes together, one after the other: judge what
+        // they're doing once the second's is in.
+        if matches!(self.mode, Mode::Still | Mode::Scrolling) && id == self.down[1].id {
             let start = |i: usize| self.down[i].start;
             let mid_start = start(0) + (start(1) - start(0)) / 2.0;
             let spread = (apart - (start(1) - start(0)).length()).abs();
             let slid = (mid - mid_start).length();
-            // Fingers never slide perfectly together: a pinch has to be clear.
-            if spread > SLOP * 2.5 && spread > slid * 1.5 {
+            // With one finger resting and the other pinching, the middle still
+            // slides half as far as they part. Together, they hardly part.
+            let still = self.mode == Mode::Still;
+            if spread > if still { SLOP } else { SLOP * 2.5 } && spread > slid * 1.2 {
                 self.mode = Mode::Zooming;
-            } else if slid > SLOP {
+                return out;
+            } else if still && slid > SLOP {
                 self.mode = Mode::Scrolling;
+                return out;
+            } else if !still && slid > RECENT {
+                // A scroll can turn into a pinch, judged by what's recent.
+                for f in &mut self.down {
+                    f.start = f.pos;
+                }
             }
-            return out;
         }
         match self.mode {
             Mode::Scrolling => out.push(Act::Scroll(mid - mid0)),
@@ -265,6 +277,50 @@ mod tests {
         f.touch(1, End, pos2(0.0, 0.0), 1.5);
         assert!(f.touch(2, Move, pos2(300.0, 300.0), 1.6).is_empty(), "the last finger doesn't throw the pointer");
         f.touch(2, End, pos2(0.0, 0.0), 1.7);
+
+        // One finger resting while the other pinches, across or up: zoom, at once.
+        for (i, end) in [pos2(260.0, 100.0), pos2(150.0, 100.0), pos2(240.0, 60.0)].into_iter().enumerate() {
+            let t = 10.0 + i as f64;
+            two(&mut f, t);
+            let mut zoomed = false;
+            for s in 1..=12 {
+                let p = pos2(200.0, 100.0) + (end - pos2(200.0, 100.0)) * (s as f32 / 12.0);
+                for (id, p) in [(1, pos2(100.0, 100.0)), (2, p)] {
+                    for a in f.touch(id, Move, p, t + s as f64 * 0.02) {
+                        assert!(matches!(a, Act::Zoom { .. }), "{a:?}");
+                        zoomed = true;
+                    }
+                }
+            }
+            assert!(zoomed, "{end:?}");
+            f.touch(1, End, pos2(0.0, 0.0), t + 0.5);
+            f.touch(2, End, pos2(0.0, 0.0), t + 0.5);
+        }
+
+        // A scroll that turns into a pinch.
+        two(&mut f, 20.0);
+        let mut acts = Vec::new();
+        for i in 1..60 {
+            let (down, out) = (i.min(30) as f32 * 4.0, (i - 30).max(0) as f32 * 3.0);
+            for (id, x) in [(1, 100.0 - out), (2, 200.0 + out)] {
+                acts.extend(f.touch(id, Move, pos2(x, 100.0 + down), 20.0 + i as f64 * 0.02));
+            }
+        }
+        assert!(matches!(acts[0], Act::Scroll(_)) && matches!(acts.last(), Some(Act::Zoom { .. })));
+        f.touch(1, End, pos2(0.0, 0.0), 22.0);
+        f.touch(2, End, pos2(0.0, 0.0), 22.0);
+
+        // Fingers one above the other scrolling: the first's news is no pinch.
+        f.touch(1, Start, pos2(100.0, 100.0), 30.0);
+        f.touch(2, Start, pos2(100.0, 200.0), 30.01);
+        for i in 1..10 {
+            for (id, y) in [(1, 100.0), (2, 200.0)] {
+                let a = f.touch(id, Move, pos2(100.0, y + i as f32 * 14.0), 30.0 + i as f64 * 0.02);
+                assert!(a.iter().all(|a| matches!(a, Act::Scroll(_))), "{a:?}");
+            }
+        }
+        f.touch(1, End, pos2(0.0, 0.0), 31.0);
+        f.touch(2, End, pos2(0.0, 0.0), 31.0);
 
         // Apart: zoom.
         two(&mut f, 3.0);

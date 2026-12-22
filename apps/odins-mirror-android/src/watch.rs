@@ -1,7 +1,7 @@
 //! The screen that shows a computer and controls it: the picture is a
-//! trackpad (see `touch`), with buttons below for what a phone has no keys for.
+//! trackpad (see `touch`), under a floating button that opens the menu.
 
-use egui::{pos2, vec2, Color32, Event, Key, Pos2, Rect, RichText, Ui, UiBuilder, Vec2};
+use egui::{pos2, vec2, Color32, Event, Key, Pos2, Rect, RichText, Sense, Ui, UiBuilder, Vec2};
 use om_input::keymap::char_to_hid;
 use om_input::shortcuts as keys;
 use om_proto::{HidKey, InputEvent};
@@ -15,6 +15,9 @@ use crate::viewer::{Phase, Viewer};
 const MAX_ZOOM: f32 = 8.0;
 /// Finger travel that scrolls as far as one notch of a wheel, in points.
 const NOTCH: f32 = 45.0;
+/// The floating button's width, and the gap between things, in points.
+const BUTTON: f32 = 54.0;
+const GAP: f32 = 6.0;
 /// After moving the pointer, how long its place on the host may still lag.
 const SETTLE: f64 = 0.7;
 
@@ -80,6 +83,11 @@ pub struct Watch {
     held: Vec<u16>,
     menu: bool,
     menu_h: f32,
+    /// The floating button: its middle in the room (0..1), and its picture.
+    button: Vec2,
+    icon: Option<egui::TextureId>,
+    /// Places touches don't reach the picture: the button and the menu.
+    covers: Vec<Rect>,
     /// The picture's area when last drawn.
     area: Vec2,
     page: Page,
@@ -180,7 +188,7 @@ fn special(k: Key) -> Option<u16> {
 }
 
 impl Watch {
-    pub fn new(viewer: Viewer) -> Self {
+    pub fn new(viewer: Viewer, icon: Option<egui::TextureId>, button: Option<[f32; 2]>) -> Self {
         Self {
             viewer,
             screen: Screen::default(),
@@ -190,8 +198,11 @@ impl Watch {
             at: Vec2::splat(0.5),
             moved: -SETTLE,
             held: Vec::new(),
-            menu: true,
-            menu_h: t::TOUCH_H * 2.0,
+            menu: false,
+            menu_h: t::TOUCH_H * 3.0,
+            button: button.map_or(vec2(1.0, 0.75), |[x, y]| vec2(x, y)),
+            icon,
+            covers: Vec::new(),
             area: Vec2::ZERO,
             page: Page::None,
             typing: false,
@@ -303,10 +314,9 @@ impl Watch {
         if back {
             if self.typing {
                 self.typing = false;
-            } else if self.menu {
-                return true;
             } else {
-                self.menu = true;
+                // Leaving is in the menu: swiping by a screen's edge shouldn't.
+                self.open_menu(!self.menu);
             }
         }
 
@@ -316,35 +326,9 @@ impl Watch {
             return self.not_connected(ui, model, room, &phase);
         }
 
-        let mut leave = false;
-        let mut area = room;
-        if self.menu {
-            let top = (room.bottom() - self.menu_h).max(room.top());
-            area.max.y = top;
-            let bar = Rect::from_min_max(pos2(all.left(), top), all.max);
-            ui.painter().rect_filled(bar, 0.0, BACK);
-            let inner = Rect::from_min_max(pos2(room.left(), top), room.max).shrink2(vec2(6.0, 6.0));
-            let used = ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
-                leave = self.buttons(ui);
-                ui.min_rect().height()
-            });
-            let h = used.inner + 12.0;
-            if (h - self.menu_h).abs() > 0.5 {
-                self.menu_h = h;
-                ctx.request_repaint();
-            }
-        }
-
-        self.picture(ui, area, all.height() - insets[1] - self.below - if self.menu { self.menu_h } else { 0.0 });
-
-        if !self.menu {
-            let spot = menu_button(room);
-            ui.scope_builder(UiBuilder::new().max_rect(spot), |ui| {
-                if t::touch_button(ui, "Menu", spot.width(), false, None).clicked() {
-                    self.menu = true;
-                }
-            });
-        }
+        self.picture(ui, room, all.height() - insets[1] - self.below);
+        self.covers.clear();
+        let leave = self.menu(ui, model, room);
         self.keyboard(ui);
         if self.typing {
             let r = Rect::from_min_size(room.left_bottom(), vec2(1.0, 1.0));
@@ -357,6 +341,83 @@ impl Watch {
             ctx.output_mut(|o| o.ime = Some(ime));
         }
         leave
+    }
+
+    fn open_menu(&mut self, open: bool) {
+        self.menu = open;
+        if !open {
+            self.let_go();
+        }
+    }
+
+    /// The floating button, and the menu when it's open; true to leave.
+    fn menu(&mut self, ui: &mut Ui, model: &Model, room: Rect) -> bool {
+        let mut leave = false;
+        // Where its middle can be. It stays put as the room changes (when the
+        // keyboard comes up), but always inside.
+        let reach = room.shrink(BUTTON / 2.0 + 2.0);
+        let mut at = reach.lerp_inside(self.button);
+        let spot = Rect::from_center_size(at, Vec2::splat(BUTTON));
+
+        if self.menu {
+            let w = (room.width() - 2.0 * GAP).min(if room.width() > room.height() { 560.0 } else { 400.0 });
+            let h = self.menu_h.min(room.height() - 2.0 * GAP);
+            let panel = beside(room.shrink(GAP), spot, vec2(w, h));
+            self.covers.push(panel);
+            // Touches on it stay on it.
+            ui.interact(panel, ui.scope_id().with("panel"), Sense::click_and_drag());
+            ui.painter().rect_filled(panel, 6.0, BACK.gamma_multiply(0.94));
+            ui.painter().rect_stroke(panel, 6.0, (1.0, Color32::from_gray(70)), egui::StrokeKind::Inside);
+            let inner = panel.shrink(8.0);
+            let used = ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
+                let scroll = egui::ScrollArea::vertical().max_height(inner.height()).auto_shrink(false);
+                scroll.show(ui, |ui| leave = self.buttons(ui)).content_size.y
+            });
+            let h = used.inner + 16.0;
+            if (h - self.menu_h).abs() > 0.5 {
+                self.menu_h = h;
+                ui.ctx().request_repaint();
+            }
+        }
+
+        let r = ui.interact(spot, ui.scope_id().with("button"), Sense::click_and_drag());
+        self.covers.push(spot.expand(4.0));
+        if r.dragged() {
+            at = reach.clamp(at + r.drag_delta());
+            self.button = (at - reach.min) / reach.size().max(Vec2::splat(1.0));
+        }
+        if r.drag_stopped() {
+            model.place_button(self.button.into());
+        }
+        if r.clicked() {
+            self.open_menu(!self.menu);
+        }
+        self.draw_button(ui, at, r.is_pointer_button_down_on() || self.menu);
+        leave
+    }
+
+    fn draw_button(&self, ui: &Ui, at: Pos2, lit: bool) {
+        let warn = {
+            let s = self.viewer.state();
+            s.locked || s.allowed.is_some_and(|(k, m)| !k || !m)
+        };
+        let fade = if lit { 1.0 } else { 0.75 };
+        // The menu says what the colour is about.
+        let ring = if warn {
+            WARN
+        } else if self.held.is_empty() {
+            Color32::from_gray(if lit { 200 } else { 110 })
+        } else {
+            GOOD
+        };
+        let p = ui.painter();
+        p.circle_filled(at, BUTTON / 2.0, Color32::from_gray(if lit { 40 } else { 20 }).gamma_multiply(fade));
+        p.circle_stroke(at, BUTTON / 2.0 - 1.0, (2.0, ring.gamma_multiply(fade)));
+        let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+        let r = Rect::from_center_size(at, Vec2::splat(BUTTON * 0.62));
+        if let Some(icon) = self.icon {
+            p.image(icon, r, whole, Color32::WHITE.gamma_multiply(fade));
+        }
     }
 
     fn restart(&mut self, model: &Model) {
@@ -407,7 +468,7 @@ impl Watch {
             let ms = self.viewer.round_trip_ms().map_or("Connected".into(), |ms| format!("{ms} ms"));
             pill(ui, &ms, GOOD);
             let touch = ui.min_rect().expand(8.0);
-            if ui.interact(touch, ui.scope_id().with("details"), egui::Sense::click()).clicked() {
+            if ui.interact(touch, ui.scope_id().with("details"), Sense::click()).clicked() {
                 self.details = !self.details;
             }
             let off = match allowed {
@@ -448,22 +509,22 @@ impl Watch {
 
         let names: Vec<String> = (1..=screens).map(|n| format!("Screen {n}")).collect();
         let mut b = vec![("Keyboard", self.typing, None), ("Keys", self.page != Page::None, None)];
-        // With the phone's keyboard up there's only room for one row.
-        let short = self.typing_seen;
-        if sound && !short {
+        if sound {
             b.push(("Sound", !self.muted, None));
         }
         let first_screen = b.len();
-        if screens > 1 && !short {
+        if screens > 1 {
             b.extend(names.iter().zip(&indexes).map(|(n, i)| (n.as_str(), now == Some(*i), None)));
         }
         let last = b.len();
-        b.push(("Hide", false, None));
+        b.push(("Whole screen", self.zoom == 1.0, None));
         b.push(("Leave", false, Some(BAD)));
         match grid(ui, &b) {
             Some(0) => {
                 self.typing = !self.typing;
                 self.typing_seen = false;
+                // Out of the way, keeping Ctrl and the like held for what's typed.
+                self.menu &= !self.typing;
             }
             Some(1) => self.page = if self.page == Page::None { Page::Keys } else { Page::None },
             Some(i) if i < first_screen => self.muted = !self.muted,
@@ -471,10 +532,7 @@ impl Watch {
                 self.viewer.select_monitor(indexes[i - first_screen]);
                 (self.zoom, self.centre) = (1.0, Vec2::splat(0.5));
             }
-            Some(i) if i == last => {
-                self.menu = false;
-                self.let_go();
-            }
+            Some(i) if i == last => (self.zoom, self.centre) = (1.0, Vec2::splat(0.5)),
             Some(_) => leave = true,
             None => {}
         }
@@ -594,8 +652,8 @@ impl Watch {
 
     fn read_fingers(&mut self, ui: &Ui, area: Rect, now: f64) -> Vec<Act> {
         let events: Vec<Event> = ui.input(|i| i.events.clone());
-        let button = (!self.menu).then(|| menu_button(area));
-        let ours = |p: Pos2| area.contains(p) && !button.is_some_and(|b| b.expand(4.0).contains(p));
+        let covers = std::mem::take(&mut self.covers);
+        let ours = |p: Pos2| area.contains(p) && !covers.iter().any(|c| c.contains(p));
         let mut out = Vec::new();
         for e in &events {
             if let Event::Touch { id, phase, pos, .. } = e {
@@ -634,9 +692,19 @@ impl Watch {
     }
 }
 
-fn menu_button(room: Rect) -> Rect {
-    let size = vec2(72.0, t::TOUCH_H);
-    Rect::from_min_size(room.right_bottom() - size - vec2(6.0, 6.0), size)
+/// Where the menu goes: next to the button without covering it if it can, else
+/// at the top.
+fn beside(room: Rect, button: Rect, size: Vec2) -> Rect {
+    let mid = button.center() - size / 2.0;
+    let places = [
+        pos2(mid.x, button.top() - GAP - size.y),
+        pos2(mid.x, button.bottom() + GAP),
+        pos2(button.left() - GAP - size.x, mid.y),
+        pos2(button.right() + GAP, mid.y),
+    ];
+    let inside = |p: Pos2| Rect::from_min_size(p.clamp(room.min, (room.max - size).max(room.min)), size);
+    let fits = places.into_iter().map(inside).find(|r| !r.intersects(button));
+    fits.unwrap_or_else(|| inside(pos2(mid.x, room.top())))
 }
 
 #[cfg(test)]
@@ -655,6 +723,22 @@ mod tests {
         let r = place(AREA, vec2(1600.0, 900.0), &mut c);
         assert_eq!((r.max.x, r.min.y), (400.0, 100.0));
         assert!(c.x < 1.0 && c.y > 0.0);
+    }
+
+    #[test]
+    fn menu_keeps_clear_of_the_button() {
+        let size = vec2(380.0, 200.0);
+        for x in [100.0, 200.0, 370.0] {
+            for y in [130.0, 300.0, 350.0, 570.0] {
+                let b = Rect::from_center_size(pos2(x, y), Vec2::splat(BUTTON));
+                let r = beside(AREA, b, size);
+                assert!(AREA.contains_rect(r) && (!r.intersects(b) || y == 350.0 || y == 300.0), "{x} {y}: {r:?}");
+            }
+        }
+        // Too tall for above or below: to the side.
+        let wide = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 360.0));
+        let b = Rect::from_center_size(pos2(870.0, 180.0), Vec2::splat(BUTTON));
+        assert!(!beside(wide, b, vec2(560.0, 340.0)).intersects(b));
     }
 
     #[test]

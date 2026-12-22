@@ -173,7 +173,7 @@ impl App {
             Some(Ok(s)) => {
                 if wide(ui, "View and control", Some(GOOD)) {
                     (self.system.stay_on)(true);
-                    self.watch = Some(Watch::new(self.model.watch(&c)));
+                    self.watch = Some(Watch::new(self.model.watch(&c), self.icon.as_ref().map(|i| i.id()), self.model.button()));
                 }
                 ui.add_space(4.0);
                 ui.add_enabled_ui(!l.busy, |ui| self.controls(ui, &c, s));
