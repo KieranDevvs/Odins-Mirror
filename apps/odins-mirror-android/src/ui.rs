@@ -90,6 +90,8 @@ pub fn style(ctx: &egui::Context) {
     t::apply(ctx);
     ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
     ctx.add_plugin(KeepKeyboard);
+    #[cfg(target_os = "android")]
+    ctx.add_plugin(CopyHere);
 }
 
 /// Whenever the focus moves, egui has the keyboard put away and brought back, to
@@ -106,6 +108,28 @@ impl egui::Plugin for KeepKeyboard {
         if let Some(ime) = &mut out.platform_output.ime {
             ime.should_interrupt_composition = false;
         }
+    }
+}
+
+/// What's copied in the app goes on the clipboard through Android: egui knows no
+/// way there.
+#[cfg(target_os = "android")]
+struct CopyHere;
+
+#[cfg(target_os = "android")]
+impl egui::Plugin for CopyHere {
+    fn debug_name(&self) -> &'static str {
+        "copy to Android's clipboard"
+    }
+
+    fn output_hook(&mut self, _ctx: &egui::Context, out: &mut egui::FullOutput) {
+        out.platform_output.commands.retain(|c| match c {
+            egui::OutputCommand::CopyText(text) => {
+                crate::phone::call(crate::phone::Do::Copy { text, ours: true });
+                false
+            }
+            _ => true,
+        });
     }
 }
 
@@ -158,6 +182,14 @@ impl App {
         let name = self.model.get().device_name.clone();
         if let Some((q, fingerprint)) = share::this_phone(ui, &self.model.host, &name) {
             acts.push(Act::Ask(q, Sure::Revoke(fingerprint)));
+        }
+        let transfers = &self.model.host.transfers;
+        for i in transfers.list() {
+            ui.add_space(4.0);
+            card(ui, &format!("Files from {}", i.from), |ui| t::transfers::show(ui, transfers, &i));
+        }
+        if transfers.busy() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
         }
         ui.add_space(4.0);
         let computers = self.model.get().computers.clone();
@@ -315,6 +347,7 @@ impl App {
     fn act(&mut self, a: Act) {
         match a {
             Act::Open(place) => {
+                crate::clip::begin();
                 (self.system.stay_on)(true);
                 self.watch = Some(Watch::new(self.model.watch(place), self.icon.as_ref().map(|i| i.id()), self.model.button()));
             }

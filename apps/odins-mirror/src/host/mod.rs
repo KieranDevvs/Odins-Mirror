@@ -65,7 +65,7 @@ pub struct HostState {
     /// This PC's clipboard, shared with viewers (None where unsupported).
     clipboard: Option<Arc<crate::clipboard::Clipboard>>,
     /// Files viewers copied, to save from the app.
-    pub transfers: Arc<crate::transfers::Transfers>,
+    pub transfers: Arc<om_clip::transfers::Transfers>,
     /// The mouse pointer, for viewers to draw themselves (None where
     /// unsupported: it stays in the video then).
     cursor: Option<Arc<cursor::CursorWatch>>,
@@ -281,7 +281,7 @@ impl HostService {
             tickets: Arc::default(),
             clipboard: crate::clipboard::Clipboard::start(),
             // The app window checks for offers twice a second anyway.
-            transfers: crate::transfers::Transfers::new(|| {}),
+            transfers: om_clip::transfers::Transfers::new(om_clip::transfers::DOWNLOADS, || {}),
             cursor: cursor::spawn(),
         });
 

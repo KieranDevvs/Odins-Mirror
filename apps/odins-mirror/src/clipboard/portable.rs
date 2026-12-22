@@ -16,14 +16,15 @@
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex};
+
+use anyhow::Context;
+use om_clip::fetch_image;
 
 use super::*;
 
 /// How often the clipboard is checked for copies.
 const POLL: Duration = Duration::from_millis(500);
-/// Largest image fetched (it's fetched as soon as it's offered).
-const MAX_IMAGE: u64 = 256 << 20;
 
 enum Cmd {
     SetRemote { owner: u64, offer: ClipOffer, fetch: Arc<dyn Fetch> },
@@ -100,15 +101,6 @@ impl Snapshot {
     }
 }
 
-fn fetch_image(fetch: &dyn Fetch, serial: u64) -> Result<Vec<u8>> {
-    let (len, mut r) = fetch.open(serial, ClipItem::Image)?;
-    if len > MAX_IMAGE {
-        bail!("the image is too big ({len} bytes)");
-    }
-    let mut png = Vec::with_capacity(len as usize);
-    r.read_to_end(&mut png)?;
-    Ok(png)
-}
 
 /// Put the other side's text or image here. Returns whether anything was set.
 fn set_remote(cb: &mut arboard::Clipboard, offer: &ClipOffer, fetch: &dyn Fetch) -> bool {

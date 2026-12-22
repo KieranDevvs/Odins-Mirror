@@ -15,6 +15,7 @@ use om_ui::menu::{self, Item};
 use om_ui::modal::Question;
 use om_ui::{self as t, pill, BACK, BAD, GOOD, MUTED, WARN};
 
+use crate::clip::{self, Sending};
 use crate::model::Model;
 use crate::picture::Screen;
 use crate::touch::{Act, Fingers};
@@ -133,6 +134,8 @@ pub struct Watch {
     held: Vec<u16>,
     /// Height of the panel of keys.
     panel_h: f32,
+    /// Height of the cards about files.
+    files_h: f32,
     /// Force programs to close (while the menu asking about it is open).
     force: bool,
     open_menu: bool,
@@ -262,6 +265,7 @@ impl Watch {
             moved: -SETTLE,
             held: Vec::new(),
             panel_h: t::TOUCH_H * 3.0,
+            files_h: 0.0,
             force: false,
             open_menu: false,
             asking: None,
@@ -404,6 +408,7 @@ impl Watch {
         }
         self.picture(ui, room, all.height() - insets[1] - self.below);
         self.covers.clear();
+        self.files(ui, room);
         let leave = self.menu(ui, model, room);
         let busy = menu::any_open(&ctx) || self.asking.is_some();
         if self.text_box.open {
@@ -423,6 +428,49 @@ impl Watch {
             ctx.output_mut(|o| o.ime = Some(ime));
         }
         leave
+    }
+
+    /// Files copied there, to save here; and how sending some is going.
+    fn files(&mut self, ui: &mut Ui, room: Rect) {
+        let items = self.viewer.transfers.list();
+        let said = match clip::sending() {
+            Sending::Reading => Some(("Getting the files ready...".to_string(), MUTED)),
+            Sending::Offered(n, _) => {
+                let (what, them) = if n == 1 { ("1 file".into(), "it") } else { (format!("{n} files"), "them") };
+                let to = self.viewer.title();
+                let how = if self.viewer.state().phone { format!("Save {them} there in Odin's Mirror.") } else { format!("Paste {them} in a folder there, or save {them} in its Odin's Mirror.") };
+                Some((format!("{what} offered to {to}. {how} Stay connected until that's done."), GOOD))
+            }
+            Sending::Failed(why, _) => Some((format!("Not sent: {why}"), BAD)),
+            Sending::No | Sending::Choosing(_) => None,
+        };
+        if items.is_empty() && said.is_none() {
+            self.files_h = 0.0;
+            return;
+        }
+        if self.viewer.transfers.busy() || said.is_some() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        let size = vec2((room.width() - 2.0 * GAP).min(420.0), self.files_h.min(room.height() - 2.0 * GAP));
+        let panel = Rect::from_min_size(pos2(room.center().x - size.x / 2.0, room.max.y - GAP - size.y), size);
+        self.covers.push(panel);
+        ui.interact(panel, ui.scope_id().with("files"), Sense::click_and_drag());
+        let used = ui.scope_builder(UiBuilder::new().max_rect(panel), |ui| {
+            let scroll = egui::ScrollArea::vertical().id_salt("files").max_height(panel.height()).auto_shrink(false);
+            let scrolled = scroll.show(ui, |ui| {
+                if let Some((text, color)) = said {
+                    t::card(ui, "Sending files", |ui| ui.add(egui::Label::new(RichText::new(text).color(color)).wrap()));
+                }
+                for i in &items {
+                    t::card(ui, &format!("Files from {}", i.from), |ui| t::transfers::show(ui, &self.viewer.transfers, i));
+                }
+            });
+            scrolled.content_size.y
+        });
+        if (used.inner - self.files_h).abs() > 0.5 {
+            self.files_h = used.inner;
+            ui.ctx().request_repaint();
+        }
     }
 
     fn close_keys(&mut self) {
@@ -798,6 +846,13 @@ impl Watch {
             } else {
                 self.close_keys();
             }
+        }
+        let takes_files = {
+            let s = self.viewer.state();
+            s.clipboard.send && s.clipboard.files
+        };
+        if m.item(Item::new("Send files").enabled(takes_files && matches!(clip::sending(), Sending::No | Sending::Offered(..) | Sending::Failed(..)))) {
+            clip::send();
         }
         if m.item(Item::new("Whole screen").enabled(self.zoom != 1.0)) {
             (self.zoom, self.centre) = (1.0, Vec2::splat(0.5));

@@ -7,6 +7,8 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use om_audio::playback::PlayerControls;
+use om_clip::transfers::Transfers;
+use om_clip::Policy;
 use om_net::Identity;
 use om_proto::{ClientMsg, CursorShape, HostKind, InputEvent, MonitorDesc, PhoneButton};
 use om_remote::media::Frame;
@@ -15,6 +17,7 @@ use om_remote::fleet::Target;
 use om_remote::view::{self, Controls, Event, To};
 use om_remote::Error;
 
+use crate::clip;
 use crate::decode::{Decoder, Format, Route};
 use crate::model::{At, Place};
 use crate::picture::Slot;
@@ -65,6 +68,8 @@ pub struct State {
     pub allowed: Option<(bool, bool)>,
     pub system_keys: bool,
     pub ctrl_alt_del: bool,
+    /// Which way copies go.
+    pub clipboard: Policy,
     /// It's a phone, and one that only lets us watch.
     pub phone: bool,
     pub view_only: bool,
@@ -81,6 +86,8 @@ pub struct Viewer {
     state: Arc<Mutex<State>>,
     controls: Controls,
     pub slot: Arc<Slot>,
+    /// Files copied there, to save here.
+    pub transfers: Arc<Transfers>,
     received: Arc<AtomicUsize>,
     audio: Arc<Mutex<Option<PlayerControls>>>,
     drawn: Arc<Mutex<Instant>>,
@@ -110,6 +117,10 @@ impl Viewer {
         let slot: Arc<Slot> = Arc::default();
         let audio: Arc<Mutex<Option<PlayerControls>>> = Arc::default();
         let drawn = Arc::new(Mutex::new(Instant::now()));
+        let transfers = {
+            let ctx = ctx.clone();
+            Transfers::new(clip::DOWNLOADS, move || ctx.request_repaint())
+        };
 
         let queued = Arc::new(AtomicUsize::new(0));
         let jobs = decoder_thread(controls.clone(), state.clone(), slot.clone(), queued.clone(), ctx.clone());
@@ -120,7 +131,7 @@ impl Viewer {
         let received = Arc::new(AtomicUsize::new(0));
         let on = {
             let (state, ctx, received, controls) = (state.clone(), ctx.clone(), received.clone(), controls.clone());
-            let (memory, audio) = (memory.clone(), audio.clone());
+            let (memory, audio, transfers, title) = (memory.clone(), audio.clone(), transfers.clone(), place.title.clone());
             move |e: Event| {
                 // The busy ones first, without waiting on the screen's lock.
                 let e = match e {
@@ -138,6 +149,15 @@ impl Viewer {
                     }
                     e => e,
                 };
+                if let Event::Copied(mut offer, fetch) = e {
+                    if !clip::can_save() {
+                        offer.files.clear();
+                    }
+                    // (With no files it takes away what was offered before.)
+                    transfers.offer(0, &title, &offer, fetch.clone());
+                    clip::put(offer, fetch);
+                    return;
+                }
                 if let Event::Connected { host_name, fingerprint, .. } = &e {
                     let m = learn(host_name, fingerprint);
                     *screen.lock().unwrap() = m.get().screen;
@@ -148,7 +168,8 @@ impl Viewer {
                 }
                 let mut s = state.lock().unwrap();
                 match e {
-                    Event::Frame(_) | Event::Sound(_) => {}
+                    Event::Frame(_) | Event::Sound(_) | Event::Copied(..) => {}
+                    Event::Clipboard(p) => s.clipboard = p,
                     Event::Stream { stream_id, monitor, codec, color, width, height } => {
                         tracing::info!("stream {stream_id}: monitor {monitor}, {width}x{height}, {codec:?}, {color:?}");
                         s.stream = Some((monitor, width, height));
@@ -185,23 +206,31 @@ impl Viewer {
             }
         };
         let task = {
-            let (state, drawn) = (state.clone(), drawn.clone());
+            let (state, drawn, transfers) = (state.clone(), drawn.clone(), transfers.clone());
             rt.spawn(async move {
                 let away = async {
                     while drawn.lock().unwrap().elapsed() < AWAY {
+                        // Out of sight, but not done with it.
+                        if clip::choosing() || om_clip::leaving() || transfers.busy() {
+                            *drawn.lock().unwrap() = Instant::now();
+                        }
                         tokio::time::sleep(Duration::from_millis(500)).await;
                     }
                 };
+                // Android shows apps what's copied only while they're in front.
+                let look = clip::look(|| state.lock().unwrap().clipboard.send && drawn.lock().unwrap().elapsed() < AWAY / 2);
                 let phase = tokio::select! {
-                    e = view::run(&id, &to, &name, outbox, on) => Phase::Ended(e),
+                    e = view::run(&id, &to, &name, outbox, clip::copies(), on) => Phase::Ended(e),
                     _ = away => Phase::Away,
+                    _ = look => Phase::Away,
                 };
+                transfers.owner_gone(0);
                 tracing::info!("stopped watching: {phase:?}");
                 state.lock().unwrap().phase = phase;
                 ctx.request_repaint();
             })
         };
-        Self { place, memory, state, controls, slot, received, audio, drawn, task, rt: rt.handle().clone() }
+        Self { place, memory, state, controls, slot, transfers, received, audio, drawn, task, rt: rt.handle().clone() }
     }
 
     pub fn state(&self) -> MutexGuard<'_, State> {
@@ -294,6 +323,7 @@ impl Drop for Viewer {
     fn drop(&mut self) {
         // Disconnects; the computer lets go of anything still held down.
         self.task.abort();
+        clip::let_go();
     }
 }
 

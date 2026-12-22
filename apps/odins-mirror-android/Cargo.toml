@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 om-proto.workspace = true
+om-clip.workspace = true
 om-net.workspace = true
 om-remote.workspace = true
 om-ui.workspace = true

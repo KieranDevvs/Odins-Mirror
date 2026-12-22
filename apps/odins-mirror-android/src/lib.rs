@@ -6,6 +6,7 @@
 //! The little that only Java can do (capture the screen, touch for viewers) is
 //! in `java/`, reached through `phone`. `main.rs` opens the same app in a desktop window.
 
+mod clip;
 mod decode;
 mod friends;
 mod hands;

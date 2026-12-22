@@ -7,15 +7,16 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 
-/** The app's notifications: that the phone is shared, and that someone is asking to be let in. */
+/** The app's notifications: that the phone is shared, and that someone is asking to be let in or has sent files. */
 final class Notices {
     static final int SHARING = 1;
     private static final int ASKING = 2;
+    private static final int FILES = 3;
 
     private static NotificationManager manager(Context c) {
         NotificationManager m = c.getSystemService(NotificationManager.class);
         m.createNotificationChannel(new NotificationChannel("sharing", "While this phone is shared", NotificationManager.IMPORTANCE_LOW));
-        m.createNotificationChannel(new NotificationChannel("asking", "Someone wants to connect", NotificationManager.IMPORTANCE_HIGH));
+        m.createNotificationChannel(new NotificationChannel("asking", "Someone wants to connect, or sent files", NotificationManager.IMPORTANCE_HIGH));
         return m;
     }
 
@@ -49,10 +50,21 @@ final class Notices {
             m.cancel(ASKING);
             return;
         }
-        m.notify(ASKING, new Notification.Builder(c, "asking")
+        tell(c, m, ASKING, who, "Tap to answer.");
+    }
+
+    /** Files to save, which is done in the app. Empty: not any more. */
+    static void files(Context c, String what) {
+        NotificationManager m = manager(c);
+        if (what.isEmpty()) m.cancel(FILES);
+        else tell(c, m, FILES, what, "Tap to save them.");
+    }
+
+    private static void tell(Context c, NotificationManager m, int id, String what, String how) {
+        m.notify(id, new Notification.Builder(c, "asking")
                 .setSmallIcon(android.R.drawable.ic_menu_view)
-                .setContentTitle(who)
-                .setContentText("Tap to answer.")
+                .setContentTitle(what)
+                .setContentText(how)
                 .setContentIntent(open(c))
                 .setAutoCancel(true)
                 .build());

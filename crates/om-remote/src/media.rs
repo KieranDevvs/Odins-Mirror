@@ -69,6 +69,58 @@ pub fn receive(
     });
 }
 
+/// A frame arriving this much later than its spacing when captured was held
+/// up on the way (a resend, a queue): a hitch you'd see.
+const HITCH_US: i64 = 40_000;
+
+/// Notices frames that were held up on the way.
+#[derive(Default)]
+pub struct Hitches {
+    last: Option<(u64, Instant)>,
+}
+
+impl Hitches {
+    /// A frame captured at `capture_us` arrived: was it held up?
+    pub fn held_up(&mut self, capture_us: u64, now: Instant) -> bool {
+        let last = self.last.replace((capture_us, now));
+        last.is_some_and(|(cap, at)| now.duration_since(at).as_micros() as i64 - capture_us.saturating_sub(cap) as i64 > HITCH_US)
+    }
+}
+
+/// Smooth frame pacing: show frames one stream interval apart, instead of the
+/// moment each arrives. Network jitter then no longer shows as uneven motion,
+/// for about one frame of extra delay (never more than two: frames pile up
+/// only that far before the oldest are skipped).
+#[derive(Default)]
+pub struct Pacer {
+    /// When the next frame is due.
+    pub next: Option<Instant>,
+}
+
+impl Pacer {
+    /// Whether to show the oldest waiting frame now (`waiting` frames queued,
+    /// one every `interval`); updates the schedule if so.
+    pub fn due(&mut self, now: Instant, waiting: usize, interval: Duration) -> bool {
+        if waiting == 0 {
+            return false;
+        }
+        // A little early is fine: the display only shows it at its next refresh.
+        let slack = interval / 8;
+        match self.next {
+            Some(next) if now + slack < next => false,
+            // On schedule: keep the cadence. Fallen behind: start again from now.
+            Some(next) if now < next + interval => {
+                self.next = Some(next + interval);
+                true
+            }
+            _ => {
+                self.next = Some(now + interval);
+                true
+            }
+        }
+    }
+}
+
 /// The viewer's clock, in microseconds.
 pub fn clock_us() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -132,6 +184,23 @@ impl HostClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pacer_keeps_an_even_cadence() {
+        let iv = Duration::from_millis(16);
+        let t0 = Instant::now();
+        let mut p = Pacer::default();
+        assert!(!p.due(t0, 0, iv), "nothing waiting");
+        assert!(p.due(t0, 1, iv), "first frame at once");
+        // Two frames arrived together (jitter): the second waits its turn.
+        assert!(!p.due(t0 + Duration::from_millis(1), 1, iv));
+        assert!(p.due(t0 + Duration::from_millis(15), 1, iv), "a little early is fine");
+        assert_eq!(p.next, Some(t0 + iv * 2));
+        // Fell well behind (nothing arrived for a while): start again from now.
+        let late = t0 + Duration::from_millis(200);
+        assert!(p.due(late, 1, iv));
+        assert_eq!(p.next, Some(late + iv));
+    }
 
     #[test]
     fn trusts_the_quickest_ping() {

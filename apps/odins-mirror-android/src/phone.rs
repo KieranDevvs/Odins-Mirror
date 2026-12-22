@@ -26,7 +26,29 @@ pub enum Do<'a> {
     Press(Button),
     /// Say that someone wants to connect (empty: nobody does any more).
     Asking(&'a str),
-    Copy(&'a str),
+    /// Put text on the clipboard. `ours`: a person here copied it; otherwise it
+    /// came from the other side, and isn't offered back.
+    Copy { text: &'a str, ours: bool },
+    /// Put a picture on the clipboard: the PNG at this path, in `Cache`.
+    CopyImage(&'a str),
+    /// What a person has copied since the last time, if the app may see it
+    /// (only while it's in front): "text", or "image" and where the PNG is, on
+    /// the lines after. `skip`: it isn't wanted, only what comes after it.
+    Copied { skip: bool },
+    /// Have them choose files; `clip::picked` hears which.
+    Pick,
+    /// The folder for passing things about; empty when the app starts.
+    Cache,
+    /// Whether files can be saved to Downloads (Android 10 or later).
+    CanSave,
+    /// Make a file in Downloads ("pics/a.jpg"): answers with an open file's
+    /// number and, on the next line, a name for the two after this.
+    Create(&'a str),
+    Keep(&'a str),
+    Discard(&'a str),
+    ShowDownloads,
+    /// Say that there are files to save (empty: not any more).
+    Files(&'a str),
     /// Answered with every app: its package, a tab and its name, a line each.
     Apps,
     /// Open Android's accessibility settings.
@@ -110,7 +132,17 @@ impl Do<'_> {
             Do::Text(s) => (10, [0.0; 4], s),
             Do::Press(b) => (11, [b as i32 as f32, 0.0, 0.0, 0.0], ""),
             Do::Asking(who) => (12, [0.0; 4], who),
-            Do::Copy(s) => (13, [0.0; 4], s),
+            Do::Copy { text, ours } => (13, [yes(ours), 0.0, 0.0, 0.0], text),
+            Do::CopyImage(s) => (16, [0.0; 4], s),
+            Do::Copied { skip } => (17, [yes(skip), 0.0, 0.0, 0.0], ""),
+            Do::Pick => (18, [0.0; 4], ""),
+            Do::Cache => (19, [0.0; 4], ""),
+            Do::CanSave => (20, [0.0; 4], ""),
+            Do::Create(s) => (21, [0.0; 4], s),
+            Do::Keep(s) => (22, [1.0, 0.0, 0.0, 0.0], s),
+            Do::Discard(s) => (22, [0.0; 4], s),
+            Do::ShowDownloads => (23, [0.0; 4], ""),
+            Do::Files(s) => (24, [0.0; 4], s),
             Do::Apps => (14, [0.0; 4], ""),
             Do::ControlSettings => (15, [0.0; 4], ""),
             Do::AppSettings => (15, [1.0, 0.0, 0.0, 0.0], ""),
@@ -183,6 +215,15 @@ mod android {
                 1 => News::On,
                 _ => News::Failed(why.try_to_string(env)?),
             });
+            Ok(())
+        })
+        .resolve::<LogErrorAndDefault>()
+    }
+
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_io_github_kierandevvs_odinsmirror_Phone_picked<'a>(mut env: EnvUnowned<'a>, _: JClass<'a>, stage: jint, what: JString<'a>) {
+        env.with_env(|env| -> Result<()> {
+            crate::clip::picked(stage, &what.try_to_string(env)?);
             Ok(())
         })
         .resolve::<LogErrorAndDefault>()

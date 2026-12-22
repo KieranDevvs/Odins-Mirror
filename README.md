@@ -56,7 +56,7 @@
 - **Know when you're being watched** (optional). A coloured border around each screen someone is watching,
   that viewers don't see.
 - **Runs in the tray.** Close the window and the computer stays shared; right-click the tray icon to quit.
-- **Shared clipboard and file transfer.** Copy on one computer and paste on the other: text, images and files.
+- **Shared clipboard and file transfer.** Copy on one computer or phone and paste on the other: text, images and files.
   Copied files can be pasted in Explorer or saved from the app, with progress, on Windows, macOS and Linux
   alike. Both ways by default; the host can limit it to one way or turn it off.
 
@@ -107,7 +107,11 @@ their own capture, input and audio backends, but haven't been run on real machin
     <td align="center" valign="middle"><img src="docs/screenshots/phone-on-phone.png" width="300" alt="A phone's screen on another phone, with the menu open: Back, Home, Recent apps, Notifications, keyboard, sound and lock"><br><sub><b>A phone on a phone</b>: only what a phone can do is in the menu</sub></td>
   </tr>
   <tr>
-    <td align="center" valign="middle"><img src="docs/screenshots/phone-settings.png" width="300" alt="Settings for sharing a phone: frame rate, picture quality, text copied by viewers, sound and which apps, port"><br><sub><b>Android app › Settings</b>: how this phone is shared</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-files.png" width="300" alt="Files copied on a computer, offered on the phone with Save to Downloads"><br><sub><b>Android app</b>: files copied on the computer, to save on the phone</sub></td>
+    <td></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-settings.png" width="300" alt="Settings for sharing a phone: frame rate, picture quality, what viewers can copy to it, sound and which apps, port"><br><sub><b>Android app › Settings</b>: how this phone is shared</sub></td>
     <td align="center" valign="middle"><img src="docs/screenshots/phone-on-pc.png" alt="A phone's screen in a viewer window on a PC, with the menu open"><br><sub><b>A phone on a PC</b>: the same viewer window</sub></td>
   </tr>
   <tr>
@@ -439,7 +443,7 @@ phone's own hardware:
 
 Everything else is behind a round button floating over the picture. Drag it anywhere out of the way (it's remembered),
 and tap it to open its menu: each **Screen**; the phone's **Keyboard**; **Keyboard with a text box** (below); **Keys** it doesn't have (Esc, Ctrl, Alt, Win,
-arrows, F1 to F12), which stay up to use along with the picture; **Whole screen**, to undo zooming; **Sound**;
+arrows, F1 to F12), which stay up to use along with the picture; **Send files** ([copying](#clipboard)); **Whole screen**, to undo zooming; **Sound**;
 the computer's **Power** and **Displays**; **Send Ctrl+Alt+Del**; and **Disconnect**. Android's back
 gesture opens and closes the menu too, so a swipe near the edge doesn't end the session. Ctrl, Alt, Shift and Win stay
 down for the next key, so Ctrl and then C copies; the button has a green ring meanwhile, and an amber one when
@@ -493,7 +497,7 @@ switch their keyboard or mouse off, or to disconnect them.
 | Keyboard | Types into the field that has the cursor, in your own keyboard's layout. Esc is Back, Win is Home, Alt+Tab is Recent apps |
 | Menu | **Back**, **Home**, **Recent apps** and **Notifications**, in place of game mode |
 | Sound | Every app that allows it, but those you leave out (Android 10 or later) |
-| Clipboard | Text copied on a PC that's watching goes to the phone. Not the other way, and no pictures or files: Android doesn't let apps in the background read what's copied |
+| Clipboard | Text and pictures copied on a device that's watching go on the phone's clipboard, and files can be saved to Downloads (Android 10 or later). Not the other way: Android doesn't let apps in the background read what's copied |
 | Lock | From the menu, for devices it trusts. Newer versions of Android then stop sharing |
 
 What Android lets no app do isn't in a phone's menus: sleep, restart, turn off, wake up, displays, Ctrl+Alt+Del and
@@ -505,7 +509,7 @@ only change a field's text, without arrow keys or shortcuts.
 router to forward its port (UPnP). Hold a finger on This phone's name for its addresses, **Copy invite** and
 **Sharing details**, which says whether friends can see it and how it's reached.
 
-**Settings › Sharing** has the frame rate, picture quality, whether viewers can copy text to it, sound and
+**Settings › Sharing** has the frame rate, picture quality, whether viewers can copy text, pictures and files to it, sound and
 which apps it comes from, the port, and router forwarding.
 
 ### Clipboard
@@ -528,6 +532,12 @@ replaces anyone's clipboard.
     straight from the other computer, however big they are.
 
   The last few copies stay available, so copying something new doesn't break a save that's under way.
+
+**On a phone** that's [viewing a computer](#android-app), text and pictures go both ways as you copy them. What you copy in other
+apps is sent when you come back to the computer's screen, because Android only shows it to the app in front (and says
+that Odin's Mirror read it). What was copied before you opened the computer stays on the phone. Files copied there appear as a card
+under the picture, with **Save to Downloads** (Android 10 or later). To send files, use **Send files** in the floating button's menu and
+choose them: on the computer they're pasted or saved as any others, while the phone stays connected.
 
 Each fetch uses its own QUIC stream, so a big file never holds up the picture or input. The host refuses fetches
 its settings don't allow, paths from the other computer can't reach outside the folder they're saved to, and
@@ -638,6 +648,8 @@ PowerShell doesn't wait for GUI programs. Set `ODINS_MIRROR_CONFIG_DIR` to run a
 settings; the scripts use the same variable to find it. `ODINS_MIRROR_TEST_ADDRESS` shows another address in place of
 the PC's own, for screenshots. `ODINS_MIRROR_TEST_OFFSCREEN=1` opens the copy's windows far off the desktop, without
 taking the focus, so tests don't get in your way; they can still be driven and captured.
+`ODINS_MIRROR_TEST_CLIPBOARD=<folder>` has the copy use a folder instead of your clipboard: what's put in its `copy`
+folder counts as copied, and what the other side copies appears in `paste`.
 
 ## How it works
 
@@ -793,7 +805,10 @@ and Linux versions of the commands still need trying.
 Sharing a phone is new. It was tested between two Android 15 emulators and from the desktop app to one: pairing, asking,
 revoking while watched, touches, swipes, holding, typing, the text box, the phone's own user taking over, turning the
 phone, locking and stopping. It hasn't been on a real phone yet, nor on older versions of Android; its sound arrived but
-wasn't listened to, and copying text to a phone wasn't tried.
+wasn't listened to.
+
+Copying to and from phones is new as well: text, pictures, files and folders were tried between an emulator and a PC
+in both directions, and files from one emulator to another, all arriving intact. Pictures in other formats than PNG weren't tried.
 
 Accounts and friends on phones are new too: signing up, requests both ways, opening a friend's PC and phone, and sharing
 a phone with friends were tested between those emulators and a PC through a local identity server, on one network. Real

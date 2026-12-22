@@ -444,7 +444,7 @@ impl App {
         let Some(s) = self.service.clone() else { return };
         let transfers = s.state.transfers.clone();
         for item in transfers.list() {
-            card(ui, &format!("Files from {}", item.from), |ui| crate::transfers::show(ui, &transfers, &item));
+            card(ui, &format!("Files from {}", item.from), |ui| crate::ui_theme::transfers::show(ui, &transfers, &item));
             ui.add_space(8.0);
         }
         if transfers.busy() {

@@ -3,7 +3,7 @@
 //! When the other computer copies files (and the clipboard settings allow
 //! files), they're offered here as well as on the clipboard: a card in the
 //! app window (host) or the viewer window says who copied what, with **Save
-//! to Downloads**. Saving fetches each file over its own QUIC stream (the
+//! to Downloads** (`om_ui::transfers` draws it). Saving fetches each file over its own QUIC stream (the
 //! same fetches a paste in Explorer makes) with progress and Cancel. On
 //! Linux and macOS this is the way to receive files; on Windows it's an
 //! alternative to pasting in Explorer.
@@ -19,11 +19,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
-use egui::RichText;
 use om_proto::{ClipFile, ClipItem, ClipOffer};
 
-use crate::clipboard::Fetch;
-use crate::ui_theme::{self as t, BAD, GOOD, MUTED};
+use crate::Fetch;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Stage {
@@ -44,14 +42,14 @@ pub struct Incoming {
     pub from: String,
     serial: u64,
     files: Vec<ClipFile>,
-    total: u64,
+    pub total: u64,
     fetch: Arc<dyn Fetch>,
     stage: Mutex<Stage>,
-    done: AtomicU64,
+    pub done: AtomicU64,
     cancel: AtomicBool,
     /// The file being saved now.
-    current: Mutex<String>,
-    started: Mutex<Option<Instant>>,
+    pub current: Mutex<String>,
+    pub started: Mutex<Option<Instant>>,
 }
 
 impl Incoming {
@@ -73,13 +71,101 @@ impl Incoming {
     }
 
     /// The top-level names, for the card.
-    fn names(&self) -> Vec<&str> {
+    pub fn names(&self) -> Vec<&str> {
         self.files.iter().filter(|f| !f.path.contains('/')).map(|f| f.path.as_str()).collect()
+    }
+}
+
+/// Where saved files go. Paths are safe, relative parts; the first is one
+/// `free` gave.
+pub trait Place {
+    /// `name`, or one like it that isn't taken.
+    fn free(&self, name: &str) -> String;
+    fn folder(&self, path: &[&str]) -> Result<()>;
+    fn create(&self, path: &[&str]) -> Result<Box<dyn Saving>>;
+    /// Where that is, to tell people.
+    fn at(&self, path: &[&str]) -> PathBuf;
+}
+
+/// A file being saved: gone again if it's dropped before `keep`.
+pub trait Saving: Write {
+    fn keep(self: Box<Self>) -> Result<()>;
+}
+
+/// This app's way of saving and of showing what's saved.
+pub struct Saver {
+    pub place: fn() -> Result<Box<dyn Place>>,
+    pub show: fn(&Path),
+}
+
+/// The Downloads folder.
+pub const DOWNLOADS: Saver = Saver { place: || Ok(Box::new(Folder(downloads_dir()?))), show: show_in_folder };
+
+struct Folder(PathBuf);
+
+impl Place for Folder {
+    fn free(&self, name: &str) -> String {
+        unique_name(&self.0, name)
+    }
+
+    fn folder(&self, path: &[&str]) -> Result<()> {
+        let p = self.at(path);
+        std::fs::create_dir_all(&p).with_context(|| format!("create {}", p.display()))
+    }
+
+    fn create(&self, path: &[&str]) -> Result<Box<dyn Saving>> {
+        let path = self.at(path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        }
+        let partial = path.with_file_name(format!("{}.part", path.file_name().unwrap_or_default().to_string_lossy()));
+        let out = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&partial)?);
+        Ok(Box::new(Partial { out: Some(out), partial, path }))
+    }
+
+    fn at(&self, path: &[&str]) -> PathBuf {
+        path.iter().fold(self.0.clone(), |p, part| p.join(part))
+    }
+}
+
+struct Partial {
+    /// None once it's been kept.
+    out: Option<std::io::BufWriter<std::fs::File>>,
+    partial: PathBuf,
+    path: PathBuf,
+}
+
+impl Write for Partial {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.out.as_mut().map_or(Ok(0), |o| o.write(b))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.as_mut().map_or(Ok(()), |o| o.flush())
+    }
+}
+
+impl Saving for Partial {
+    fn keep(mut self: Box<Self>) -> Result<()> {
+        self.flush()?;
+        // Closed first: Windows renames no open files.
+        self.out = None;
+        std::fs::rename(&self.partial, &self.path)?;
+        Ok(())
+    }
+}
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        if self.out.take().is_some() {
+            let _ = std::fs::remove_file(&self.partial);
+        }
     }
 }
 
 /// Files offered by the other side(s), newest last.
 pub struct Transfers {
+    saver: Saver,
     list: Mutex<Vec<Arc<Incoming>>>,
     next: AtomicU64,
     /// Wakes the window showing the cards.
@@ -87,8 +173,8 @@ pub struct Transfers {
 }
 
 impl Transfers {
-    pub fn new(notify: impl Fn() + Send + Sync + 'static) -> Arc<Transfers> {
-        Arc::new(Transfers { list: Mutex::new(Vec::new()), next: AtomicU64::new(1), notify: Box::new(notify) })
+    pub fn new(saver: Saver, notify: impl Fn() + Send + Sync + 'static) -> Arc<Transfers> {
+        Arc::new(Transfers { saver, list: Mutex::new(Vec::new()), next: AtomicU64::new(1), notify: Box::new(notify) })
     }
 
     /// `owner` copied something: offer its files (if any), replacing that
@@ -148,7 +234,7 @@ impl Transfers {
         item.done.store(0, Ordering::Relaxed);
         let me = self.clone();
         std::thread::spawn(move || {
-            let stage = match downloads_dir().and_then(|dir| save_all(&item, &dir, &*me.notify)) {
+            let stage = match (me.saver.place)().and_then(|place| save_all(&item, &*place, &*me.notify)) {
                 Ok(first) => {
                     tracing::info!("saved files from {} to {}", item.from, first.display());
                     Stage::Done(first)
@@ -163,6 +249,10 @@ impl Transfers {
             (me.notify)();
         });
         (self.notify)();
+    }
+
+    pub fn show(&self, saved: &Path) {
+        (self.saver.show)(saved);
     }
 
     pub fn cancel(&self, id: u64) {
@@ -207,41 +297,32 @@ fn unique_name(dir: &Path, name: &str) -> String {
         .unwrap()
 }
 
-/// Save every file and folder of `item` under `dir`. Returns the first
-/// thing saved.
-fn save_all(item: &Incoming, dir: &Path, notify: &dyn Fn()) -> Result<PathBuf> {
-    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    // Each top-level name gets a free name in `dir` (never overwrite).
+/// Save every file and folder of `item`. Returns where the first thing went.
+fn save_all(item: &Incoming, place: &dyn Place, notify: &dyn Fn()) -> Result<PathBuf> {
+    // Each top-level name gets a free one (never overwrite).
     let mut tops: HashMap<String, String> = HashMap::new();
     let mut first = None;
     let mut last_notify = Instant::now();
+    let mut buf = vec![0u8; 1 << 20];
     for (i, f) in item.files.iter().enumerate() {
         if item.cancel.load(Ordering::Relaxed) {
             bail!("cancelled");
         }
-        let Some(parts) = safe_parts(&f.path) else {
-            tracing::warn!("skipped an unsafe path from the other computer: {:?}", f.path);
+        let Some(mut parts) = safe_parts(&f.path) else {
+            tracing::warn!("skipped an unsafe path from the other device: {:?}", f.path);
             continue;
         };
-        let top = tops.entry(parts[0].to_string()).or_insert_with(|| unique_name(dir, parts[0])).clone();
-        let mut path = dir.join(&top);
-        for p in &parts[1..] {
-            path.push(p);
-        }
-        first.get_or_insert_with(|| path.clone());
+        let top = tops.entry(parts[0].to_string()).or_insert_with(|| place.free(parts[0])).clone();
+        parts[0] = &top;
+        first.get_or_insert_with(|| place.at(&parts));
         if f.dir {
-            std::fs::create_dir_all(&path).with_context(|| format!("create {}", path.display()))?;
+            place.folder(&parts)?;
             continue;
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
         }
         *item.current.lock().unwrap() = f.path.clone();
         let (len, mut r) = item.fetch.open(item.serial, ClipItem::File(i as u32)).with_context(|| format!("fetch {}", f.path))?;
-        let partial = path.with_file_name(format!("{}.part", path.file_name().unwrap_or_default().to_string_lossy()));
-        let result = (|| -> Result<()> {
-            let mut out = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&partial)?);
-            let mut buf = vec![0u8; 1 << 20];
+        let mut save = || -> Result<()> {
+            let mut out = place.create(&parts)?;
             let mut got = 0u64;
             while got < len {
                 if item.cancel.load(Ordering::Relaxed) {
@@ -259,14 +340,9 @@ fn save_all(item: &Incoming, dir: &Path, notify: &dyn Fn()) -> Result<PathBuf> {
                     last_notify = Instant::now();
                 }
             }
-            out.flush()?;
-            Ok(())
-        })();
-        if let Err(e) = result {
-            let _ = std::fs::remove_file(&partial);
-            return Err(e.context(format!("save {}", f.path)));
-        }
-        std::fs::rename(&partial, &path).with_context(|| format!("save {}", path.display()))?;
+            out.keep()
+        };
+        save().with_context(|| format!("save {}", f.path))?;
     }
     first.context("nothing could be saved")
 }
@@ -335,131 +411,8 @@ pub fn bytes(n: u64) -> String {
     }
 }
 
-/// The inside of an offer's card: what was copied, and Save / progress /
-/// result. The caller draws the card around it ("Files from <name>").
-pub fn show(ui: &mut egui::Ui, transfers: &Arc<Transfers>, item: &Incoming) {
-    let id = item.id;
-    match item.stage() {
-        Stage::Offered => {
-            ui.label(format!("{} copied {}.", item.from, item.summary()));
-            let names = item.names();
-            let mut list = names.iter().take(3).copied().collect::<Vec<_>>().join(", ");
-            if names.len() > 3 {
-                list.push_str(&format!(" and {} more", names.len() - 3));
-            }
-            ui.label(RichText::new(list).small().color(MUTED));
-            ui.add_space(4.0);
-            buttons(ui, |ui| {
-                if t::button(ui, "Save to Downloads").clicked() {
-                    transfers.save(id);
-                }
-                if t::button(ui, "Dismiss").clicked() {
-                    transfers.dismiss(id);
-                }
-            });
-        }
-        Stage::Saving => {
-            let done = item.done.load(Ordering::Relaxed);
-            let frac = if item.total > 0 { done as f32 / item.total as f32 } else { 0.0 };
-            t::progress(ui, frac, ui.available_width());
-            let secs = item.started.lock().unwrap().map_or(0.0, |s| s.elapsed().as_secs_f64()).max(0.1);
-            let rate = done as f64 / secs;
-            let left = if rate > 1.0 { ((item.total.saturating_sub(done)) as f64 / rate) as u64 } else { 0 };
-            ui.label(format!("{} of {} - {}/s - {} left", bytes(done), bytes(item.total), bytes(rate as u64), duration(left)));
-            ui.label(RichText::new(item.current.lock().unwrap().clone()).small().color(MUTED));
-            ui.add_space(4.0);
-            buttons(ui, |ui| {
-                if t::button(ui, "Cancel").clicked() {
-                    transfers.cancel(id);
-                }
-            });
-        }
-        Stage::Done(path) => {
-            ui.colored_label(GOOD, format!("Saved {} to {}", item.summary(), path.parent().unwrap_or(&path).display()));
-            ui.add_space(4.0);
-            buttons(ui, |ui| {
-                if t::button(ui, "Dismiss").clicked() {
-                    transfers.dismiss(id);
-                }
-                if t::button(ui, "Show in folder").clicked() {
-                    show_in_folder(&path);
-                }
-            });
-        }
-        Stage::Failed(e) => {
-            ui.colored_label(BAD, format!("Couldn't save: {e}"));
-            ui.add_space(4.0);
-            buttons(ui, |ui| {
-                if t::button(ui, "Dismiss").clicked() {
-                    transfers.dismiss(id);
-                }
-                if t::button(ui, "Try again").clicked() {
-                    transfers.save(id);
-                }
-            });
-        }
-        Stage::Cancelled => {
-            ui.label(RichText::new("Cancelled. Files already saved are kept.").color(MUTED));
-            ui.add_space(4.0);
-            buttons(ui, |ui| {
-                if t::button(ui, "Dismiss").clicked() {
-                    transfers.dismiss(id);
-                }
-                if t::button(ui, "Save again").clicked() {
-                    transfers.save(id);
-                }
-            });
-        }
-    }
-}
-
-/// A framed window in a corner of the viewer, over the stream: what the
-/// host copied, with Save. Its close button dismisses everything that isn't
-/// being saved.
-pub fn corner(ctx: &egui::Context, transfers: &Arc<Transfers>, logo: Option<egui::TextureId>) {
-    let items = transfers.list();
-    if items.is_empty() {
-        return;
-    }
-    let title = match items.as_slice() {
-        [one] => format!("Files from {}", one.from),
-        many => format!("{} file transfers", many.len()),
-    };
-    egui::Area::new(egui::Id::unique("odins-mirror-transfers"))
-        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0))
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            ui.set_width(400.0);
-            let (_, actions) = t::form(ui, &title, logo, t::Controls::CloseOnly, false, |ui| {
-                for (n, item) in items.iter().enumerate() {
-                    if n > 0 {
-                        ui.add_space(6.0);
-                        t::separator(ui);
-                        ui.add_space(6.0);
-                    }
-                    if items.len() > 1 {
-                        ui.label(RichText::new(format!("From {}", item.from)).strong());
-                    }
-                    show(ui, transfers, item);
-                }
-            });
-            if actions.close {
-                for item in &items {
-                    transfers.dismiss(item.id);
-                }
-            }
-        });
-}
-
-/// A row of buttons on the right, primary added first (furthest right). One
-/// row high: `t::dialog_buttons` fills the height it's given, fine at the
-/// bottom of a dialog but not inside a card.
-fn buttons(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), egui::Layout::right_to_left(egui::Align::Center), add);
-}
-
 /// "1 min 20 s"
-fn duration(secs: u64) -> String {
+pub fn duration(secs: u64) -> String {
     match secs {
         0..=59 => format!("{secs} s"),
         60..=3599 => format!("{} min {} s", secs / 60, secs % 60),
@@ -490,6 +443,37 @@ mod tests {
         assert_eq!(unique_name(&dir, "a.txt"), "a (3).txt");
         std::fs::create_dir(dir.join("photos")).unwrap();
         assert_eq!(unique_name(&dir, "photos"), "photos (2)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct Given(&'static [u8], u64);
+
+    impl Fetch for Given {
+        fn open(&self, _: u64, _: ClipItem) -> Result<(u64, Box<dyn Read + Send>)> {
+            Ok((self.1, Box::new(self.0)))
+        }
+    }
+
+    /// Save one file "pics/a.jpg", said to be `len` long but really `data`.
+    fn saved(dir: &Path, data: &'static [u8], len: u64) -> Stage {
+        let file = |path: &str, dir| ClipFile { path: path.into(), dir, size: len, modified: 0 };
+        let t = Transfers::new(DOWNLOADS, || {});
+        t.offer(1, "a friend", &ClipOffer { serial: 1, files: vec![file("pics", true), file("pics/a.jpg", false)], ..Default::default() }, Arc::new(Given(data, len)));
+        let item = t.list()[0].clone();
+        let r = save_all(&item, &Folder(dir.to_path_buf()), &|| {});
+        r.map_or_else(|e| Stage::Failed(format!("{e:#}")), Stage::Done)
+    }
+
+    #[test]
+    fn a_half_saved_file_is_taken_away() {
+        let dir = std::env::temp_dir().join(format!("om-saving-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(saved(&dir, b"12345", 5), Stage::Done(dir.join("pics")));
+        assert_eq!(std::fs::read(dir.join("pics/a.jpg")).unwrap(), b"12345");
+        // The next goes beside it, and leaves nothing behind when it's cut short.
+        assert!(matches!(saved(&dir, b"123", 5), Stage::Failed(_)));
+        assert_eq!(std::fs::read_dir(dir.join("pics (2)")).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(dir.join("pics")).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

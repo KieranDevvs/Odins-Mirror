@@ -2,9 +2,11 @@
 //! other side's copy on the clipboard as an OLE data object (virtual files).
 
 use std::cell::RefCell;
+use std::io::Read;
 use std::mem::ManuallyDrop;
 use std::sync::{mpsc, Mutex};
 
+use om_proto::ClipItem;
 use windows::core::{implement, w, Ref, BOOL, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{
     DATA_S_SAMEFORMATETC, DV_E_FORMATETC, E_FAIL, E_NOTIMPL, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, OLE_E_ADVISENOTSUPPORTED, S_FALSE, S_OK,

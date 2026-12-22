@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use om_audio::playback::PlayerControls;
 use om_proto::{Auth, ClientMsg, Codec, ColorInfo, HostKind, HostMsg, InputEvent, MonitorDesc, MouseButton, PROTOCOL_VERSION};
-use om_remote::media::{self, HostClock};
+use om_remote::media::{self, HostClock, Pacer};
 use om_remote::pointer::PointerOut;
 use om_video::DecodedFrame;
 use tokio::sync::mpsc;
@@ -95,38 +95,6 @@ impl FrameQueue {
     }
 }
 
-/// Smooth frame pacing: show frames one stream interval apart, instead of the
-/// moment each arrives. Network jitter then no longer shows as uneven motion,
-/// for about one frame of extra delay (never more than two: frames pile up
-/// only that far before the oldest are skipped).
-#[derive(Default)]
-struct Pacer {
-    next: Option<Instant>,
-}
-
-impl Pacer {
-    /// Whether to show the oldest waiting frame now (`waiting` frames queued,
-    /// one every `interval`); updates the schedule if so.
-    fn due(&mut self, now: Instant, waiting: usize, interval: Duration) -> bool {
-        if waiting == 0 {
-            return false;
-        }
-        // A little early is fine: the display only shows it at its next refresh.
-        let slack = interval / 8;
-        match self.next {
-            Some(next) if now + slack < next => false,
-            // On schedule: keep the cadence. Fallen behind: start again from now.
-            Some(next) if now < next + interval => {
-                self.next = Some(next + interval);
-                true
-            }
-            _ => {
-                self.next = Some(now + interval);
-                true
-            }
-        }
-    }
-}
 /// Displayed frames going back to the decoder for their buffers to be reused.
 type Recycled = Arc<Mutex<Vec<DecodedFrame>>>;
 
@@ -142,17 +110,13 @@ struct Stats {
     /// Last 5 s average capture-to-display latency, for the overlay (0 = unknown).
     latency_avg_us: AtomicU64,
     /// Frames rebuilt from repair data instead of waiting for lost packets,
-    /// and frames held up on the way (see `HITCH_US`), since the start; and
+    /// and frames held up on the way (see `media::Hitches`), since the start; and
     /// both over the last 5 s, for the overlay.
     repaired: AtomicU64,
     hitches: AtomicU64,
     repaired_5s: AtomicU64,
     hitches_5s: AtomicU64,
 }
-
-/// A frame arriving this much later than its spacing when captured was held
-/// up on the way (a resend, a queue): a hitch you'd see.
-const HITCH_US: i64 = 40_000;
 
 pub fn run(args: ConnectArgs) -> Result<()> {
     let show_overlay = args.show_overlay;
@@ -172,7 +136,7 @@ pub fn run(args: ConnectArgs) -> Result<()> {
     let (net_tx, net_rx) = mpsc::unbounded_channel::<ClientMsg>();
     let transfers = {
         let proxy = proxy.clone();
-        crate::transfers::Transfers::new(move || {
+        om_clip::transfers::Transfers::new(om_clip::transfers::DOWNLOADS, move || {
             let _ = proxy.send_event(UiEvent::Transfers);
         })
     };
@@ -329,7 +293,7 @@ struct Net {
     stats: Arc<Stats>,
     audio_ctl: Arc<Mutex<Option<PlayerControls>>>,
     tx: mpsc::UnboundedSender<ClientMsg>,
-    transfers: Arc<crate::transfers::Transfers>,
+    transfers: Arc<om_clip::transfers::Transfers>,
     pointer: Arc<PointerOut>,
 }
 
@@ -473,20 +437,13 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
     let audio_tx = om_audio::playback::spawn(net.audio_ctl.clone(), memory.get().volume(), memory.get().muted)?;
 
     let stats = net.stats.clone();
-    // Frames that arrived much further apart than they were captured were
-    // held up on the way: a hitch you'd see.
-    let mut last: Option<(u64, Instant)> = None;
+    let mut hitches = media::Hitches::default();
     let on_frame = {
         let dec_tx = dec_tx.clone();
         move |f: media::Frame| {
-            let now = Instant::now();
-            if let Some((cap, at)) = last {
-                let late = now.duration_since(at).as_micros() as i64 - f.capture_us.saturating_sub(cap) as i64;
-                if late > HITCH_US {
-                    stats.hitches.fetch_add(1, Ordering::Relaxed);
-                }
+            if hitches.held_up(f.capture_us, Instant::now()) {
+                stats.hitches.fetch_add(1, Ordering::Relaxed);
             }
-            last = Some((f.capture_us, now));
             if f.repaired {
                 stats.repaired.fetch_add(1, Ordering::Relaxed);
             }
@@ -785,7 +742,7 @@ struct App {
     modifiers: ModifiersState,
     exit_reason: Option<String>,
     /// Files the host copied, shown as cards in a corner (overlay or not).
-    transfers: Arc<crate::transfers::Transfers>,
+    transfers: Arc<om_clip::transfers::Transfers>,
     /// Sends the mouse's position to the host.
     pointer: Arc<PointerOut>,
     /// Game mode is on and the window focused: the raw mouse thread sends
@@ -1090,7 +1047,7 @@ impl App {
             if overlay_on {
                 actions = overlay::show(ui.ctx(), &view, local);
             }
-            crate::transfers::corner(ui.ctx(), &transfers, logo);
+            crate::ui_theme::transfers::corner(ui.ctx(), &transfers, logo);
         });
         ov.state.handle_platform_output(&window, out.platform_output.clone());
         // egui asks for another frame straight away when it isn't settled yet
@@ -1512,27 +1469,5 @@ impl ApplicationHandler<UiEvent> for App {
         if let (true, false, DeviceEvent::MouseMotion { delta: (dx, dy) }) = (self.game_mode, self.raw_mouse, event) {
             self.pointer.add_rel(dx, dy);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pacer_keeps_an_even_cadence() {
-        let iv = Duration::from_millis(16);
-        let t0 = Instant::now();
-        let mut p = Pacer::default();
-        assert!(!p.due(t0, 0, iv), "nothing waiting");
-        assert!(p.due(t0, 1, iv), "first frame at once");
-        // Two frames arrived together (jitter): the second waits its turn.
-        assert!(!p.due(t0 + Duration::from_millis(1), 1, iv));
-        assert!(p.due(t0 + Duration::from_millis(15), 1, iv), "a little early is fine");
-        assert_eq!(p.next, Some(t0 + iv * 2));
-        // Fell well behind (nothing arrived for a while): start again from now.
-        let late = t0 + Duration::from_millis(200);
-        assert!(p.due(late, 1, iv));
-        assert_eq!(p.next, Some(late + iv));
     }
 }

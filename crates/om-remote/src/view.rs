@@ -5,10 +5,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use om_clip::{Fetch, Local, Policy, QuicFetch};
 use om_friends::route;
 use om_net::{Bytes, Identity};
-use om_proto::{Auth, ClientMsg, Codec, ColorInfo, CursorShape, HostKind, HostMsg, InputEvent, MonitorDesc, PROTOCOL_VERSION};
-use tokio::sync::mpsc;
+use om_proto::{Auth, ClientMsg, ClipOffer, Codec, ColorInfo, CursorShape, HostKind, HostMsg, InputEvent, MonitorDesc, PROTOCOL_VERSION};
+use tokio::sync::{mpsc, watch};
 
 use crate::media::{self, Frame, HostClock};
 use crate::pointer::PointerOut;
@@ -42,6 +43,10 @@ pub enum Event {
     /// `view_only`: a phone that can't be controlled until its user turns that on.
     Access { system_keys: bool, ctrl_alt_del: bool, view_only: bool },
     CursorShape(CursorShape),
+    /// Which way copies go, from this side's view: the host's choice.
+    Clipboard(Policy),
+    /// Something was copied there. Its image and files are fetched when wanted.
+    Copied(ClipOffer, Arc<dyn Fetch>),
     /// The host's pointer, normalised to the stream. Hidden: a game has it.
     Cursor { visible: bool, shape: u64, x: f32, y: f32 },
 }
@@ -84,10 +89,13 @@ pub struct Outbox {
     controls: Controls,
 }
 
+/// What's copied here, for the host.
+pub type Copies = watch::Receiver<Option<Arc<Local>>>;
+
 /// Connect and stay connected; returns why it ended. Dropping the future
-/// disconnects.
-pub async fn run(id: &Identity, to: &To, name: &str, out: Outbox, on: impl Fn(Event) + Send + Sync + 'static) -> Error {
-    match session(id, to, name, out, Arc::new(on)).await {
+/// disconnects. `copies` go to the host as they're made, if it takes them.
+pub async fn run(id: &Identity, to: &To, name: &str, out: Outbox, copies: Copies, on: impl Fn(Event) + Send + Sync + 'static) -> Error {
+    match session(id, to, name, out, copies, Arc::new(on)).await {
         Ok(()) => Error::Other("It ended the connection.".into()),
         Err(e) => e,
     }
@@ -108,6 +116,7 @@ async fn session(
     to: &To,
     name: &str,
     mut out: Outbox,
+    mut copies: Copies,
     on: Arc<impl Fn(Event) + Send + Sync + 'static>,
 ) -> Result<(), Error> {
     let c = out.controls;
@@ -151,6 +160,22 @@ async fn session(
         },
     );
 
+    // The host says which way copies go (nowhere until it does).
+    let policy = watch::channel(Policy::default()).0;
+    let _serve = AbortOnDrop(tokio::spawn(om_clip::serve(conn.clone(), copies.clone(), policy.subscribe())));
+    let _copies = AbortOnDrop(tokio::spawn({
+        let (policy, c) = (policy.subscribe(), c.clone());
+        copies.borrow_and_update();
+        async move {
+            while copies.changed().await.is_ok() {
+                let offer = copies.borrow_and_update().as_ref().and_then(|l| policy.borrow().outgoing(&l.offer));
+                if let Some(offer) = offer {
+                    c.send(ClientMsg::Clipboard(offer));
+                }
+            }
+        }
+    }));
+
     // Everything we send, and a ping twice a second.
     let clock = c.clock.clone();
     let _writer = AbortOnDrop(tokio::spawn(async move {
@@ -189,8 +214,18 @@ async fn session(
             HostMsg::CursorShape(s) => on(Event::CursorShape(s)),
             HostMsg::Cursor { visible, shape, x, y } => on(Event::Cursor { visible, shape, x, y }),
             HostMsg::Pong { nonce, host_us } => c.clock.answered(nonce, host_us),
-            // The clipboard isn't shared with phones; the rest is for other
-            // kinds of connection.
+            HostMsg::ClipboardAccess { to_viewer, from_viewer, files } => {
+                let p = Policy { send: from_viewer, receive: to_viewer, files };
+                policy.send_replace(p);
+                on(Event::Clipboard(p));
+            }
+            HostMsg::Clipboard(offer) => {
+                let offer = policy.borrow().incoming(offer);
+                if let Some(offer) = offer {
+                    on(Event::Copied(offer, Arc::new(QuicFetch { conn: conn.clone(), rt: tokio::runtime::Handle::current() })));
+                }
+            }
+            // For other kinds of connection.
             _ => {}
         }
     }

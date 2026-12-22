@@ -3602,6 +3602,7 @@ dependencies = [
  "getrandom 0.3.4",
  "image",
  "om-audio",
+ "om-clip",
  "om-friends",
  "om-host",
  "om-input",
@@ -3644,6 +3645,7 @@ dependencies = [
  "log",
  "ndk",
  "om-audio",
+ "om-clip",
  "om-friends",
  "om-host",
  "om-input",
@@ -3691,6 +3693,18 @@ dependencies = [
  "tracing-subscriber",
  "windows",
  "windows-core",
+]
+
+[[package]]
+name = "om-clip"
+version = "1.5.0"
+dependencies = [
+ "anyhow",
+ "om-net",
+ "om-proto",
+ "tokio",
+ "tracing",
+ "windows",
 ]
 
 [[package]]
@@ -3793,6 +3807,7 @@ name = "om-remote"
 version = "1.5.0"
 dependencies = [
  "anyhow",
+ "om-clip",
  "om-friends",
  "om-net",
  "om-proto",
@@ -3818,6 +3833,7 @@ name = "om-ui"
 version = "1.5.0"
 dependencies = [
  "egui",
+ "om-clip",
  "om-proto",
  "om-remote",
 ]

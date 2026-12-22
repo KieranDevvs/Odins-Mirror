@@ -14,6 +14,7 @@ import java.util.ArrayList;
 public class Main extends NativeActivity {
     private static final int ASK_PERMISSIONS = 1;
     private static final int ASK_SCREEN = 2;
+    private static final int ASK_FILES = 3;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -47,6 +48,14 @@ public class Main extends NativeActivity {
         if (code == ASK_PERMISSIONS) askForScreen();
     }
 
+    void chooseFiles() {
+        try {
+            startActivityForResult(Files.choose(), ASK_FILES);
+        } catch (android.content.ActivityNotFoundException e) {
+            Phone.picked(3, "There's no app here to choose files with.");
+        }
+    }
+
     private void askForScreen() {
         MediaProjectionManager m = getSystemService(MediaProjectionManager.class);
         // The whole screen: sharing one app would leave the viewer stuck in it.
@@ -58,6 +67,7 @@ public class Main extends NativeActivity {
 
     @Override
     protected void onActivityResult(int code, int result, Intent data) {
+        if (code == ASK_FILES) Files.chosen(result == RESULT_OK ? data : null);
         if (code != ASK_SCREEN) return;
         if (result != RESULT_OK || data == null) {
             Phone.state(Phone.STATE_OFF, "");

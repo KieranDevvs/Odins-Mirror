@@ -15,6 +15,7 @@ ffmpeg-static = ["ffmpeg", "om-video/ffmpeg-static"]
 
 [dependencies]
 om-proto.workspace = true
+om-clip.workspace = true
 om-input.workspace = true
 om-video.workspace = true
 om-net.workspace = true

@@ -14,6 +14,7 @@ use om_ui::menu::{self, Item, Menu};
 use om_ui::modal::{over, Question, THINK};
 use om_ui::{self as t, card, list_item, pill, ListItem, BAD, GOOD, MUTED, TEXT, WARN};
 
+use crate::clip;
 use crate::host::{Host, Sharing};
 use crate::phone::{self, Do};
 
@@ -295,8 +296,11 @@ impl Share {
             let mut mbps = c.bitrate_kbps / 1000;
             t::slider(ui, &mut mbps, 2..=40, 1.0, w, |v| format!("{v} Mbit/s"));
             c.bitrate_kbps = mbps * 1000;
-            t::checkbox(ui, &mut c.clipboard, "Viewers can copy text to it");
-            note(ui, "Text only, not files. What's copied on this phone stays here: Android doesn't let apps in the background read it.", MUTED);
+            t::checkbox(ui, &mut c.clipboard, "Viewers can copy text and pictures to it");
+            if clip::can_save() {
+                ui.add_enabled_ui(c.clipboard, |ui| t::checkbox(ui, &mut c.files, "And files, to save in Downloads"));
+            }
+            note(ui, "What's copied on this phone stays here: Android doesn't let apps in the background read it.", MUTED);
 
             t::separator(ui);
             t::checkbox(ui, &mut c.sound, "Share sound");

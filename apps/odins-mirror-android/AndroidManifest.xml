@@ -39,6 +39,12 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Lets apps paste the picture that a computer copied, and only that. -->
+        <provider
+            android:name=".Files"
+            android:authorities="io.github.kierandevvs.odinsmirror.copied"
+            android:exported="false"
+            android:grantUriPermissions="true" />
         <service
             android:name=".Sharing"
             android:exported="false"

@@ -1,8 +1,6 @@
 package io.github.kierandevvs.odinsmirror;
 
 import android.app.Activity;
-import android.content.ClipData;
-import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ResolveInfo;
@@ -34,6 +32,15 @@ final class Phone {
     private static final int CLIPBOARD = 13;
     private static final int APPS = 14;
     private static final int SETTINGS = 15;
+    private static final int CLIPBOARD_IMAGE = 16;
+    private static final int COPIED = 17;
+    private static final int PICK = 18;
+    private static final int CACHE = 19;
+    private static final int CAN_SAVE = 20;
+    private static final int CREATE = 21;
+    private static final int FINISH = 22;
+    private static final int DOWNLOADS = 23;
+    private static final int FILES = 24;
 
     /** The running app, for calls that need one. */
     static Context app;
@@ -55,6 +62,9 @@ final class Phone {
     /** Someone is using the phone itself. */
     static native void touched();
 
+    /** Files to send: 0 none were chosen, 1 being read, 2 their paths, 3 why it failed. */
+    static native void picked(int stage, String what);
+
     /** A video stream begins: its size, colours and the bytes every keyframe needs before it. */
     static native void format(int width, int height, boolean bt709, boolean full, byte[] head);
 
@@ -67,6 +77,7 @@ final class Phone {
     static void open(Main m) {
         app = m.getApplicationContext();
         main = m;
+        Files.begin();
         init(Phone.class);
         control(Control.now != null);
     }
@@ -87,7 +98,7 @@ final class Phone {
         }
     }
 
-    private static String run(int what, float a, float b, float c, float d, String s) {
+    private static String run(int what, float a, float b, float c, float d, String s) throws Exception {
         Sharing sharing = Sharing.now;
         Control control = Control.now;
         switch (what) {
@@ -129,7 +140,31 @@ final class Phone {
                 Notices.asking(app, s);
                 break;
             case CLIPBOARD:
-                app.getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("Odin's Mirror", s));
+                Files.copy(s, a != 0);
+                break;
+            case CLIPBOARD_IMAGE:
+                Files.copyImage(s);
+                break;
+            case COPIED:
+                return Files.copied(a != 0);
+            case PICK: {
+                Main m = main;
+                if (m != null) m.runOnUiThread(m::chooseFiles);
+                break;
+            }
+            case CACHE:
+                return Files.cache().toString();
+            case CAN_SAVE:
+                return Files.canSave() ? "yes" : "";
+            case CREATE:
+                return Files.create(s);
+            case FINISH:
+                return Files.finish(s, a != 0);
+            case DOWNLOADS:
+                Files.showDownloads();
+                break;
+            case FILES:
+                Notices.files(app, s);
                 break;
             case APPS:
                 return apps();

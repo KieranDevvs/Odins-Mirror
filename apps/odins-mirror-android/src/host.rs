@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use om_audio::{AudioFilter, FilterMode};
+use om_clip::transfers::{Stage, Transfers};
+use om_clip::{Policy, QuicFetch};
 use om_host::door::{Commands, Door, Seat, Visitor};
 use om_host::feed::{spawn_video_forwarder, Packet, RateLimits};
 use om_host::input::{input_loop, Allowed, Arrival, InputCmd};
@@ -29,6 +31,7 @@ use om_proto::{Auth, ClientMsg, Codec, ColorInfo, ColorMatrix, FrameHeader, Host
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, watch};
 
+use crate::clip;
 use crate::hands::Hands;
 use crate::phone::{self, Button, Do, News};
 
@@ -48,6 +51,8 @@ pub struct Config {
     pub filter: AudioFilter,
     /// Text viewers copy goes on this phone's clipboard.
     pub clipboard: bool,
+    /// And files they copy can be saved here.
+    pub files: bool,
     /// Ask the router to forward the port while sharing.
     pub upnp: bool,
 }
@@ -55,11 +60,17 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         let filter = AudioFilter { mode: FilterMode::Exclude, apps: vec!["com.discord".into()] };
-        Self { port: om_remote::DEFAULT_PORT, fps: 60, bitrate_kbps: 10_000, sound: true, filter, clipboard: true, upnp: true }
+        Self { port: om_remote::DEFAULT_PORT, fps: 60, bitrate_kbps: 10_000, sound: true, filter, clipboard: true, files: true, upnp: true }
     }
 }
 
 impl Config {
+    /// Android lets no app in the background see what's copied, so copies only
+    /// come in.
+    fn copies(&self) -> Policy {
+        Policy { send: false, receive: self.clipboard, files: self.files && clip::can_save() }
+    }
+
     fn load(path: &Path) -> Self {
         std::fs::read_to_string(path).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default()
     }
@@ -137,6 +148,9 @@ pub struct Host {
     seen: Mutex<Option<Instant>>,
     /// What the notification about whoever asks says now (empty: there's none).
     said: Mutex<String>,
+    /// Files viewers copied, to save here; and the notification about them.
+    pub transfers: Arc<Transfers>,
+    said_files: Mutex<String>,
     changed: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -147,13 +161,14 @@ impl Host {
         let config = Config::load(&path);
         let (input, input_rx) = std_mpsc::channel();
         let (lock_tx, locked) = watch::channel(false);
+        let encoder = om_audio::codec::OpusEncoder::new(128_000)?;
         std::thread::Builder::new().name("om-input".into()).spawn(move || {
             let mut hands = Hands::new(|d| {
                 phone::call(d);
             });
             input_loop(ArbiterConfig::default(), false, input_rx, lock_tx, move |ev, map| hands.event(ev, map));
         })?;
-        let host = Arc::new(Self {
+        let host = Arc::new_cyclic(|me: &std::sync::Weak<Self>| Self {
             door: Arc::new(Door::new(name, TrustStore::load(&dir.join("trusted.toml")))),
             locked,
             fingerprint: identity.fingerprint(),
@@ -173,10 +188,20 @@ impl Host {
             force_keyframe: Arc::default(),
             input,
             sound: broadcast::channel(64).0,
-            encoder: Mutex::new((om_audio::codec::OpusEncoder::new(128_000)?, 0)),
+            encoder: Mutex::new((encoder, 0)),
             watchers: Mutex::new(()),
             seen: Mutex::new(None),
             said: Mutex::default(),
+            transfers: Transfers::new(clip::DOWNLOADS, {
+                let me = me.clone();
+                move || {
+                    if let Some(h) = me.upgrade() {
+                        h.say_files();
+                        (h.changed)();
+                    }
+                }
+            }),
+            said_files: Mutex::default(),
             changed: Box::new(changed),
         });
         let h = Arc::downgrade(&host);
@@ -239,10 +264,27 @@ impl Host {
     /// The app is on screen, where whoever asks to connect is shown.
     pub fn on_screen(&self) {
         *self.seen.lock().unwrap() = Some(Instant::now());
+        if !self.said_files.lock().unwrap().is_empty() {
+            self.say_files();
+        }
+    }
+
+    fn seen(&self) -> bool {
+        self.seen.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+    }
+
+    fn say_files(&self) {
+        let offered = self.transfers.list().into_iter().rev().find(|i| i.stage() == Stage::Offered);
+        let what = offered.filter(|_| !self.seen()).map(|i| format!("{} copied {}", i.from, i.summary())).unwrap_or_default();
+        let mut said = self.said_files.lock().unwrap();
+        if *said != what {
+            phone::call(Do::Files(&what));
+            *said = what;
+        }
     }
 
     fn say_who_asks(&self) {
-        let seen = self.seen.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        let seen = self.seen();
         let who = match self.door.pending_approvals().as_slice() {
             [] => String::new(),
             _ if seen => String::new(),
@@ -534,8 +576,11 @@ impl Host {
                             }
                         }
                         ClientMsg::Clipboard(offer) => {
-                            if let Some(text) = offer.text.filter(|t| t.len() <= om_proto::MAX_CLIP_TEXT && self.config.borrow().clipboard) {
-                                tokio::task::spawn_blocking(move || phone::call(Do::Copy(&text)));
+                            let offer = self.config.borrow().copies().incoming(offer);
+                            if let Some(offer) = offer {
+                                let fetch = Arc::new(QuicFetch { conn: conn.clone(), rt: self.rt.clone() });
+                                self.transfers.offer(id, &name, &offer, fetch.clone());
+                                clip::put(offer, fetch);
                             }
                         }
                         // One screen, no Ctrl+Alt+Del; the rest isn't for viewers.
@@ -566,16 +611,15 @@ impl Host {
                     let _ = ctl.send(HostMsg::Access { system_keys: true, ctrl_alt_del: false, view_only: !on });
                 }
                 _ = config.changed() => {
-                    let (sound, from_viewer) = {
+                    let (sound, clip) = {
                         let c = config.borrow_and_update();
-                        (c.sound, c.clipboard)
+                        (c.sound, c.copies())
                     };
                     if said_sound.replace(sound) != Some(sound) {
                         let _ = ctl.send(HostMsg::Audio { enabled: sound });
                     }
-                    if said_clip.replace(from_viewer) != Some(from_viewer) {
-                        // Android lets no app in the background see what's copied.
-                        let _ = ctl.send(HostMsg::ClipboardAccess { to_viewer: false, from_viewer, files: false });
+                    if said_clip.replace(clip) != Some(clip) {
+                        let _ = ctl.send(HostMsg::ClipboardAccess { to_viewer: clip.send, from_viewer: clip.receive, files: clip.files });
                     }
                 }
                 _ = locked.changed() => {
@@ -607,6 +651,7 @@ impl Drop for Leave {
         let (host, id) = (self.0.clone(), self.1);
         let _ = host.input.send(InputCmd::ClientGone(id));
         host.door.leave(id);
+        host.transfers.owner_gone(id);
         let rt = host.rt.clone();
         rt.spawn_blocking(move || host.watchers_changed());
     }

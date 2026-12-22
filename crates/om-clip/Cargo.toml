@@ -1,0 +1,16 @@
+[package]
+name = "om-clip"
+description = "What two devices copy to each other (text, images, files), and saving the files, for both apps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+om-proto.workspace = true
+om-net.workspace = true
+anyhow.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util"] }
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }

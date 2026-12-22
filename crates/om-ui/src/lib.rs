@@ -18,6 +18,7 @@ pub mod computer;
 pub mod icon;
 pub mod menu;
 pub mod modal;
+pub mod transfers;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -122,7 +123,7 @@ pub fn use_touch() {
     TOUCH.store(true, Ordering::Relaxed);
 }
 
-fn touch() -> bool {
+pub fn touch() -> bool {
     TOUCH.load(Ordering::Relaxed)
 }
 
