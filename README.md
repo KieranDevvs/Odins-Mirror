@@ -531,7 +531,7 @@ and why if it isn't; the button gets an amber ring then.
 | Linux | Nothing more than viewers' mouse and keyboard do (`packaging/linux/install.sh`). No vibration |
 | macOS | Not possible: macOS only takes drivers approved by Apple |
 
-Both ends need a version after 1.6.3. ViGEmBus works, but its makers no longer update it, and some online games'
+Both ends need 1.7.0 or later. ViGEmBus works, but its makers no longer update it, and some online games'
 anti-cheat may turn virtual controllers away.
 
 The computer's own user can take the controller away from any viewer, in that viewer's menu. Unlike the mouse it isn't
