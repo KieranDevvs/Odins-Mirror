@@ -3764,8 +3764,10 @@ dependencies = [
  "anyhow",
  "om-net",
  "om-proto",
+ "serde",
  "thiserror 2.0.21",
  "tokio",
+ "toml",
  "tracing",
 ]
 

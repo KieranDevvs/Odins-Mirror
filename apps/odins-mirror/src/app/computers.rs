@@ -458,7 +458,7 @@ impl App {
             }
             m.separator();
             m.submenu(Item::new("Forget").bad().enabled(open.is_none()), |m| {
-                let detail = "It leaves this list, with its name and the identity it's known by.";
+                let detail = "It leaves this list, with its name, the identity it's known by and how you left its viewer.";
                 if m.ask(&format!("Forget {title}?"), detail, "Forget", Some(BAD), |_| {}) {
                     acts.push(Act::Ask(Question::new(format!("Forget {title}?"), detail), Sure::Forget(r.address.clone())));
                 }
@@ -581,6 +581,9 @@ impl App {
             Sure::Forget(address) => {
                 if self.controls.is_asking(&address) {
                     self.controls.stop_pairing();
+                }
+                if let Some(fp) = self.client.find(&address).and_then(|r| r.fingerprint.as_deref()) {
+                    om_remote::remember::forget(&crate::config_dir(), fp);
                 }
                 self.client.forget(&address);
                 self.sessions.retain(|s| s.address != address || s.status().is_open());

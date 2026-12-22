@@ -323,7 +323,7 @@ impl PopupWindow {
             self.shape.update_window(hwnd, ctx);
             let (Some(wa), Some((w, h))) = (win::work_area(), win::window_size(hwnd)) else { return };
             let m = (MARGIN * ctx.pixels_per_point()).round() as i32;
-            let pos = (wa.right - m - w, wa.bottom - m - h);
+            let pos = crate::automation::off_screen().map_or((wa.right - m - w, wa.bottom - m - h), |[x, y]| (x, y));
             if self.placed != Some(pos) {
                 win::move_to(hwnd, pos.0, pos.1);
                 self.placed = Some(pos);

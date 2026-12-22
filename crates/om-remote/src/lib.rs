@@ -6,6 +6,7 @@
 //! grants anything, and the host can take it back at any time.
 
 pub mod fleet;
+pub mod remember;
 pub mod media;
 pub mod pointer;
 pub mod view;

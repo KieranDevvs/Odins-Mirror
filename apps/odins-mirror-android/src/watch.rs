@@ -106,9 +106,6 @@ pub struct Watch {
     typing_seen: bool,
     /// Space below the app without the keyboard, in points.
     below: f32,
-    muted: bool,
-    /// Show how the video is doing.
-    details: bool,
     cursor: Option<(u64, egui::TextureHandle)>,
 }
 
@@ -220,8 +217,6 @@ impl Watch {
             typing: false,
             typing_seen: false,
             below: 0.0,
-            muted: false,
-            details: false,
             cursor: None,
         }
     }
@@ -303,7 +298,7 @@ impl Watch {
         let ctx = ui.ctx().clone();
         self.viewer.drawing();
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
-        self.viewer.set_muted(self.muted);
+        self.viewer.set_muted(self.viewer.memory.get().muted);
         let phase = self.viewer.state().phase.clone();
         if phase == Phase::Away {
             // Back from the background: pick up where it was.
@@ -558,6 +553,7 @@ impl Watch {
             });
             if let Some(i) = picked.flatten() {
                 self.viewer.select_monitor(screens[i]);
+                self.viewer.memory.set(|k| k.screen = Some(screens[i]));
                 (self.zoom, self.centre) = (1.0, Vec2::splat(0.5));
                 m.close();
             }
@@ -581,11 +577,14 @@ impl Watch {
             (self.zoom, self.centre) = (1.0, Vec2::splat(0.5));
         }
         if sound {
-            let mut on = !self.muted;
+            let mut on = !self.viewer.memory.get().muted;
             m.check("Sound", &mut on);
-            self.muted = !on;
+            self.viewer.memory.set(|k| k.muted = !on);
         }
-        m.check("Speed readings", &mut self.details);
+        let mut on = self.viewer.memory.get().readings;
+        m.check("Speed readings", &mut on);
+        self.viewer.memory.set(|k| k.readings = on);
+        self.viewer.memory.save();
         m.separator();
         let about = About { name: computer.title(), known: true, can_wake: false, this: "this phone" };
         if let Some(Picked::Do(ask)) = power_and_displays(m, &about, Some(&live), &mut self.force) {
@@ -675,9 +674,9 @@ impl Watch {
         let shown = r.intersect(area);
         let part = Rect::from_min_max(((shown.min - r.min) / size).to_pos2(), ((shown.max - r.min) / size).to_pos2());
         self.screen.draw(ui, &self.viewer.slot, shown, part);
-        if self.details || !self.viewer.slot.showing() {
+        if self.viewer.memory.get().readings || !self.viewer.slot.showing() {
             ui.scope_builder(UiBuilder::new().max_rect(area.shrink(12.0)), |ui| {
-                let wait = if self.details { "" } else { "Waiting for the picture...\n" };
+                let wait = if self.viewer.memory.get().readings { "" } else { "Waiting for the picture...\n" };
                 let text = format!("{wait}{sw}x{sh}, {}", self.viewer.report());
                 ui.add(egui::Label::new(RichText::new(text).color(MUTED).background_color(BACK)).wrap().selectable(false));
             });

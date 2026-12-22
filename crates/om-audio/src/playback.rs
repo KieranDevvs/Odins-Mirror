@@ -153,7 +153,8 @@ where
 }
 
 /// Opus decode + playback. The output device opens on the first packet.
-pub fn spawn(ctl_out: Arc<Mutex<Option<PlayerControls>>>) -> Result<mpsc::Sender<Vec<u8>>> {
+/// `volume` and `muted` hold from the very first sound.
+pub fn spawn(ctl_out: Arc<Mutex<Option<PlayerControls>>>, volume: f32, muted: bool) -> Result<mpsc::Sender<Vec<u8>>> {
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     std::thread::Builder::new().name("om-audio".into()).spawn(move || {
         let mut player: Option<Player> = None;
@@ -168,6 +169,8 @@ pub fn spawn(ctl_out: Arc<Mutex<Option<PlayerControls>>>) -> Result<mpsc::Sender
             if player.is_none() {
                 match Player::start() {
                     Ok(p) => {
+                        p.controls().set_volume(volume);
+                        p.controls().set_muted(muted);
                         *ctl_out.lock().unwrap() = Some(p.controls());
                         player = Some(p);
                     }

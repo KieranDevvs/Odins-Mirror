@@ -8,7 +8,9 @@ license.workspace = true
 [dependencies]
 om-proto.workspace = true
 om-net.workspace = true
+serde.workspace = true
 tokio.workspace = true
+toml = "1"
 thiserror.workspace = true
 anyhow.workspace = true
 tracing.workspace = true

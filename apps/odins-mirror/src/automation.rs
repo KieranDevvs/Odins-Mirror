@@ -26,6 +26,21 @@ use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, ViewportId};
 
 pub use om_ui::auto::*;
 
+/// `ODINS_MIRROR_TEST_OFFSCREEN=1`: test copies put their windows here, far off
+/// the desktop, and don't take the focus. They still draw, so scripts and
+/// screenshots work (a minimised window doesn't draw).
+pub fn off_screen() -> Option<[i32; 2]> {
+    (std::env::var("ODINS_MIRROR_TEST_OFFSCREEN").ok().as_deref() == Some("1")).then_some([-20_000, -20_000])
+}
+
+/// Applies that to one of our windows.
+pub fn place_for_test(b: egui::ViewportBuilder) -> egui::ViewportBuilder {
+    match off_screen() {
+        Some([x, y]) => b.with_position([x as f32, y as f32]).with_active(false).with_taskbar(false),
+        None => b,
+    }
+}
+
 // ---------------------------------------------------------------- server
 
 struct Request {

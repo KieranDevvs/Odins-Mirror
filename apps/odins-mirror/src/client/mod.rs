@@ -16,6 +16,7 @@ use om_remote::pointer::PointerOut;
 use om_video::DecodedFrame;
 use tokio::sync::mpsc;
 use om_remote::fleet::{Ask, Fleet, Live, Target};
+use om_remote::remember::Memory;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
@@ -155,9 +156,10 @@ const HITCH_US: i64 = 40_000;
 
 pub fn run(args: ConnectArgs) -> Result<()> {
     let show_overlay = args.show_overlay;
-    let allow_tearing = args.allow_tearing;
+    let (allow_tearing, smooth_video) = (args.allow_tearing, args.smooth_video);
     let send_system_keys = !args.keep_system_keys;
     let status_pipe = args.status_pipe;
+    let remember = !args.no_remember;
     let event_loop = EventLoop::<UiEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     let slot: FrameSlot = Arc::new(Mutex::new(FrameQueue { pacing: args.smooth_video, ..Default::default() }));
@@ -210,6 +212,9 @@ pub fn run(args: ConnectArgs) -> Result<()> {
         renderer: None,
         overlay: None,
         allow_tearing,
+        smooth_video,
+        remember,
+        memory: Memory::default(),
         overlay_visible: show_overlay,
         overlay_local: overlay::Local::new(false),
         remote,
@@ -248,6 +253,7 @@ pub fn run(args: ConnectArgs) -> Result<()> {
         inside: false,
     };
     event_loop.run_app(&mut app)?;
+    app.memory.save();
     let reason = app.exit_reason.unwrap_or_else(|| "closed".into());
     // Always in the log too, so a failed connection can be diagnosed afterwards.
     tracing::info!("viewer closed: {reason}");
@@ -286,7 +292,14 @@ fn start_raw_mouse(pointer: &Arc<PointerOut>, relative: &Arc<std::sync::atomic::
     false
 }
 
-/// Turn the errors an incompatible (older) host produces into a readable reason.
+/// See `automation::off_screen`.
+fn place_for_test(attrs: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
+    let Some([x, y]) = crate::automation::off_screen() else { return attrs };
+    #[cfg(windows)]
+    let attrs = winit::platform::windows::WindowAttributesExtWindows::with_skip_taskbar(attrs, true);
+    attrs.with_position(winit::dpi::PhysicalPosition::new(x, y)).with_active(false)
+}
+
 /// What the host has turned off for us, given (keyboard, mouse) allowed.
 fn input_off(allowed: (bool, bool)) -> Option<&'static str> {
     match allowed {
@@ -297,6 +310,7 @@ fn input_off(allowed: (bool, bool)) -> Option<&'static str> {
     }
 }
 
+/// Turn the errors an incompatible (older) host produces into a readable reason.
 fn incompatible_or(e: anyhow::Error) -> anyhow::Error {
     let s = format!("{e:#}");
     // An older host rejects our ALPN during TLS, or closes with its own reason.
@@ -564,7 +578,9 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
     }
 
     let dec_tx = spawn_decoder(net.proxy.clone(), net.slot.clone(), net.recycled.clone(), net.gpu_frames.clone(), net.stats.clone(), net.tx.clone())?;
-    let audio_tx = om_audio::playback::spawn(net.audio_ctl.clone())?;
+    // As this computer was left last time, from the first sound on.
+    let memory = Memory::open(&crate::config_dir(), &fp, !args.no_remember);
+    let audio_tx = om_audio::playback::spawn(net.audio_ctl.clone(), memory.get().volume(), memory.get().muted)?;
 
     let stats = net.stats.clone();
     // Frames that arrived much further apart than they were captured were
@@ -632,7 +648,7 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
         });
     }
 
-    let mut wanted_monitor = args.monitor.map(|m| m.saturating_sub(1));
+    let mut wanted_monitor = args.monitor.map(|m| m.saturating_sub(1)).or(memory.get().screen);
     while let Some(msg) = om_net::read_msg::<HostMsg>(&mut recv).await? {
         match msg {
             HostMsg::Monitors { list } => {
@@ -869,6 +885,10 @@ struct App {
     game_mode: bool,
     /// Start with tearing allowed (`--allow-tearing`).
     allow_tearing: bool,
+    smooth_video: bool,
+    /// How this computer was left, and whether to remember that.
+    memory: Memory,
+    remember: bool,
     modifiers: ModifiersState,
     exit_reason: Option<String>,
     /// Files the host copied, shown as cards in a corner (overlay or not).
@@ -931,9 +951,25 @@ impl App {
         }
     }
 
-    fn select_monitor(&self, index: u32) {
+    /// Set things as this computer was left last time (sound and screen are
+    /// seen to where the connection is made).
+    fn recall(&mut self, fingerprint: &str) {
+        self.memory = Memory::open(&crate::config_dir(), fingerprint, self.remember);
+        let kept = self.memory.get();
+        if let Some(on) = kept.smooth_video {
+            self.slot.lock().unwrap().pacing = on;
+            self.pacer = Pacer::default();
+        }
+        if let (Some(on), Some(r)) = (kept.allow_tearing, self.renderer.as_mut()) {
+            r.set_tearing(on);
+        }
+    }
+
+    fn select_monitor(&mut self, index: u32) {
         if self.monitors.iter().any(|m| m.index == index) && self.current_monitor != Some(index) {
             let _ = self.net.send(ClientMsg::SelectMonitor { index });
+            self.memory.set(|k| k.screen = Some(index));
+            self.memory.save();
         }
     }
 
@@ -1105,6 +1141,10 @@ impl App {
 
     /// Rebuild the overlay's egui output (only when visible and something changed).
     fn build_overlay(&mut self, el: &ActiveEventLoop) {
+        // Not on every step of a slider being dragged.
+        if self.overlay.as_ref().is_some_and(|o| !o.ctx.input(|i| i.pointer.any_down())) {
+            self.memory.save();
+        }
         self.update_rates();
         let (Some(window), Some(ov)) = (self.window.clone(), self.overlay.as_mut()) else { return };
         let audio = match (self.audio_enabled, self.audio_ctl.lock().unwrap().clone()) {
@@ -1174,11 +1214,13 @@ impl App {
                     if let Some(c) = self.audio_ctl.lock().unwrap().as_ref() {
                         c.set_volume(v)
                     }
+                    self.memory.set(|k| k.volume = Some(v).filter(|v| (v - 1.0).abs() > 0.001));
                 }
                 overlay::Action::SetMuted(m) => {
                     if let Some(c) = self.audio_ctl.lock().unwrap().as_ref() {
                         c.set_muted(m)
                     }
+                    self.memory.set(|k| k.muted = m);
                 }
                 overlay::Action::ToggleGameMode => self.toggle_game_mode(),
                 overlay::Action::CtrlAltDel => self.ctrl_alt_del(),
@@ -1186,6 +1228,8 @@ impl App {
                 overlay::Action::ToggleSmooth => {
                     let mut q = self.slot.lock().unwrap();
                     q.pacing = !q.pacing;
+                    let on = q.pacing;
+                    self.memory.set(|k| k.smooth_video = Some(on).filter(|on| *on != self.smooth_video));
                     tracing::info!("smooth frame pacing {}", if q.pacing { "on" } else { "off" });
                     self.pacer = Pacer::default();
                     self.overlay_dirty = true;
@@ -1194,6 +1238,7 @@ impl App {
                     if let Some(r) = self.renderer.as_mut() {
                         let on = !r.tearing();
                         r.set_tearing(on);
+                        self.memory.set(|k| k.allow_tearing = Some(on).filter(|on| *on != self.allow_tearing));
                         self.overlay_dirty = true;
                     }
                 }
@@ -1291,6 +1336,7 @@ impl ApplicationHandler<UiEvent> for App {
             .with_title("Odin's Mirror - connecting...")
             .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0))
             .with_window_icon(crate::branding::winit_icon());
+        let attrs = place_for_test(attrs);
         let window = Arc::new(el.create_window(attrs).expect("create window"));
         match crate::render::Renderer::new(window.clone(), self.allow_tearing) {
             Ok(r) => {
@@ -1334,6 +1380,7 @@ impl ApplicationHandler<UiEvent> for App {
             }
             UiEvent::Overlay => self.overlay_dirty = true,
             UiEvent::Connected { host_name, fingerprint } => {
+                self.recall(&fingerprint);
                 self.remote.connected(fingerprint);
                 self.waiting = None;
                 self.host_name = host_name;

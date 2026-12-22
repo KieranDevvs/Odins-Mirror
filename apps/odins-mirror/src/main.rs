@@ -172,6 +172,10 @@ pub struct ConnectArgs {
     /// motion on an uneven connection, about one frame more delay).
     #[arg(long)]
     pub smooth_video: bool,
+    /// Don't remember this computer's mute, volume, screen and picture settings
+    /// for next time, or use what was remembered.
+    #[arg(long)]
+    pub no_remember: bool,
     /// Name shown to the host.
     #[arg(long, default_value = "client")]
     pub name: String,

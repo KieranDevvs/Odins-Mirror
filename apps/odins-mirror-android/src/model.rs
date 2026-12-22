@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use om_net::Identity;
 use om_proto::HostStatus;
 use om_remote::fleet::{Fleet, Target};
+use om_remote::remember::Memory;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -42,6 +43,9 @@ struct Saved {
     device_name: Option<String>,
     /// Where the floating button is on a computer's screen (0..1 of the room).
     button: Option<[f32; 2]>,
+    /// Don't remember how each computer's viewer was left.
+    #[serde(default)]
+    no_remember: bool,
     #[serde(default)]
     computer: Vec<Computer>,
 }
@@ -74,6 +78,7 @@ pub struct Shared {
     pub pairing: Option<Pairing>,
     pub device_name: String,
     pub button: Option<[f32; 2]>,
+    pub no_remember: bool,
     /// Bumped to make an abandoned pairing attempt's news irrelevant.
     attempt: u64,
 }
@@ -90,7 +95,7 @@ pub struct Model {
 }
 
 fn save(s: &Shared, path: &Path) {
-    let saved = Saved { device_name: Some(s.device_name.clone()), button: s.button, computer: s.computers.clone() };
+    let saved = Saved { device_name: Some(s.device_name.clone()), button: s.button, no_remember: s.no_remember, computer: s.computers.clone() };
     if let Err(e) = saved.save(path) {
         eprintln!("save {}: {e:#}", path.display());
     }
@@ -104,6 +109,7 @@ impl Model {
         let shared = Shared {
             computers: saved.computer,
             button: saved.button,
+            no_remember: saved.no_remember,
             device_name: saved.device_name.unwrap_or(default_name),
             ..Default::default()
         };
@@ -132,6 +138,17 @@ impl Model {
         let mut s = self.get();
         s.device_name = name;
         save(&s, &self.path);
+    }
+
+    /// Whether viewers remember how they were left (sound, screen...).
+    pub fn set_remember(&self, on: bool) {
+        let mut s = self.get();
+        s.no_remember = !on;
+        save(&s, &self.path);
+    }
+
+    fn dir(&self) -> &Path {
+        self.path.parent().unwrap_or(Path::new("."))
     }
 
     /// Call a computer something else here (nothing: its own name).
@@ -208,8 +225,12 @@ impl Model {
 
     /// Show its screen and control it.
     pub fn watch(&self, c: &Computer) -> crate::viewer::Viewer {
-        let name = self.get().device_name.clone();
-        crate::viewer::Viewer::open(&self.rt, self.id.clone(), c.clone(), name, self.ctx.clone())
+        let (name, remember) = {
+            let s = self.get();
+            (s.device_name.clone(), !s.no_remember)
+        };
+        let memory = Memory::open(self.dir(), &c.fingerprint, remember);
+        crate::viewer::Viewer::open(&self.rt, self.id.clone(), c.clone(), name, memory, self.ctx.clone())
     }
 
     /// Take a computer off this phone's list. (The computer still trusts the
@@ -218,6 +239,7 @@ impl Model {
         let mut s = self.get();
         s.computers.retain(|c| c.fingerprint != fingerprint);
         self.fleet.forget(fingerprint);
+        om_remote::remember::forget(self.dir(), fingerprint);
         save(&s, &self.path);
     }
 }

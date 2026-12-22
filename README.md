@@ -223,6 +223,14 @@ the stream's frame rate, instead of the moment each arrives, so an uneven intern
 motion judder. It holds at most a frame or two (older ones are skipped if more pile up), for about one frame of
 extra delay.
 
+**It remembers how you left each computer.** Mute one, disconnect, and it's still muted when you come back; the
+same goes for the volume, which screen you were on, and smooth video and tearing if you changed them in the viewer.
+It goes by the computer's own identity, so it's the same whether you connect by address or through a friend. Forgetting
+a computer forgets this too. To start afresh every time, untick **Remember how I leave each computer's viewer** in
+Settings › This app (`--no-remember` on the command line).
+
+<p align="center"><img src="docs/screenshots/viewer-settings.png" alt="Viewer window settings: your name, system shortcuts, tearing, smooth video, and remembering how each computer's viewer was left"></p>
+
 **Copy-protected video** (Netflix, ITVX and other DRM streams played with hardware decoding) shows as a black box
 to viewers, as it does in every screen-capture app: Windows keeps protected video out of all capture paths.
 
@@ -411,7 +419,9 @@ down for the next key, so Ctrl and then C copies; the button has a green ring me
 someone at the computer is using it or has switched your keyboard or mouse off.
 
 Whoever is at the computer still has priority with the mouse, and can switch the phone's keyboard and mouse off, as
-for any viewer. **Speed readings** in the menu shows how the video is doing. If a phone's
+for any viewer. **Speed readings** in the menu shows how the video is doing. The app remembers, for each
+computer, whether its sound was on, which screen you were watching and whether the readings were up (Settings has a
+switch for that). If a phone's
 decoder gives no picture, the app tries another way of decoding by itself. The video stops while the app is in the
 background, and comes back with it. The on-screen keyboard can only type what's on a US keyboard: letters like é and
 signs like £ don't arrive.
@@ -520,7 +530,7 @@ odins-mirror service install              # system helper (see Access); also uni
 
 `host` options override the saved settings for that run: `--encoder auto|nvenc|amf|qsv|vaapi|videotoolbox|software`,
 `--codec h264|h265|av1`, `--fps`, `--bitrate` (kbit/s), `--capture auto|dxgi|xcap`, `--bind <ip:port>`,
-`--cooldown-ms`, `--block-keyboard`. `connect` takes `--monitor N`, `--show-overlay`, `--allow-tearing`,
+`--cooldown-ms`, `--block-keyboard`. `connect` takes `--monitor N`, `--show-overlay`, `--no-remember`, `--allow-tearing`,
 `--smooth-video` and
 `--keep-system-keys`.
 
@@ -552,7 +562,8 @@ Commands become ordinary egui input for the window (never the real mouse or keyb
 window in the background, though not while it's minimised. In PowerShell, use `scripts\ui.ps1 <command>`, since
 PowerShell doesn't wait for GUI programs. Set `ODINS_MIRROR_CONFIG_DIR` to run a separate test copy with its own
 settings; the scripts use the same variable to find it. `ODINS_MIRROR_TEST_ADDRESS` shows another address in place of
-the PC's own, for screenshots.
+the PC's own, for screenshots. `ODINS_MIRROR_TEST_OFFSCREEN=1` opens the copy's windows far off the desktop, without
+taking the focus, so tests don't get in your way; they can still be driven and captured.
 
 ## How it works
 
@@ -702,7 +713,7 @@ emulator with a test picture and logged input; its sound was received but not li
 works on a real Snapdragon phone; the floating button and the better pinch were only tried on the emulator. The macOS
 and Linux versions of the commands still need trying.
 
-The single list of computers, the menus and the Yes/No box are new. They were tested with scripted clicks in
+The single list of computers, the menus, the Yes/No box and remembering how each viewer was left are new. They were tested with scripted clicks in
 test copies, with friends through a local identity server, and on an Android 15 emulator.
 
 Next:

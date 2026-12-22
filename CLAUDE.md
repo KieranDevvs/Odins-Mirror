@@ -13,6 +13,8 @@ How to take them (never show the real desktop, wallpaper or real names and addre
 
 - Run a test copy with its own settings: `ODINS_MIRROR_CONFIG_DIR=<scratch folder>`,
   `ODINS_MIRROR_AUTOMATION=1`, and `COMPUTERNAME=GAMING-PC` for the host name.
+- Keep out of the user's way: `ODINS_MIRROR_TEST_OFFSCREEN=1` keeps the copy's windows off the desktop, and turn off or
+  mute the test host's audio unless the test needs it (viewers would echo what the PC is playing).
 - Drive it and capture with `scripts\ui.ps1` (`click`, `scroll`, `screenshot --in main <file>`). That captures
   only the window, even when it's behind others (not while minimised).
 - Crop to the content as the existing screenshots are, and keep fake data consistent with them (Living room PC,

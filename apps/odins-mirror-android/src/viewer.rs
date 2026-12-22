@@ -10,6 +10,7 @@ use om_audio::playback::PlayerControls;
 use om_net::Identity;
 use om_proto::{ClientMsg, CursorShape, InputEvent, MonitorDesc};
 use om_remote::media::Frame;
+use om_remote::remember::Memory;
 use om_remote::view::{self, Controls, Event};
 use om_remote::Error;
 
@@ -68,6 +69,8 @@ pub struct State {
 
 pub struct Viewer {
     pub computer: Computer,
+    /// How this computer was left last time.
+    pub memory: Memory,
     state: Arc<Mutex<State>>,
     controls: Controls,
     pub slot: Arc<Slot>,
@@ -83,7 +86,7 @@ enum Job {
 }
 
 impl Viewer {
-    pub fn open(rt: &tokio::runtime::Runtime, id: Arc<Identity>, computer: Computer, name: String, ctx: egui::Context) -> Self {
+    pub fn open(rt: &tokio::runtime::Runtime, id: Arc<Identity>, computer: Computer, name: String, memory: Memory, ctx: egui::Context) -> Self {
         let (controls, outbox) = Controls::new();
         let state: Arc<Mutex<State>> = Arc::default();
         let slot: Arc<Slot> = Arc::default();
@@ -92,10 +95,12 @@ impl Viewer {
 
         let queued = Arc::new(AtomicUsize::new(0));
         let jobs = decoder_thread(controls.clone(), state.clone(), slot.clone(), queued.clone(), ctx.clone());
-        let sound = om_audio::playback::spawn(audio.clone()).ok();
+        let sound = om_audio::playback::spawn(audio.clone(), memory.get().volume(), memory.get().muted).ok();
+        // The screen that was on last time, once the first one shows up.
+        let screen = Mutex::new(memory.get().screen);
         let received = Arc::new(AtomicUsize::new(0));
         let on = {
-            let (state, ctx, received) = (state.clone(), ctx.clone(), received.clone());
+            let (state, ctx, received, controls) = (state.clone(), ctx.clone(), received.clone(), controls.clone());
             move |e: Event| {
                 // The busy ones first, without waiting on the screen's lock.
                 let e = match e {
@@ -119,6 +124,9 @@ impl Viewer {
                     Event::Stream { stream_id, monitor, codec, color, width, height } => {
                         tracing::info!("stream {stream_id}: monitor {monitor}, {width}x{height}, {codec:?}, {color:?}");
                         s.stream = Some((monitor, width, height));
+                        if let Some(index) = screen.lock().unwrap().take().filter(|i| *i != monitor) {
+                            controls.send(ClientMsg::SelectMonitor { index });
+                        }
                         s.problem = None;
                         let _ = jobs.send(Job::Stream(stream_id, Format { codec, color, width, height }));
                     }
@@ -163,7 +171,7 @@ impl Viewer {
                 ctx.request_repaint();
             })
         };
-        Self { computer, state, controls, slot, received, audio, drawn, task }
+        Self { computer, memory, state, controls, slot, received, audio, drawn, task }
     }
 
     pub fn state(&self) -> MutexGuard<'_, State> {

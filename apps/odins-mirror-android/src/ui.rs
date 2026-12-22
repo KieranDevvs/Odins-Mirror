@@ -254,6 +254,14 @@ impl App {
             note(ui, "What computers call it when it asks to be trusted.", MUTED);
         });
         ui.add_space(4.0);
+        card(ui, "Viewing a computer", |ui| {
+            let mut on = !self.model.get().no_remember;
+            if t::checkbox(ui, &mut on, "Remember how I leave each one").changed() {
+                self.model.set_remember(on);
+            }
+            note(ui, "Sound, which screen and the speed readings are the same next time you open it.", MUTED);
+        });
+        ui.add_space(4.0);
         card(ui, "Odin's Mirror", |ui| note(ui, concat!("Version ", env!("CARGO_PKG_VERSION")), MUTED));
     }
 }

@@ -70,7 +70,7 @@ pub fn run(opts: Options) -> Result<()> {
         viewport = viewport.with_icon(Arc::new(icon));
     }
     let options = eframe::NativeOptions {
-        viewport: viewport
+        viewport: crate::automation::place_for_test(viewport)
             .with_title("Odin's Mirror")
             .with_inner_size([580.0, 800.0])
             .with_min_inner_size([460.0, 500.0])
@@ -324,7 +324,9 @@ impl App {
                 self.in_tray = false;
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            if crate::automation::off_screen().is_none() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
         }
     }
 
@@ -631,6 +633,14 @@ impl App {
                 .changed()
             {
                 self.client.smooth_video = smooth;
+                self.save_client();
+            }
+            let mut remember = !self.client.no_remember;
+            if t::checkbox(ui, &mut remember, "Remember how I leave each computer's viewer")
+                .on_hover_text("Mute, volume, which screen, and tearing or smooth video if you changed them there: the same next time you open that computer. Off, every viewer starts afresh.")
+                .changed()
+            {
+                self.client.no_remember = !remember;
                 self.save_client();
             }
         });

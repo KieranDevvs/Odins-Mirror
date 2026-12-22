@@ -462,6 +462,7 @@ pub fn run_window(uninstall: bool) -> Result<()> {
     if let Some(icon) = crate::branding::egui_icon() {
         viewport = viewport.with_icon(Arc::new(icon));
     }
+    let viewport = crate::automation::place_for_test(viewport);
     let options = eframe::NativeOptions { viewport, renderer: eframe::Renderer::Wgpu, ..Default::default() };
     eframe::run_native(
         "Odin's Mirror Setup",
