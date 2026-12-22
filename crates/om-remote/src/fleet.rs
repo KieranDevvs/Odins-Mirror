@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use om_net::Identity;
-use om_proto::{DisplayMode, HostCommand, HostStatus};
+use om_proto::{DisplayMode, HostCommand, HostKind, HostStatus};
 
 use crate::{Error, Remote};
 
@@ -100,12 +100,26 @@ impl Action {
 pub struct Ask {
     pub action: Action,
     pub force: bool,
+    /// It's to a phone.
+    pub phone: bool,
     since: Instant,
 }
 
 impl Ask {
     pub fn new(action: Action) -> Self {
-        Self { action, force: false, since: Instant::now() }
+        Self { action, force: false, phone: false, since: Instant::now() }
+    }
+
+    /// What to know before saying yes.
+    pub fn warning(&self) -> &'static str {
+        if self.phone {
+            // Locking is all that can be done to one.
+            return "Android may stop sharing when the phone locks. Someone then has to share it again there.";
+        }
+        if self.force {
+            return "Its programs are closed at once, and unsaved work is lost.";
+        }
+        self.action.warning()
     }
 
     /// It's been on screen long enough to be answered.
@@ -156,7 +170,11 @@ impl Live {
 /// "2 displays on, 1 person watching"
 pub fn describe(s: &HostStatus) -> String {
     let count = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-    format!("{}, {}", count(s.monitors.len(), "display on", "displays on"), count(s.viewers as usize, "person watching", "people watching"))
+    let what = match s.kind {
+        HostKind::Computer => count(s.monitors.len(), "display on", "displays on"),
+        HostKind::Phone => "Phone".into(),
+    };
+    format!("{what}, {}", count(s.viewers as usize, "person watching", "people watching"))
 }
 
 /// Checks computers and sends them commands in the background.

@@ -3604,6 +3604,7 @@ dependencies = [
  "igd-next",
  "image",
  "om-audio",
+ "om-host",
  "om-input",
  "om-net",
  "om-proto",
@@ -3648,6 +3649,7 @@ dependencies = [
  "log",
  "ndk",
  "om-audio",
+ "om-host",
  "om-input",
  "om-net",
  "om-proto",
@@ -3693,6 +3695,20 @@ dependencies = [
  "tracing-subscriber",
  "windows",
  "windows-core",
+]
+
+[[package]]
+name = "om-host"
+version = "1.5.0"
+dependencies = [
+ "anyhow",
+ "om-input",
+ "om-net",
+ "om-proto",
+ "serde",
+ "tokio",
+ "toml",
+ "tracing",
 ]
 
 [[package]]

@@ -22,6 +22,7 @@ om-remote.workspace = true
 om-audio.workspace = true
 om-sign.workspace = true
 om-ui.workspace = true
+om-host.workspace = true
 serde.workspace = true
 postcard.workspace = true
 ureq = { version = "2", default-features = false, features = ["tls"] }

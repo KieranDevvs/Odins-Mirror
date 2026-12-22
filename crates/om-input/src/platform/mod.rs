@@ -14,7 +14,7 @@
 use anyhow::Result;
 use om_proto::InputEvent;
 
-use crate::{HostActivity, Rect};
+use crate::{HostActivity, ScreenMap};
 
 #[cfg(windows)]
 mod windows;
@@ -33,25 +33,6 @@ use self::macos as imp;
 mod linux;
 #[cfg(target_os = "linux")]
 use self::linux as imp;
-
-/// Where the streamed monitor sits, used to turn normalised client coordinates
-/// into OS coordinates.
-#[derive(Debug, Clone, Copy)]
-pub struct ScreenMap {
-    /// The monitor being streamed.
-    pub monitor: Rect,
-    /// Bounding box of all monitors (needed by absolute-pointer devices on Linux).
-    pub desktop: Rect,
-}
-
-impl ScreenMap {
-    /// Normalised (0..1) monitor coordinates -> global desktop coordinates.
-    pub fn to_global(&self, nx: f32, ny: f32) -> (f64, f64) {
-        let nx = (nx as f64).clamp(0.0, 1.0);
-        let ny = (ny as f64).clamp(0.0, 1.0);
-        (self.monitor.x + nx * (self.monitor.w - 1.0), self.monitor.y + ny * (self.monitor.h - 1.0))
-    }
-}
 
 /// Process-wide setup that must run before any capture or input code
 /// (on Windows: per-monitor DPI awareness so all coordinates are physical pixels).

@@ -1,6 +1,8 @@
 //! Fingers on the picture, read as a trackpad: one finger moves the pointer,
 //! a tap clicks, tap-then-drag holds the left button, two fingers scroll or
 //! pinch, a two-finger tap right-clicks and a three-finger tap middle-clicks.
+//!
+//! On a picture of another phone, one finger touches what's under it instead.
 
 use egui::{Pos2, TouchPhase, Vec2};
 use om_proto::MouseButton;
@@ -9,6 +11,8 @@ use om_proto::MouseButton;
 pub enum Act {
     /// Move the pointer, in points the finger moved (sped up when it's quick).
     Move(Vec2),
+    /// Put the pointer under the finger (when touching directly).
+    At(Pos2),
     Button(MouseButton, bool),
     /// Two fingers moved this far together.
     Scroll(Vec2),
@@ -24,6 +28,9 @@ const RECENT: f32 = 40.0;
 const TAP: f64 = 0.25;
 /// A tap followed by a finger within this holds the button for a drag.
 const AGAIN: f64 = 0.3;
+/// Touching directly, a finger still for this long presses: until then it may
+/// be the first of two.
+const PRESS: f64 = 0.12;
 
 struct Finger {
     id: u64,
@@ -46,6 +53,8 @@ enum Mode {
 
 #[derive(Default)]
 pub struct Fingers {
+    /// One finger touches what's under it, rather than moving a pointer.
+    pub direct: bool,
     down: Vec<Finger>,
     mode: Mode,
     /// The most fingers down at once since the first, and when that came down.
@@ -64,6 +73,26 @@ impl Fingers {
     /// Follows finger `id` (it came down on the picture, not on a button).
     pub fn has(&self, id: u64) -> bool {
         self.down.iter().any(|f| f.id == id)
+    }
+
+    /// A finger that may turn out to be pressing: `resting` has the answer
+    /// this many seconds after `now`.
+    pub fn undecided(&self, now: f64) -> Option<f64> {
+        let waiting = self.direct && self.mode == Mode::Still && self.most == 1 && !self.down.is_empty();
+        waiting.then(|| (self.since + PRESS - now).max(0.0))
+    }
+
+    /// Press where a finger has rested for long enough.
+    pub fn resting(&mut self, now: f64) -> Vec<Act> {
+        match self.undecided(now) {
+            Some(left) if left <= 0.0 => self.press(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn press(&mut self) -> Vec<Act> {
+        self.mode = Mode::Dragging;
+        vec![Act::At(self.down[0].start), Act::Button(MouseButton::Left, true)]
     }
 
     /// One change to one finger, at `now` seconds.
@@ -95,12 +124,16 @@ impl Fingers {
                     return Vec::new();
                 }
                 let mut out = self.let_go();
-                if self.mode == Mode::Still && now - self.since < TAP {
+                let direct = self.direct && self.most == 1;
+                if self.mode == Mode::Still && (direct || now - self.since < TAP) {
                     let b = match self.most {
                         1 => MouseButton::Left,
                         2 => MouseButton::Right,
                         _ => MouseButton::Middle,
                     };
+                    if direct {
+                        out.push(Act::At(pos));
+                    }
                     out.extend([Act::Button(b, true), Act::Button(b, false)]);
                     self.tapped = (self.most == 1).then_some(now);
                 } else {
@@ -145,6 +178,15 @@ impl Fingers {
         let Some((mid0, apart0)) = before else {
             // What's left of a two-finger gesture doesn't move the pointer.
             if self.most > 1 && matches!(self.mode, Mode::Still | Mode::Scrolling | Mode::Zooming) {
+                return out;
+            }
+            if self.direct {
+                if self.mode == Mode::Still && from_start.length() >= SLOP {
+                    out = self.press();
+                }
+                if self.mode == Mode::Dragging {
+                    out.push(Act::At(pos));
+                }
                 return out;
             }
             if self.mode == Mode::Still {
@@ -208,6 +250,29 @@ mod tests {
     use TouchPhase::{End, Move, Start};
 
     const L: MouseButton = MouseButton::Left;
+
+    #[test]
+    fn on_a_phone_a_finger_touches() {
+        let (a, b, far) = (pos2(10.0, 10.0), pos2(10.0, 60.0), pos2(200.0, 10.0));
+        let mut f = Fingers { direct: true, ..Default::default() };
+        assert_eq!(f.touch(1, Start, a, 0.0), []);
+        assert_eq!(f.touch(1, End, a, 0.05), [Act::At(a), Act::Button(L, true), Act::Button(L, false)]);
+        // A swipe starts where the finger came down.
+        f.touch(1, Start, a, 1.0);
+        assert_eq!(f.touch(1, Move, b, 1.02), [Act::At(a), Act::Button(L, true), Act::At(b)]);
+        assert_eq!(f.touch(1, End, b, 1.1), [Act::Button(L, false)]);
+        // Holding still presses, and lets go with the finger.
+        f.touch(1, Start, a, 2.0);
+        assert!(f.undecided(2.0).is_some() && f.resting(2.05).is_empty());
+        assert_eq!(f.resting(2.2), [Act::At(a), Act::Button(L, true)]);
+        assert_eq!((f.undecided(2.3), f.touch(1, End, a, 3.0)), (None, vec![Act::Button(L, false)]));
+        // Two fingers never touch it.
+        f.touch(1, Start, a, 4.0);
+        f.touch(2, Start, far, 4.05);
+        assert!(f.resting(5.0).is_empty());
+        f.touch(1, End, a, 5.0);
+        assert!(f.touch(2, Move, b, 5.1).is_empty() && f.touch(2, End, b, 5.2).is_empty());
+    }
 
     #[test]
     fn tap_clicks_and_double_tap_double_clicks() {

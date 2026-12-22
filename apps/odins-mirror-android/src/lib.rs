@@ -1,13 +1,18 @@
 //! Odin's Mirror for Android: control computers that trust this phone, or send
 //! them one command at a time (sleep, turn off, switch displays…) without
-//! watching their screen.
+//! watching their screen; and share this phone with others.
 //!
-//! All Rust: Android's own `NativeActivity` runs `android_main`, and egui
-//! draws the app. `main.rs` opens the same app in a desktop window.
+//! Android's own `NativeActivity` runs `android_main`, and egui draws the app.
+//! The little that only Java can do (capture the screen, touch for viewers) is
+//! in `java/`, reached through `phone`. `main.rs` opens the same app in a desktop window.
 
 mod decode;
+mod hands;
+mod host;
 mod model;
+mod phone;
 mod picture;
+mod share;
 mod touch;
 mod typing;
 mod ui;

@@ -1,13 +1,45 @@
 //! "Are you sure?": a question over the whole window. Everything behind it is
 //! dimmed and doesn't react until it's answered.
 
-use egui::{vec2, Area, Context, Id, Key, Modifiers, Order, Rect, RichText, Sense};
+use egui::{vec2, Area, Context, Id, Key, Modifiers, Order, Rect, RichText, Sense, Ui};
 
 use crate::{black, card, safe_area, touch, touch_button, button, dialog_buttons, BACK, BAD, MUTED, TEXT};
 
 /// Yes can't be chosen sooner than this, so the second half of a double click
 /// on whatever opened the question isn't an answer to it.
 pub const THINK: f64 = 0.5;
+
+/// A card in the middle of the window, over everything, that dims what's behind
+/// it and keeps it from reacting.
+pub fn over(ctx: &Context, name: &str, title: &str, add: impl FnOnce(&mut Ui)) {
+    let id = Id::unique((name, ctx.viewport_id()));
+    let screen = ctx.content_rect();
+    let sheet = Area::new(id.with("sheet")).order(Order::Foreground).fixed_pos(screen.min).constrain(false).fade_in(false).show(ctx, |ui| {
+        let (r, _) = ui.allocate_exact_size(screen.size(), Sense::CLICK | Sense::DRAG);
+        ui.painter().rect_filled(r, 0.0, black(150));
+    });
+    ctx.move_to_top(sheet.response.layer_id);
+
+    let size_id = id.with("height");
+    let width = 360.0_f32.min(screen.width() - 24.0).floor();
+    let height: f32 = ctx.data(|d| d.get_temp(size_id)).unwrap_or(150.0);
+    let screen = safe_area(ctx);
+    let pos = (screen.center() - vec2(width, height) / 2.0).round();
+    let out = Area::new(id).order(Order::Foreground).fixed_pos(pos).constrain(false).fade_in(false).show(ctx, |ui| {
+        ui.set_width(width);
+        let back = ui.painter().add(egui::Shape::Noop);
+        card(ui, title, add);
+        let r = ui.min_rect();
+        // Solid behind the card, which leaves its title tab's corner open.
+        ui.painter().set(back, egui::Shape::rect_filled(Rect::from_min_max(r.min + vec2(0.0, 13.0), r.max), 0.0, BACK));
+    });
+    ctx.move_to_top(out.response.layer_id);
+    let h = out.response.rect.height();
+    if (h - height).abs() > 0.5 {
+        ctx.data_mut(|d| d.insert_temp(size_id, h));
+        ctx.request_discard("card sized to its content");
+    }
+}
 
 /// Something to be sure about. Keep it until `show` gives an answer.
 #[derive(Clone, Debug)]
@@ -38,67 +70,41 @@ impl Question {
                 }
             });
         }
-        let id = Id::unique(("om-question", ctx.viewport_id()));
-        let screen = ctx.content_rect();
-        let sheet = Area::new(id.with("sheet")).order(Order::Foreground).fixed_pos(screen.min).constrain(false).fade_in(false).show(ctx, |ui| {
-            let (r, _) = ui.allocate_exact_size(screen.size(), Sense::CLICK | Sense::DRAG);
-            ui.painter().rect_filled(r, 0.0, black(150));
-        });
-        ctx.move_to_top(sheet.response.layer_id);
-
-        let size_id = id.with("height");
-        let width = 360.0_f32.min(screen.width() - 24.0).floor();
-        let height: f32 = ctx.data(|d| d.get_temp(size_id)).unwrap_or(150.0);
-        let screen = safe_area(ctx);
-        let pos = (screen.center() - vec2(width, height) / 2.0).round();
         let mut answer = None;
-        let out = Area::new(id).order(Order::Foreground).fixed_pos(pos).constrain(false).fade_in(false).show(ctx, |ui| {
-            ui.set_width(width);
-            let back = ui.painter().add(egui::Shape::Noop);
-            card(ui, "Are you sure?", |ui| {
-                ui.add(egui::Label::new(RichText::new(&self.question).color(TEXT)).wrap());
-                if !self.detail.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(&self.detail).color(MUTED)).wrap());
-                }
-                ui.add_space(6.0);
-                let ready = now - since >= THINK;
-                if !ready {
-                    ctx.request_repaint_after_secs((THINK - (now - since)) as f32 + 0.01);
-                }
-                if touch() {
-                    ui.horizontal(|ui| {
-                        let w = (ui.available_width() - 8.0) / 2.0;
-                        if ui.add_enabled_ui(ready, |ui| touch_button(ui, "Yes", w, false, Some(BAD))).inner.clicked() {
-                            answer = Some(true);
-                        }
-                        if touch_button(ui, "No", w, false, None).clicked() {
+        over(ctx, "om-question", "Are you sure?", |ui| {
+            ui.add(egui::Label::new(RichText::new(&self.question).color(TEXT)).wrap());
+            if !self.detail.is_empty() {
+                ui.add(egui::Label::new(RichText::new(&self.detail).color(MUTED)).wrap());
+            }
+            ui.add_space(6.0);
+            let ready = now - since >= THINK;
+            if !ready {
+                ctx.request_repaint_after_secs((THINK - (now - since)) as f32 + 0.01);
+            }
+            if touch() {
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 8.0) / 2.0;
+                    if ui.add_enabled_ui(ready, |ui| touch_button(ui, "Yes", w, false, Some(BAD))).inner.clicked() {
+                        answer = Some(true);
+                    }
+                    if touch_button(ui, "No", w, false, None).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            } else {
+                let w = ui.available_width();
+                ui.allocate_ui(vec2(w, 26.0), |ui| {
+                    dialog_buttons(ui, |ui| {
+                        if button(ui, "No").clicked() {
                             answer = Some(false);
                         }
-                    });
-                } else {
-                    let w = ui.available_width();
-                    ui.allocate_ui(vec2(w, 26.0), |ui| {
-                        dialog_buttons(ui, |ui| {
-                            if button(ui, "No").clicked() {
-                                answer = Some(false);
-                            }
-                            if ui.add_enabled_ui(ready, |ui| button(ui, "Yes")).inner.clicked() {
-                                answer = Some(true);
-                            }
-                        })
-                    });
-                }
-            });
-            let r = ui.min_rect();
-            // Solid behind the card, which leaves its title tab's corner open.
-            ui.painter().set(back, egui::Shape::rect_filled(Rect::from_min_max(r.min + vec2(0.0, 13.0), r.max), 0.0, BACK));
+                        if ui.add_enabled_ui(ready, |ui| button(ui, "Yes")).inner.clicked() {
+                            answer = Some(true);
+                        }
+                    })
+                });
+            }
         });
-        ctx.move_to_top(out.response.layer_id);
-        let h = out.response.rect.height();
-        if (h - height).abs() > 0.5 {
-            ctx.data_mut(|d| d.insert_temp(size_id, h));
-            ctx.request_discard("question sized to its text");
-        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             answer = Some(false);
         }

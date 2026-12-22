@@ -140,6 +140,7 @@ impl Controls {
         if let Some((_, f)) = &self.link {
             for r in &mut client.recent {
                 if let Some(Ok(s)) = r.fingerprint.as_ref().and_then(|fp| f.get(fp).state) {
+                    r.phone = s.kind == om_proto::HostKind::Phone;
                     // For waking it when it's asleep.
                     if !s.wake.is_empty() && s.wake != r.wake {
                         r.wake = s.wake;
@@ -190,7 +191,7 @@ impl Controls {
     /// The Power and Displays menus of a computer. Returns what was picked:
     /// ask whether that's really meant, then `send` it.
     pub fn menus(&mut self, m: &mut Menu, r: &RecentHost, l: Option<&Live>) -> Option<(Target, Ask)> {
-        let about = About { name: r.title(), known: r.fingerprint.is_some(), can_wake: !r.wake.is_empty(), this: "this PC" };
+        let about = About { name: r.title(), known: r.fingerprint.is_some(), can_wake: !r.wake.is_empty(), this: "this PC", phone: r.phone };
         match power_and_displays(m, &about, l, &mut self.force)? {
             Picked::Do(ask) => Some((target(r)?, ask)),
             Picked::Wake => {

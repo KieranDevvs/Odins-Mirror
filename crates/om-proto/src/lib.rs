@@ -18,9 +18,9 @@ use serde::{Deserialize, Serialize};
 pub mod identity;
 
 /// Wire protocol version. Bump it whenever messages change shape.
-pub const PROTOCOL_VERSION: u32 = 14;
+pub const PROTOCOL_VERSION: u32 = 15;
 /// Oldest client protocol a host still accepts (raise when dropping support).
-pub const MIN_PROTOCOL_VERSION: u32 = 14;
+pub const MIN_PROTOCOL_VERSION: u32 = 15;
 /// Stable across versions on purpose: version mismatches are reported by the
 /// handshake below, with a readable reason, instead of failing TLS.
 pub const ALPN: &[u8] = b"odins-mirror";
@@ -378,6 +378,25 @@ pub enum ClientMsg {
     Control,
     /// After `Control`. `CommandResult` follows each.
     Command(HostCommand),
+    /// Press one of a phone's own buttons (`HostKind::Phone` only).
+    PhoneButton(PhoneButton),
+}
+
+/// What kind of host this is. A phone has one screen, touch instead of a
+/// mouse, and can't be put to sleep, turned off or woken from elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum HostKind {
+    #[default]
+    Computer,
+    Phone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PhoneButton {
+    Back,
+    Home,
+    Recents,
+    Notifications,
 }
 
 /// `HostMsg::Bye` reason for `ClientMsg::Control` from a device that isn't trusted.
@@ -410,10 +429,15 @@ pub enum DisplayMode {
 /// The host, as a trusted device sees it without watching.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HostStatus {
+    pub kind: HostKind,
     pub host_name: String,
     pub monitors: Vec<MonitorDesc>,
     pub viewers: u32,
     pub can_sleep: bool,
+    /// Turning off and restarting.
+    pub can_turn_off: bool,
+    pub can_lock: bool,
+    pub can_blank: bool,
     /// None where the displays can't be switched.
     pub display: Option<DisplayMode>,
     /// Network adapters, to wake the computer with (Wake-on-LAN).
@@ -425,7 +449,7 @@ pub enum HostMsg {
     /// The viewer's password or ticket checked out; the person at the host is
     /// now being asked to allow it. `Welcome` or `Bye` follows.
     AwaitingApproval,
-    Welcome { version: u32, host_name: String },
+    Welcome { version: u32, host_name: String, kind: HostKind },
     /// Monitors this client may pick from (sent after Welcome and whenever it changes).
     Monitors { list: Vec<MonitorDesc> },
     /// A (new) video stream is starting. Sent after Welcome and after every
@@ -451,6 +475,9 @@ pub enum HostMsg {
         system_keys: bool,
         /// `ClientMsg::SecureAttention` is honoured.
         ctrl_alt_del: bool,
+        /// The host can't be controlled at all: a phone whose user hasn't
+        /// turned that on.
+        view_only: bool,
     },
     /// Which way the clipboard is shared with this viewer. Sent after
     /// Welcome and whenever the host changes it.

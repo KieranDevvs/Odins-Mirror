@@ -174,7 +174,7 @@ fn advert(state: &HostState, port: u16, upnp: &Mutex<UpnpStatus>, public: Option
         _ => None,
     };
     HostAd {
-        name: state.host_name.clone(),
+        name: super::hostname(),
         fingerprint: state.fingerprint.clone(),
         lan: super::local_ip().map(|ip| SocketAddr::new(ip, port)).into_iter().collect(),
         public,

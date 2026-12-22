@@ -99,9 +99,11 @@ async fn next(conn: &Connection, recv: &mut RecvStream) -> Result<HostMsg, Error
         Ok(Some(HostMsg::Bye { reason })) if reason == om_proto::NOT_TRUSTED => Err(Error::NotTrusted),
         Ok(Some(HostMsg::Bye { reason })) => Err(Error::Other(format!("Refused: {reason}."))),
         Ok(Some(m)) => Ok(m),
-        Ok(None) => Err(Error::Other("The computer hung up.".into())),
+        Ok(None) => Err(Error::Other("It hung up.".into())),
         Err(e) => match conn.close_reason() {
             Some(ConnectionError::ApplicationClosed(c)) if c.reason == om_proto::REVOKED.as_bytes() => Err(Error::NotTrusted),
+            Some(ConnectionError::ApplicationClosed(c)) if c.reason.as_ref() == b"host stopped sharing" => Err(Error::Other("It's no longer shared.".into())),
+            Some(ConnectionError::ApplicationClosed(c)) if c.reason.as_ref() == b"disconnected by the host" => Err(Error::Other("You were disconnected there.".into())),
             Some(ConnectionError::TimedOut) => Err(Error::Unreachable),
             _ => Err(e.into()),
         },

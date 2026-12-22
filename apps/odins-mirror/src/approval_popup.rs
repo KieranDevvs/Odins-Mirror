@@ -199,15 +199,16 @@ fn trust_question(ui: &mut Ui, state: &HostState, r: &ApprovalRequest, asking: e
     });
     ui.label(RichText::new("If it shows a different one, someone is intercepting the connection: choose Deny.").small().color(WARN));
     let blocked = state.trust_blocked();
-    if let Some(why) = blocked {
-        ui.label(RichText::new(why).color(WARN));
+    if blocked {
+        // One of them could be the one clicking.
+        ui.label(RichText::new("Turn off viewers' Keyboard and Mouse first (This PC, Watching now), so only someone at this PC can say yes.").color(WARN));
     }
     if let Some(e) = ui.data(|d| d.get_temp::<String>(failed)) {
         ui.label(RichText::new(e).color(t::BAD));
     }
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        if ui.add_enabled_ui(blocked.is_none(), |ui| t::button(ui, "Codes match, trust it")).inner.clicked() {
+        if ui.add_enabled_ui(!blocked, |ui| t::button(ui, "Codes match, trust it")).inner.clicked() {
             if let Err(e) = state.trust(r.id) {
                 ui.data_mut(|d| d.insert_temp(failed, e));
             }

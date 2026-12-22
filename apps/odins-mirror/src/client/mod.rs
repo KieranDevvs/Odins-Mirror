@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use om_audio::playback::PlayerControls;
-use om_proto::{Auth, ClientMsg, Codec, ColorInfo, HostMsg, InputEvent, MonitorDesc, MouseButton, PROTOCOL_VERSION};
+use om_proto::{Auth, ClientMsg, Codec, ColorInfo, HostKind, HostMsg, InputEvent, MonitorDesc, MouseButton, PROTOCOL_VERSION};
 use om_remote::media::{self, HostClock};
 use om_remote::pointer::PointerOut;
 use om_video::DecodedFrame;
@@ -29,7 +29,7 @@ enum UiEvent {
     /// The host's user is deciding whether to let us in.
     /// Waiting for a yes; the pairing code to show meanwhile.
     Waiting(String),
-    Connected { host_name: String, fingerprint: String },
+    Connected { host_name: String, fingerprint: String, phone: bool },
     /// The overlay has something new to show (news about the computer itself,
     /// or a script's command).
     Overlay,
@@ -46,7 +46,7 @@ enum UiEvent {
     CursorShape(om_proto::CursorShape),
     Cursor(HostCursor),
     /// What the host lets us do beyond ordinary input.
-    Access { system_keys: bool, ctrl_alt_del: bool },
+    Access { system_keys: bool, ctrl_alt_del: bool, view_only: bool },
     /// Files offered by the host changed (or are being saved).
     Transfers,
     Closed(String),
@@ -238,6 +238,8 @@ pub fn run(args: ConnectArgs) -> Result<()> {
         allowed: (true, true),
         send_system_keys,
         ctrl_alt_del: false,
+        phone: false,
+        view_only: false,
         game_mode: false,
         modifiers: ModifiersState::empty(),
         exit_reason: None,
@@ -530,13 +532,13 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
                 }
                 let _ = net.proxy.send_event(UiEvent::Waiting(code));
             }
-            HostMsg::Welcome { host_name, .. } => {
+            HostMsg::Welcome { host_name, kind, .. } => {
                 tracing::info!("connected to {host_name}");
                 connected_to = host_name.clone();
                 if args.status_pipe {
                     report(&format!("connected {fp} {host_name}"));
                 }
-                let _ = net.proxy.send_event(UiEvent::Connected { host_name, fingerprint: fp.clone() });
+                let _ = net.proxy.send_event(UiEvent::Connected { host_name, fingerprint: fp.clone(), phone: kind == HostKind::Phone });
                 break;
             }
             HostMsg::Bye { reason } => bail!("host refused: {reason}"),
@@ -686,8 +688,8 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
             HostMsg::Cursor { visible, shape, x, y } => {
                 let _ = net.proxy.send_event(UiEvent::Cursor(HostCursor { visible, shape, x, y }));
             }
-            HostMsg::Access { system_keys, ctrl_alt_del } => {
-                let _ = net.proxy.send_event(UiEvent::Access { system_keys, ctrl_alt_del });
+            HostMsg::Access { system_keys, ctrl_alt_del, view_only } => {
+                let _ = net.proxy.send_event(UiEvent::Access { system_keys, ctrl_alt_del, view_only });
             }
             HostMsg::ClipboardAccess { to_viewer, from_viewer, files } => {
                 tracing::info!("clipboard: from the host {to_viewer}, to the host {from_viewer}, files {files}");
@@ -881,6 +883,9 @@ struct App {
     send_system_keys: bool,
     /// The host takes Ctrl+Alt+Del from us (Ctrl+Alt+End, or the overlay).
     ctrl_alt_del: bool,
+    /// The host is a phone, and one that only lets us watch.
+    phone: bool,
+    view_only: bool,
     /// Relative mouse + cursor grab, for games. Toggle with Ctrl+Alt+G.
     game_mode: bool,
     /// Start with tearing allowed (`--allow-tearing`).
@@ -980,13 +985,15 @@ impl App {
             None => "connecting...".to_string(),
         };
         let mut t = format!("Odin's Mirror - {}", if self.host_name.is_empty() { &status } else { &self.host_name });
-        if let Some(m) = self.current_monitor {
+        if let Some(m) = self.current_monitor.filter(|_| !self.phone) {
             t.push_str(&format!(" - monitor {}", m + 1));
         }
         if self.game_mode {
             t.push_str("  [game mode: Ctrl+Alt+G to release]");
         }
-        if let Some(off) = input_off(self.allowed) {
+        if self.view_only {
+            t.push_str("  - view only");
+        } else if let Some(off) = input_off(self.allowed) {
             t.push_str(&format!("  ⛔ the host turned off your {off}"));
         } else if self.locked {
             t.push_str("  ⛔ host is using the mouse");
@@ -1002,6 +1009,9 @@ impl App {
 
     /// Ctrl+Alt+G or the overlay button.
     fn toggle_game_mode(&mut self) {
+        if self.phone {
+            return; // Nothing there takes a mouse's movement.
+        }
         let on = !self.game_mode;
         if !on && self.cursor.host.is_some_and(|h| !h.visible) {
             // The host's pointer is still hidden: don't switch straight back.
@@ -1176,6 +1186,8 @@ impl App {
             host_locked: self.locked,
             input_off: input_off(self.allowed),
             ctrl_alt_del: self.ctrl_alt_del,
+            phone: self.phone,
+            view_only: self.view_only,
             logo: ov.logo.as_ref().map(|t| t.id()),
             computer: live.as_ref(),
         };
@@ -1224,6 +1236,9 @@ impl App {
                 }
                 overlay::Action::ToggleGameMode => self.toggle_game_mode(),
                 overlay::Action::CtrlAltDel => self.ctrl_alt_del(),
+                overlay::Action::Phone(b) => {
+                    let _ = self.net.send(ClientMsg::PhoneButton(b));
+                }
                 overlay::Action::Computer(ask) => self.remote.send(ask),
                 overlay::Action::ToggleSmooth => {
                     let mut q = self.slot.lock().unwrap();
@@ -1379,7 +1394,8 @@ impl ApplicationHandler<UiEvent> for App {
                 self.update_title();
             }
             UiEvent::Overlay => self.overlay_dirty = true,
-            UiEvent::Connected { host_name, fingerprint } => {
+            UiEvent::Connected { host_name, fingerprint, phone } => {
+                self.phone = phone;
                 self.recall(&fingerprint);
                 self.remote.connected(fingerprint);
                 self.waiting = None;
@@ -1393,7 +1409,8 @@ impl ApplicationHandler<UiEvent> for App {
             UiEvent::Stream { monitor, codec, width, height, fps } => {
                 self.current_monitor = Some(monitor);
                 self.stream_size = (width.max(1), height.max(1));
-                self.stream_desc = format!("Monitor {} - {width}x{height} - {codec:?} - {fps} fps target", monitor + 1);
+                let screen = if self.phone { "Phone".into() } else { format!("Monitor {}", monitor + 1) };
+                self.stream_desc = format!("{screen} - {width}x{height} - {codec:?} - {fps} fps target");
                 self.frame_interval = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
                 self.overlay_dirty = true;
                 self.update_title();
@@ -1407,7 +1424,9 @@ impl ApplicationHandler<UiEvent> for App {
                     w.request_redraw();
                 }
             }
-            UiEvent::Access { system_keys, ctrl_alt_del } => {
+            UiEvent::Access { system_keys, ctrl_alt_del, view_only } => {
+                self.view_only = view_only;
+                self.update_title();
                 self.ctrl_alt_del = ctrl_alt_del;
                 syskeys::set_enabled(system_keys && self.send_system_keys);
                 self.overlay_dirty = true;
@@ -1577,8 +1596,19 @@ impl ApplicationHandler<UiEvent> for App {
             }
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
                 let PhysicalKey::Code(code) = event.physical_key else { return };
-                // The host OS generates its own auto-repeat.
-                if event.repeat {
+                if self.phone && event.state == ElementState::Pressed {
+                    // Characters as this keyboard's layout has them: a phone
+                    // has no layout of its own.
+                    let m = self.modifiers;
+                    let shortcut = m.super_key() || m.control_key() != m.alt_key();
+                    if let Some(text) = event.text.as_ref().filter(|t| !shortcut && !t.chars().any(char::is_control)) {
+                        text.chars().for_each(|c| self.send(InputEvent::Text(c)));
+                        return;
+                    }
+                }
+                // A computer makes its own auto-repeat; a phone doesn't.
+                let modifier = matches!(code, KeyCode::ShiftLeft | KeyCode::ShiftRight | KeyCode::ControlLeft | KeyCode::ControlRight | KeyCode::AltLeft | KeyCode::AltRight);
+                if event.repeat && (!self.phone || modifier) {
                     return;
                 }
                 if let Some(key) = crate::keys::to_hid(code) {

@@ -1,0 +1,16 @@
+[package]
+name = "om-host"
+description = "What every host shares, computer or phone: who gets in, viewers' input, and sending them video"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+om-proto.workspace = true
+om-net.workspace = true
+om-input.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+toml = "1"

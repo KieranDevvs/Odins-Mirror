@@ -6,12 +6,9 @@
 //! input arbiter/injector, audio engine.
 
 mod border;
-mod congestion;
 mod cursor;
 mod test_input;
-mod input;
 pub mod power;
-pub mod trust;
 pub mod config;
 pub mod presence;
 pub mod upnp;
@@ -20,15 +17,19 @@ mod video;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use om_audio::CaptureControl;
-use input::{input_loop, InputCmd};
-pub use input::Allowed;
+use om_host::door::Door;
+pub use om_host::door::{ApprovalRequest, APPROVAL_TIMEOUT};
+use om_host::feed::spawn_video_forwarder;
+pub use om_host::input::Allowed;
+use om_host::input::{input_loop, Arrival, InputCmd};
+pub use om_host::{local_ip, trust};
 use om_input::{ArbiterConfig, ScreenMap};
 use om_net::quinn::{Connection, Endpoint};
 use om_proto::{Auth, ClientMsg, HostMsg, PROTOCOL_VERSION};
@@ -41,33 +42,15 @@ use presence::PresenceStatus;
 use upnp::{PortForward, UpnpStatus};
 
 use crate::account::SavedAccount;
-use video::{Packet, Pipeline, Pipelines};
+use video::{Pipeline, Pipelines};
 
-pub struct ClientInfo {
-    pub id: u64,
-    pub name: String,
-    pub addr: SocketAddr,
-    pub monitor: usize,
-    pub since: Instant,
-    /// Wakes the session to disconnect this viewer (see `HostState::disconnect`).
-    kick: Arc<tokio::sync::Notify>,
-    /// What this viewer may control (see `HostState::allow`).
-    allowed: watch::Sender<Allowed>,
-}
-
-impl ClientInfo {
-    pub fn allowed(&self) -> Allowed {
-        *self.allowed.borrow()
-    }
-}
-
-
+/// This PC as a host. What it shares with phones (who gets in and who is
+/// watching) is the [`Door`], reached as if it were part of this.
 pub struct HostState {
+    door: Arc<Door>,
     pub fingerprint: String,
-    pub host_name: String,
     pub config_path: PathBuf,
     pub config: watch::Sender<HostConfig>,
-    pub clients: Mutex<Vec<ClientInfo>>,
     pub audio: Arc<CaptureControl>,
     /// Live Opus bitrate (kbit/s); the encoder picks up changes on its next frame.
     audio_bitrate: Arc<AtomicU32>,
@@ -79,17 +62,10 @@ pub struct HostState {
     pipelines: Mutex<Arc<Pipelines>>,
     audio_tx: broadcast::Sender<Arc<Vec<u8>>>,
     input: std_mpsc::Sender<InputCmd>,
-    next_client: AtomicU64,
     /// Snapshot of running pipelines for the GUI (updated by the runtime).
     pub streams: Mutex<Vec<StreamInfo>>,
     /// One-time tickets for friends the identity server introduced: ticket -> (username, issued).
     pub tickets: Mutex<HashMap<String, (String, Instant)>>,
-    /// Viewers waiting for an answer, oldest first.
-    approvals: Mutex<Vec<Approval>>,
-    next_approval: AtomicU64,
-    /// Called when the approvals list changes, with `true` for a new request
-    /// (the app wakes its window and flashes the taskbar).
-    pub on_approvals_changed: Mutex<Option<Box<dyn Fn(bool) + Send + Sync>>>,
     /// This PC's clipboard, shared with viewers (None where unsupported).
     clipboard: Option<Arc<crate::clipboard::Clipboard>>,
     /// Files viewers copied, to save from the app.
@@ -97,8 +73,42 @@ pub struct HostState {
     /// The mouse pointer, for viewers to draw themselves (None where
     /// unsupported: it stays in the video then).
     cursor: Option<Arc<cursor::CursorWatch>>,
-    /// Devices let in without asking, and allowed to send commands.
-    pub trust: trust::TrustStore,
+}
+
+impl std::ops::Deref for HostState {
+    type Target = Door;
+
+    fn deref(&self) -> &Door {
+        &self.door
+    }
+}
+
+/// What trusted devices can do to this PC without watching it.
+struct Power(Arc<Pipelines>);
+
+impl om_host::door::Commands for Power {
+    fn status(&self, viewers: u32) -> om_proto::HostStatus {
+        om_proto::HostStatus {
+            kind: om_proto::HostKind::Computer,
+            host_name: hostname(),
+            monitors: self.0.descs(),
+            viewers,
+            can_sleep: power::can_sleep(),
+            can_turn_off: true,
+            can_lock: true,
+            can_blank: true,
+            display: power::display_mode(),
+            wake: power::wake_addresses(),
+        }
+    }
+
+    fn check(&self, cmd: om_proto::HostCommand) -> Result<()> {
+        power::check(cmd)
+    }
+
+    fn run(&self, cmd: om_proto::HostCommand) -> Result<()> {
+        power::run(cmd)
+    }
 }
 
 /// The clipboard policy for one viewer, from the host's side.
@@ -144,144 +154,7 @@ pub mod access {
 
 fn access_msg(a: &config::AccessConfig) -> HostMsg {
     let a = a.effective();
-    HostMsg::Access { system_keys: a.system_keys, ctrl_alt_del: a.ctrl_alt_del }
-}
-
-/// How long a viewer waits for the host's answer before being turned away.
-pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// A viewer asking to be let in, as shown to the person at this PC.
-#[derive(Clone, Debug)]
-pub struct ApprovalRequest {
-    pub id: u64,
-    /// Name the viewer gave (for friends: "username (machine)").
-    pub name: String,
-    /// Set when the identity server introduced them as a friend.
-    pub friend: Option<String>,
-    pub addr: SocketAddr,
-    pub since: Instant,
-    /// Asking to be trusted from now on, not to watch: only `HostState::trust`
-    /// says yes to that.
-    pub pairing: bool,
-    /// The device's proven fingerprint (none from a device without a key,
-    /// which can't be trusted).
-    pub fingerprint: Option<String>,
-    /// The same code is on the device's screen (see `om_net::pairing_code`).
-    pub code: String,
-}
-
-struct Approval {
-    req: ApprovalRequest,
-    reply: tokio::sync::oneshot::Sender<bool>,
-}
-
-enum Verdict {
-    Allowed,
-    Denied,
-    NoAnswer,
-    /// Too many waiting already (or this address already has one waiting).
-    Busy,
-    GaveUp,
-}
-
-/// Most viewers waiting for an answer at once, so nobody can flood the prompt.
-const MAX_WAITING: usize = 5;
-
-impl HostState {
-    /// Viewers currently waiting for an answer.
-    pub fn pending_approvals(&self) -> Vec<ApprovalRequest> {
-        self.approvals.lock().unwrap().iter().map(|a| a.req.clone()).collect()
-    }
-
-    /// Disconnect a viewer who is watching (they're told the host ended it).
-    pub fn disconnect(&self, id: u64) {
-        if let Some(c) = self.clients.lock().unwrap().iter().find(|c| c.id == id) {
-            c.kick.notify_one();
-        }
-    }
-
-    /// Give a watching viewer the keyboard and mouse, or take either away.
-    pub fn allow(&self, id: u64, allowed: Allowed) {
-        if let Some(c) = self.clients.lock().unwrap().iter().find(|c| c.id == id) {
-            c.allowed.send_replace(allowed);
-        }
-    }
-
-    /// Why trust can't be given right now, if it can't: a viewer with the
-    /// keyboard or mouse could be the one clicking.
-    pub fn trust_blocked(&self) -> Option<&'static str> {
-        let someone = self.clients.lock().unwrap().iter().any(|c| c.allowed() != Allowed { keyboard: false, mouse: false });
-        someone.then_some("Turn off viewers' Keyboard and Mouse first (This PC, Watching now), so only someone at this PC can say yes.")
-    }
-
-    /// Trust the device behind a waiting request from now on, and let it in.
-    /// The only way a device becomes trusted.
-    pub fn trust(&self, id: u64) -> Result<(), String> {
-        if let Some(why) = self.trust_blocked() {
-            return Err(why.into());
-        }
-        let req = self.approvals.lock().unwrap().iter().find(|a| a.req.id == id).map(|a| a.req.clone());
-        let req = req.ok_or("They're no longer waiting.")?;
-        let fp = req.fingerprint.ok_or("That device has no key to know it by.")?;
-        self.trust.grant(&fp, &req.name).map_err(|e| format!("{e:#}"))?;
-        self.finish(id, true);
-        Ok(())
-    }
-
-    /// Let a waiting viewer in this once, or turn them away.
-    pub fn answer(&self, id: u64, allow: bool) {
-        let pairing = self.approvals.lock().unwrap().iter().any(|a| a.req.id == id && a.req.pairing);
-        if allow && pairing {
-            return; // That takes `trust`.
-        }
-        self.finish(id, allow);
-    }
-
-    fn finish(&self, id: u64, allow: bool) {
-        let found = {
-            let mut list = self.approvals.lock().unwrap();
-            list.iter().position(|a| a.req.id == id).map(|i| list.remove(i))
-        };
-        if let Some(a) = found {
-            tracing::info!("{} '{}'", if allow { "allowed" } else { "declined" }, a.req.name);
-            let _ = a.reply.send(allow);
-        }
-        self.approvals_changed(false);
-    }
-
-    fn approvals_changed(&self, new: bool) {
-        if let Some(f) = self.on_approvals_changed.lock().unwrap().as_ref() {
-            f(new);
-        }
-    }
-
-    async fn ask(&self, name: &str, friend: Option<String>, pairing: bool, conn: &Connection) -> Verdict {
-        let addr = conn.remote_address();
-        let Ok(code) = om_net::pairing_code(conn) else { return Verdict::GaveUp };
-        let fingerprint = om_net::peer_fingerprint(conn);
-        let id = self.next_approval.fetch_add(1, Ordering::Relaxed);
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        let req = ApprovalRequest { id, name: name.to_string(), friend, addr, since: Instant::now(), pairing, fingerprint, code };
-        {
-            let mut list = self.approvals.lock().unwrap();
-            if list.len() >= MAX_WAITING || list.iter().any(|a| a.req.addr.ip() == addr.ip()) {
-                return Verdict::Busy;
-            }
-            list.push(Approval { req, reply });
-        }
-        self.approvals_changed(true);
-        let verdict = tokio::select! {
-            r = tokio::time::timeout(APPROVAL_TIMEOUT, rx) => match r {
-                Ok(Ok(true)) => Verdict::Allowed,
-                Ok(Ok(false)) => Verdict::Denied,
-                _ => Verdict::NoAnswer,
-            },
-            _ = conn.closed() => Verdict::GaveUp,
-        };
-        self.approvals.lock().unwrap().retain(|a| a.req.id != id);
-        self.approvals_changed(false);
-        verdict
-    }
+    HostMsg::Access { system_keys: a.system_keys, ctrl_alt_del: a.ctrl_alt_del, view_only: false }
 }
 
 #[derive(Clone)]
@@ -372,7 +245,7 @@ impl HostService {
         let (lock_tx, lock_rx) = watch::channel(false);
         let arb_cfg = arbiter_config(&cfg);
         let smooth = cfg.input.smooth_mouse;
-        std::thread::Builder::new().name("om-input".into()).spawn(move || input_loop(arb_cfg, smooth, input_rx, lock_tx))?;
+        std::thread::Builder::new().name("om-input".into()).spawn(move || input_loop(arb_cfg, smooth, input_rx, lock_tx, injector()))?;
         let monitor_tx = input_tx.clone();
         let test = om_video::test_screen::enabled();
         let host_monitor = om_input::spawn_host_monitor(move |a| {
@@ -394,12 +267,12 @@ impl HostService {
             format!("{e:#}")
         });
 
+        let trusted = trust::TrustStore::load(&crate::config_dir().join("trusted.toml"));
         let state = Arc::new(HostState {
+            door: Arc::new(Door::new(hostname(), trusted)),
             fingerprint: identity.fingerprint(),
-            host_name: hostname(),
             config_path,
             config,
-            clients: Mutex::new(Vec::new()),
             audio,
             audio_bitrate,
             audio_unavailable,
@@ -408,17 +281,12 @@ impl HostService {
             pipelines: Mutex::new(pipelines),
             audio_tx,
             input: input_tx,
-            next_client: AtomicU64::new(1),
             streams: Mutex::new(Vec::new()),
             tickets: Mutex::new(HashMap::new()),
-            approvals: Mutex::new(Vec::new()),
-            next_approval: AtomicU64::new(1),
-            on_approvals_changed: Mutex::new(None),
             clipboard: crate::clipboard::Clipboard::start(),
             // The app window checks for offers twice a second anyway.
             transfers: crate::transfers::Transfers::new(|| {}),
             cursor: cursor::spawn(),
-            trust: trust::TrustStore::load(&crate::config_dir().join("trusted.toml")),
         });
 
         rt.spawn(apply_config_changes(state.clone()));
@@ -564,6 +432,34 @@ impl HostService {
         let _ = self.rt.block_on(tokio::signal::ctrl_c());
         tracing::info!("Ctrl+C: stopping");
         self.stop_and_wait(Duration::from_secs(8));
+    }
+}
+
+/// Presses viewers' keys and moves the mouse for them, on the input thread.
+fn injector() -> impl FnMut(&om_proto::InputEvent, &ScreenMap) {
+    let test = om_video::test_screen::enabled();
+    let create = || if test { Ok(Box::new(test_input::TestInjector) as Box<dyn om_input::Injector>) } else { om_input::create_injector() };
+    let mut injector = match create() {
+        Ok(i) => Some(i),
+        Err(e) => {
+            tracing::error!("input injection unavailable, clients will be view-only: {e:#}");
+            None
+        }
+    };
+    move |ev, map| {
+        // Admin windows and the secure desktop are only reachable through the
+        // system helper (running as SYSTEM); everything else, or without it,
+        // is injected from here.
+        let a = access::get();
+        let secure = a.secure_desktop && access::secure_active();
+        if !test && (a.admin_windows || secure) && crate::helper::inject(std::slice::from_ref(ev), map, a.secure_desktop) {
+            return;
+        }
+        if let Some(inj) = injector.as_mut() {
+            if let Err(e) = inj.inject(ev, map) {
+                tracing::debug!("inject {ev:?}: {e:#}");
+            }
+        }
     }
 }
 
@@ -722,88 +618,25 @@ fn start_audio(ctl: &Arc<CaptureControl>, tx: broadcast::Sender<Arc<Vec<u8>>>, b
 // ---------------------------------------------------------------- clients
 
 async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
-    let (mut send, mut recv) = conn.accept_bi().await?;
-
-    // Version handshake first, in a layout every version understands.
-    let peer = tokio::time::timeout(Duration::from_secs(10), om_net::read_peer_version(&mut recv))
-        .await
-        .context("version handshake timeout")??;
-    let Some(peer) = peer else {
-        conn.close(om_net::CLOSE_INCOMPATIBLE.into(), b"incompatible Odin's Mirror version: update the app to connect");
-        bail!("client from an older version without the version handshake");
-    };
-    let verdict = om_proto::check_client_version(&peer);
-    om_net::send_handshake_reply(
-        &mut send,
-        &om_proto::HandshakeReply {
-            host: om_proto::PeerVersion::ours(),
-            accepted: verdict.is_ok(),
-            reason: verdict.clone().err().unwrap_or_default(),
-        },
-    )
-    .await?;
-    if let Err(reason) = verdict {
-        say_goodbye(&conn, &mut send).await;
-        bail!("refused client {} (protocol {}): {reason}", peer.app_version, peer.protocol);
-    }
-
-    let hello: ClientMsg = tokio::time::timeout(Duration::from_secs(10), om_net::read_msg(&mut recv))
-        .await
-        .context("hello timeout")??
-        .context("no hello")?;
-    // Who this is, as far as trust goes: proven by the handshake.
-    let device = om_net::peer_fingerprint(&conn);
-    // Watching starts here, before trust is looked at, so a revocation can't
-    // slip in between.
-    let changes = state.trust.watch();
-    let since = *changes.borrow();
-    let _guard = AbortOnDrop(tokio::spawn(cut_when_revoked(conn.clone(), state.clone(), device.clone(), changes, since)));
-    let (version, name, auth) = match hello {
-        ClientMsg::Hello { version, name, auth } => (version, name, auth),
-        ClientMsg::Pair { name } => return pair(conn, send, state, &name, device).await,
-        ClientMsg::Control => return control(conn, send, recv, state, device).await,
-        _ => bail!("expected Hello"),
-    };
-    if version != PROTOCOL_VERSION {
-        om_net::write_msg(
-            &mut send,
-            &HostMsg::Bye { reason: format!("protocol {version} unsupported, need {PROTOCOL_VERSION}") },
-        )
-        .await?;
-        say_goodbye(&conn, &mut send).await;
-        bail!("client protocol mismatch");
-    }
+    let Some(mut visitor) = state.door.meet(&conn, Arc::new(Power(state.pipelines()))).await? else { return Ok(()) };
     // A friend's ticket proves who they are (the identity server vouches);
     // anyone else is just the name they typed.
-    let mut name = clean_name(&name);
-    let friend = match auth {
+    let friend = match &visitor.auth {
         Auth::Direct => None,
-        Auth::Ticket(ticket) => match take_ticket(&state, &ticket).await {
+        Auth::Ticket(ticket) => match take_ticket(&state, ticket).await {
             Some(friend) => {
-                name = format!("{friend} ({name})");
+                visitor.name = format!("{friend} ({})", visitor.name);
                 Some(friend)
             }
             None => {
                 let reason = "the introduction expired; try connecting again";
-                om_net::write_msg(&mut send, &HostMsg::Bye { reason: reason.into() }).await?;
-                say_goodbye(&conn, &mut send).await;
+                om_host::door::refuse(&conn, &mut visitor.send, reason).await?;
                 bail!("friend ticket refused from {}: {reason}", conn.remote_address());
             }
         },
     };
-
-    // Nobody gets in without the person at this PC saying yes: now, or
-    // earlier by trusting the device.
-    if let Some(d) = state.trust.find(device.as_deref()) {
-        // The name it was trusted by, not what it calls itself today.
-        name = d.name;
-        state.trust.seen(&d.fingerprint);
-        tracing::info!("letting '{name}' in from {}: trusted", conn.remote_address());
-    } else {
-        wait_for_yes(&conn, &mut send, &state, &name, friend, false).await?;
-    }
-
-    let id = state.next_client.fetch_add(1, Ordering::Relaxed);
+    state.admit(&conn, &mut visitor, friend).await?;
+    let om_host::door::Visitor { mut send, mut recv, name, guard: _guard, .. } = visitor;
     tracing::info!("client '{name}' connected from {}", conn.remote_address());
 
     // All control writes go through one task.
@@ -815,7 +648,7 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
             }
         }
     });
-    let _ = ctl_tx.send(HostMsg::Welcome { version: PROTOCOL_VERSION, host_name: state.host_name.clone() });
+    let _ = ctl_tx.send(HostMsg::Welcome { version: PROTOCOL_VERSION, host_name: hostname(), kind: om_proto::HostKind::Computer });
     let _ = ctl_tx.send(HostMsg::Monitors { list: state.pipelines().descs() });
     let mut access_now = state.config.borrow().access.effective();
     let _ = ctl_tx.send(access_msg(&access_now));
@@ -823,19 +656,9 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
     let _ = ctl_tx.send(clip_access_msg(*clip_tx.borrow()));
     let mut keys = om_input::shortcuts::SystemKeyFilter::default();
 
-    let mut session = Session { id, conn: conn.clone(), ctl: ctl_tx.clone(), video: None, pipeline: None, map: watch::channel(None).0 };
     let initial = state.pipelines().default_monitor();
-    let kick = Arc::new(tokio::sync::Notify::new());
-    let (allowed_tx, mut allowed) = watch::channel(Allowed::default());
-    state.clients.lock().unwrap().push(ClientInfo {
-        id,
-        name: name.clone(),
-        addr: conn.remote_address(),
-        monitor: initial,
-        since: Instant::now(),
-        kick: kick.clone(),
-        allowed: allowed_tx,
-    });
+    let om_host::door::Seat { id, kick, mut allowed } = state.seat(&name, conn.remote_address(), initial);
+    let mut session = Session { id, conn: conn.clone(), ctl: ctl_tx.clone(), video: None, pipeline: None, map: watch::channel(None).0 };
     state.update_audio_active();
 
     let result = async {
@@ -892,7 +715,7 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
                                 }
                             }
                             ClientMsg::Ping { nonce } => {
-                                let _ = ctl_tx.send(HostMsg::Pong { nonce, host_us: video::clock_us() });
+                                let _ = ctl_tx.send(HostMsg::Pong { nonce, host_us: om_host::clock_us() });
                             }
                             ClientMsg::SelectMonitor { index } => {
                                 if let Err(e) = session.switch(&state, index as usize, false).await {
@@ -924,7 +747,7 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
                                     }
                                 }
                             }
-                            ClientMsg::Hello { .. } | ClientMsg::Pair { .. } | ClientMsg::Control | ClientMsg::Command(_) => {}
+                            ClientMsg::Hello { .. } | ClientMsg::Pair { .. } | ClientMsg::Control | ClientMsg::Command(_) | ClientMsg::PhoneButton(_) => {}
                         }
                     }
                     changed = settings.changed() => {
@@ -1005,174 +828,9 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
         cb.clear_remote(id);
     }
     state.transfers.owner_gone(id);
-    state.clients.lock().unwrap().retain(|c| c.id != id);
+    state.leave(id);
     state.update_audio_active();
     result
-}
-
-fn clean_name(name: &str) -> String {
-    let n: String = name.chars().filter(|c| !c.is_control()).take(40).collect();
-    if n.trim().is_empty() {
-        "Unnamed device".into()
-    } else {
-        n.trim().to_string()
-    }
-}
-
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-/// Runs beside every connection: closes it the moment the host stops trusting
-/// its device, whatever the connection is doing.
-///
-/// `since` was read before anyone looked at whether it's trusted, so however
-/// late this gets to run, no revocation is missed.
-async fn cut_when_revoked(
-    conn: Connection,
-    state: Arc<HostState>,
-    device: Option<String>,
-    mut changes: watch::Receiver<u64>,
-    since: u64,
-) {
-    let Some(device) = device else { return };
-    while changes.changed().await.is_ok() {
-        if state.trust.revoked_since(&device, since) {
-            tracing::warn!("cutting off {}: no longer trusted", conn.remote_address());
-            conn.close(0u32.into(), om_proto::REVOKED.as_bytes());
-            return;
-        }
-    }
-}
-
-/// Ask the person at this PC. `Ok` means yes; otherwise the device has been
-/// told why not.
-async fn wait_for_yes(
-    conn: &Connection,
-    send: &mut om_net::quinn::SendStream,
-    state: &HostState,
-    name: &str,
-    friend: Option<String>,
-    pairing: bool,
-) -> Result<()> {
-    om_net::write_msg(send, &HostMsg::AwaitingApproval).await?;
-    let what = if pairing { "trust" } else { "let in" };
-    tracing::info!("asking whether to {what} '{name}' from {}", conn.remote_address());
-    let reason = match state.ask(name, friend, pairing, conn).await {
-        Verdict::Allowed => return Ok(()),
-        Verdict::Denied => "the host declined",
-        Verdict::NoAnswer => "the host didn't answer",
-        Verdict::Busy => "the host already has people waiting; try again in a minute",
-        Verdict::GaveUp => bail!("'{name}' gave up waiting"),
-    };
-    refuse(conn, send, reason).await?;
-    bail!("'{name}' refused: {reason}");
-}
-
-async fn refuse(conn: &Connection, send: &mut om_net::quinn::SendStream, reason: &str) -> Result<()> {
-    om_net::write_msg(send, &HostMsg::Bye { reason: reason.into() }).await?;
-    say_goodbye(conn, send).await;
-    Ok(())
-}
-
-/// A device asking to be trusted (`ClientMsg::Pair`).
-async fn pair(
-    conn: Connection,
-    mut send: om_net::quinn::SendStream,
-    state: Arc<HostState>,
-    name: &str,
-    device: Option<String>,
-) -> Result<()> {
-    if device.is_none() {
-        refuse(&conn, &mut send, "this device has no key; update the app").await?;
-        bail!("pairing without a certificate");
-    }
-    // Asking again changes nothing for a device that's trusted already.
-    if state.trust.find(device.as_deref()).is_none() {
-        wait_for_yes(&conn, &mut send, &state, &clean_name(name), None, true).await?;
-        // The yes is what's on the list, not the answer to the question.
-        if state.trust.find(device.as_deref()).is_none() {
-            refuse(&conn, &mut send, "the host declined").await?;
-            bail!("not trusted after all");
-        }
-    }
-    om_net::write_msg(&mut send, &HostMsg::Trusted { host_name: state.host_name.clone() }).await?;
-    say_goodbye(&conn, &mut send).await;
-    Ok(())
-}
-
-/// Commands from a trusted device that isn't watching (`ClientMsg::Control`).
-async fn control(
-    conn: Connection,
-    mut send: om_net::quinn::SendStream,
-    mut recv: om_net::quinn::RecvStream,
-    state: Arc<HostState>,
-    device: Option<String>,
-) -> Result<()> {
-    use om_proto::NOT_TRUSTED;
-    let Some(d) = state.trust.find(device.as_deref()) else {
-        refuse(&conn, &mut send, NOT_TRUSTED).await?;
-        bail!("commands refused: not a trusted device");
-    };
-    state.trust.seen(&d.fingerprint);
-    let status = {
-        let (monitors, viewers) = (state.pipelines().descs(), state.clients.lock().unwrap().len() as u32);
-        let host_name = state.host_name.clone();
-        tokio::task::spawn_blocking(move || om_proto::HostStatus {
-            host_name,
-            monitors,
-            viewers,
-            can_sleep: power::can_sleep(),
-            display: power::display_mode(),
-            wake: power::wake_addresses(),
-        })
-        .await?
-    };
-    om_net::write_msg(&mut send, &HostMsg::Status(status)).await?;
-    while let Some(msg) = om_net::read_msg::<ClientMsg>(&mut recv).await? {
-        let ClientMsg::Command(cmd) = msg else { bail!("expected a command") };
-        // Again for every command: it may have been revoked since.
-        let trusted = || state.trust.find(device.as_deref()).is_some();
-        if !trusted() {
-            refuse(&conn, &mut send, NOT_TRUSTED).await?;
-            bail!("command refused: no longer trusted");
-        }
-        tracing::warn!("'{}' ({}): {cmd:?}", d.name, conn.remote_address());
-        use om_proto::HostCommand as C;
-        let leaving = matches!(cmd, C::Sleep | C::Shutdown { .. } | C::Restart { .. });
-        let ready = power::check(cmd).map_err(|e| format!("{e:#}"));
-        if leaving {
-            // Answer while there's still a network to answer on.
-            let go = ready.is_ok();
-            om_net::write_msg(&mut send, &HostMsg::CommandResult(ready)).await?;
-            if !go {
-                continue;
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            if !trusted() {
-                bail!("command dropped: no longer trusted");
-            }
-        }
-        let r = tokio::task::spawn_blocking(move || power::run(cmd)).await?.map_err(|e| format!("{e:#}"));
-        if let Err(e) = &r {
-            tracing::warn!("{cmd:?}: {e}");
-        }
-        if !leaving {
-            om_net::write_msg(&mut send, &HostMsg::CommandResult(r)).await?;
-        }
-    }
-    Ok(())
-}
-
-/// Let a refused viewer actually receive its Bye before the connection is
-/// dropped (otherwise it only sees "connection lost").
-async fn say_goodbye(conn: &Connection, send: &mut om_net::quinn::SendStream) {
-    send.finish().ok();
-    let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
 }
 
 struct Session {
@@ -1186,7 +844,7 @@ struct Session {
 }
 
 impl Session {
-    /// Point this client at another monitor's pipeline. orce re-attaches even
+    /// Point this client at another monitor's pipeline. `force` re-attaches even
     /// to the same index (after a layout change the old pipeline was retired).
     async fn switch(&mut self, state: &Arc<HostState>, index: usize, force: bool) -> Result<()> {
         if !force && self.pipeline.as_ref().is_some_and(|p| p.monitor.index == index) {
@@ -1205,7 +863,7 @@ impl Session {
             height: p.monitor.height,
             fps: p.fps,
         });
-        self.video = Some(spawn_video_forwarder(self.conn.clone(), rx, p.clone(), self.id));
+        self.video = Some(spawn_video_forwarder(self.conn.clone(), rx, p.force_keyframe.clone(), p.rate.clone(), self.id));
         self.map.send_replace(Some(p.map));
         self.pipeline = Some(p);
         if let Some(c) = state.clients.lock().unwrap().iter_mut().find(|c| c.id == self.id) {
@@ -1213,101 +871,6 @@ impl Session {
         }
         Ok(())
     }
-}
-
-/// Send repair data with video frames (see `om_net::fec`).
-/// `ODINS_MIRROR_NO_FEC=1` turns it off, to compare.
-fn repair_data() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("ODINS_MIRROR_NO_FEC").is_none();
-        if !on {
-            tracing::info!("video repair data is off (ODINS_MIRROR_NO_FEC)");
-        }
-        on
-    })
-}
-
-/// Send one viewer the frames of `p`, never letting them fall more than about
-/// a round trip behind (see `congestion`).
-fn spawn_video_forwarder(
-    conn: Connection,
-    mut frames: broadcast::Receiver<Arc<Packet>>,
-    p: Arc<Pipeline>,
-    viewer: u64,
-) -> tokio::task::JoinHandle<()> {
-    p.force_keyframe.store(true, Ordering::Relaxed);
-    tokio::spawn(async move {
-        // This viewer's ceiling stops counting when the forwarder ends (or is aborted).
-        struct Release(Arc<video::RateLimits>, u64);
-        impl Drop for Release {
-            fn drop(&mut self) {
-                self.0.remove(self.1);
-            }
-        }
-        let _release = Release(p.rate.clone(), viewer);
-        let flight = Arc::new(congestion::InFlight::default());
-        let mut rc = congestion::RateControl::new(p.rate.configured(), Instant::now());
-        let mut need_key = true;
-        let mut skipping = false;
-        loop {
-            match frames.recv().await {
-                Ok(pkt) => {
-                    let now = Instant::now();
-                    let configured = p.rate.configured();
-                    if configured != rc.max {
-                        rc.set_max(configured);
-                        p.rate.set(viewer, rc.limit);
-                    }
-                    let overdue = flight.overdue(now, conn.rtt(), rc.limit);
-                    if overdue > congestion::SLACK {
-                        // Data is queueing: adding more would only add delay.
-                        // Skip, and restart from a keyframe once it's drained.
-                        if !skipping {
-                            tracing::debug!(
-                                "viewer {viewer}: frames {} ms overdue (normal ack {} ms, rtt {} ms, {} unacknowledged, delivered {} kbps); skipping",
-                                overdue.as_millis(),
-                                flight.baseline().unwrap_or_default().as_millis(),
-                                conn.rtt().as_millis(),
-                                flight.pending_count(),
-                                flight.delivered_kbps(now)
-                            );
-                            skipping = true;
-                        }
-                        need_key = true;
-                        if let Some(kbps) = rc.congested(now) {
-                            tracing::info!("viewer {viewer}: connection can't keep up; bitrate ceiling {kbps} kbps");
-                            p.rate.set(viewer, kbps);
-                        }
-                        continue;
-                    }
-                    skipping = false;
-                    if need_key && !pkt.header.keyframe {
-                        p.force_keyframe.store(true, Ordering::Relaxed);
-                        continue;
-                    }
-                    need_key = false;
-                    match om_net::send_frame(&conn, &pkt.header, &pkt.data, repair_data()).await {
-                        Ok(stream) => flight.track(stream, pkt.header.seq, pkt.data.len()),
-                        Err(e) => {
-                            tracing::debug!("send frame: {e}");
-                            break;
-                        }
-                    }
-                    if let Some(kbps) = rc.keeping_up(now) {
-                        tracing::info!("viewer {viewer}: connection keeping up; bitrate ceiling {kbps} kbps");
-                        p.rate.set(viewer, kbps);
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::debug!("client lagged by {n} frames; waiting for keyframe");
-                    need_key = true;
-                    p.force_keyframe.store(true, Ordering::Relaxed);
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    })
 }
 
 fn spawn_audio_forwarder(
@@ -1381,10 +944,10 @@ fn spawn_pointer_reader(
 ) -> tokio::task::JoinHandle<()> {
     let (input, conn, ctl) = (state.input.clone(), conn.clone(), ctl.clone());
     tokio::spawn(async move {
-        let mut arrival = input::Arrival::default();
+        let mut arrival = Arrival::default();
         while let Ok(d) = conn.read_datagram().await {
             let Some(p) = om_proto::parse_pointer_datagram(&d) else { continue };
-            arrival.add(&p, video::clock_us());
+            arrival.add(&p, om_host::clock_us());
             if let Some(map) = *map.borrow() {
                 if input.send(InputCmd::Pointer { client, p, map }).is_err() {
                     break;
@@ -1475,14 +1038,6 @@ fn spawn_lock_forwarder(state: &Arc<HostState>, ctl: &mpsc::UnboundedSender<Host
 }
 
 // ---------------------------------------------------------------- misc
-
-/// This machine's LAN address (the one used for outbound traffic). No packets
-/// are sent: connecting a UDP socket only picks a route.
-pub fn local_ip() -> Option<std::net::IpAddr> {
-    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    s.connect("192.0.2.1:9").ok()?;
-    s.local_addr().ok().map(|a| a.ip())
-}
 
 /// Use up a friend's ticket. The viewer can arrive a moment before the
 /// server's notice about it, so wait briefly for unknown tickets.

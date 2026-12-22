@@ -1,7 +1,7 @@
-//! What a computer that trusts this device can be told to do, as menus: the
-//! same in the desktop app, its viewer and the phone app.
+//! What a computer (or phone) that trusts this device can be told to do, as
+//! menus: the same in the desktop app, its viewer and the phone app.
 
-use om_proto::DisplayMode;
+use om_proto::{DisplayMode, HostKind, HostStatus};
 use om_remote::fleet::{Action, Ask, Live};
 use om_remote::Error;
 
@@ -17,6 +17,8 @@ pub struct About<'a> {
     pub can_wake: bool,
     /// "this PC" or "this phone".
     pub this: &'a str,
+    /// It was a phone last time.
+    pub phone: bool,
 }
 
 pub enum Picked {
@@ -31,10 +33,17 @@ pub fn power_and_displays(m: &mut Menu, about: &About, l: Option<&Live>, force: 
     let status = l.and_then(|l| l.state.as_ref());
     let on = status.and_then(|s| s.as_ref().ok()).filter(|_| l.is_some_and(|l| !l.busy));
     let asleep = matches!(status, Some(Err(Error::Unreachable)));
+    if status.and_then(|s| s.as_ref().ok()).map_or(about.phone, |s| s.kind == HostKind::Phone) {
+        return phone(m, about, status, on);
+    }
     let (mut ask, mut wake) = (None, false);
     m.submenu(Item::new("Power").enabled(on.is_some() || asleep), |m| {
         for a in [Action::Sleep, Action::Lock, Action::Restart, Action::TurnOff] {
-            let can = on.is_some_and(|s| a != Action::Sleep || s.can_sleep);
+            let can = on.is_some_and(|s| match a {
+                Action::Sleep => s.can_sleep,
+                Action::Lock => s.can_lock,
+                _ => s.can_turn_off,
+            });
             ask = ask.or(pick(m, about.name, a, can, false, force));
         }
         m.separator();
@@ -56,7 +65,7 @@ pub fn power_and_displays(m: &mut Menu, about: &About, l: Option<&Live>, force: 
             }
             m.separator();
         }
-        ask = ask.or(pick(m, about.name, Action::ScreensOff, true, false, force));
+        ask = ask.or(pick(m, about.name, Action::ScreensOff, on.is_some_and(|s| s.can_blank), false, force));
     });
     match status {
         Some(Err(Error::NotTrusted)) => m.note(&format!("Power and displays need it to trust {} first.", about.this), MUTED),
@@ -68,6 +77,26 @@ pub fn power_and_displays(m: &mut Menu, about: &About, l: Option<&Live>, force: 
         return Some(Picked::Wake);
     }
     ask.map(Picked::Do)
+}
+
+/// Phones can only be locked: Android lets no app do more.
+fn phone(m: &mut Menu, about: &About, status: Option<&Result<HostStatus, Error>>, on: Option<&HostStatus>) -> Option<Picked> {
+    let mut picked = None;
+    m.submenu(Item::new(Action::Lock.label()).enabled(on.is_some_and(|s| s.can_lock)), |m| {
+        let mut ask = Ask::new(Action::Lock);
+        ask.phone = true;
+        if m.ask(&Action::Lock.question(about.name), ask.warning(), Action::Lock.label(), None, |_| {}) {
+            picked = Some(Picked::Do(ask));
+        }
+    });
+    match status {
+        Some(Ok(s)) if !s.can_lock => m.note("It can be locked from here once its user lets viewers control it.", MUTED),
+        Some(Err(Error::Unreachable)) => m.note("Someone has to share it there first, in Odin's Mirror.", MUTED),
+        Some(Err(Error::NotTrusted)) => m.note(&format!("Locking it needs it to trust {} first.", about.this), MUTED),
+        Some(Err(e @ (Error::WrongHost | Error::Other(_)))) => m.note(&e.to_string(), WARN),
+        _ => {}
+    }
+    picked
 }
 
 /// One action, with its question in a menu of its own.
@@ -100,6 +129,5 @@ fn pick(m: &mut Menu, name: &str, a: Action, enabled: bool, current: bool, force
 
 /// The box over the window that has the last word.
 pub fn question(name: &str, ask: &Ask) -> Question {
-    let detail = if ask.force { "Its programs are closed at once, and unsaved work is lost." } else { ask.action.warning() };
-    Question::new(ask.action.question(name), detail)
+    Question::new(ask.action.question(name), ask.warning())
 }

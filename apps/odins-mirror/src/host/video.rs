@@ -9,21 +9,12 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
+use om_host::clock_us;
+use om_host::feed::{Packet, RateLimits};
 use om_input::{Rect, ScreenMap};
 use om_proto::{Codec, ColorInfo, FrameHeader, MonitorDesc};
 use om_video::{CaptureKind, Captured, EncoderSettings, MonitorInfo};
 use tokio::sync::{broadcast, watch, Mutex};
-
-/// The host's clock for frame timestamps and pongs, in microseconds.
-pub fn clock_us() -> u64 {
-    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
-}
-
-pub struct Packet {
-    pub header: FrameHeader,
-    pub data: Vec<u8>,
-}
 
 pub struct Pipeline {
     pub stream_id: u32,
@@ -40,42 +31,6 @@ pub struct Pipeline {
     pub rate: Arc<RateLimits>,
     /// Set when the monitor layout changed; the thread stops and viewers re-subscribe.
     retired: Arc<AtomicBool>,
-}
-
-/// The encoder's bitrate: the configured one, lowered to what the slowest
-/// viewer's connection can carry (see the host's video forwarder).
-pub struct RateLimits {
-    configured_kbps: AtomicU32,
-    per_viewer: std::sync::Mutex<HashMap<u64, u32>>,
-}
-
-impl RateLimits {
-    pub fn new(configured_kbps: u32) -> Self {
-        Self { configured_kbps: AtomicU32::new(configured_kbps), per_viewer: std::sync::Mutex::new(HashMap::new()) }
-    }
-
-    /// The bitrate set on the host (changes live from the settings).
-    pub fn configured(&self) -> u32 {
-        self.configured_kbps.load(Ordering::Relaxed)
-    }
-
-    pub fn set_configured(&self, kbps: u32) {
-        self.configured_kbps.store(kbps, Ordering::Relaxed);
-    }
-
-    pub fn set(&self, viewer: u64, kbps: u32) {
-        self.per_viewer.lock().unwrap().insert(viewer, kbps);
-    }
-
-    pub fn remove(&self, viewer: u64) {
-        self.per_viewer.lock().unwrap().remove(&viewer);
-    }
-
-    pub fn effective(&self) -> u32 {
-        let lowest = self.per_viewer.lock().unwrap().values().copied().min();
-        let configured = self.configured();
-        lowest.map_or(configured, |l| l.min(configured))
-    }
 }
 
 struct Layout {

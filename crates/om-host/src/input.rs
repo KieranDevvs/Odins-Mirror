@@ -23,8 +23,6 @@ use om_input::{ArbiterConfig, Decision, HostActivity, InputArbiter, ScreenMap};
 use om_proto::{HostMsg, InputEvent, Pointer};
 use tokio::sync::watch;
 
-use super::access;
-
 pub enum InputCmd {
     /// A key, click or wheel turn; `pointer`: where the mouse was (ordered event).
     Remote { client: u64, ev: InputEvent, pointer: Option<Pointer>, map: ScreenMap },
@@ -191,7 +189,7 @@ impl Inputs<'_> {
         let smooth = self.smooth && p.sent_us != 0;
         let Some(r) = self.remotes.get_mut(&client) else { return };
         if smooth {
-            let at = r.playout.due(p.sent_us, now, super::video::clock_us());
+            let at = r.playout.due(p.sent_us, now, crate::clock_us());
             if at > now {
                 r.playout.queue.push_back((at, p, map));
                 return;
@@ -240,30 +238,12 @@ impl Inputs<'_> {
     }
 }
 
-pub fn input_loop(cfg: ArbiterConfig, smooth: bool, rx: std_mpsc::Receiver<InputCmd>, lock_tx: watch::Sender<bool>) {
-    let test = om_video::test_screen::enabled();
-    let create = || if test { Ok(Box::new(super::test_input::TestInjector) as Box<dyn om_input::Injector>) } else { om_input::create_injector() };
-    let mut injector = match create() {
-        Ok(i) => Some(i),
-        Err(e) => {
-            tracing::error!("input injection unavailable, clients will be view-only: {e:#}");
-            None
-        }
-    };
+/// Runs until `rx` closes. `inject` presses keys and moves the mouse for real
+/// (the map: which screen the event is about).
+pub fn input_loop(cfg: ArbiterConfig, smooth: bool, rx: std_mpsc::Receiver<InputCmd>, lock_tx: watch::Sender<bool>, mut inject: impl FnMut(&InputEvent, &ScreenMap)) {
     let inject = move |ev: &InputEvent, map: Option<&ScreenMap>| {
-        let Some(map) = map else { return };
-        // Admin windows and the secure desktop are only reachable through the
-        // system helper (running as SYSTEM); everything else, or without it,
-        // is injected from here.
-        let a = access::get();
-        let secure = a.secure_desktop && access::secure_active();
-        if !test && (a.admin_windows || secure) && crate::helper::inject(std::slice::from_ref(ev), map, a.secure_desktop) {
-            return;
-        }
-        if let Some(inj) = injector.as_mut() {
-            if let Err(e) = inj.inject(ev, map) {
-                tracing::debug!("inject {ev:?}: {e:#}");
-            }
+        if let Some(map) = map {
+            inject(ev, map);
         }
     };
     let mut s = Inputs { arbiter: InputArbiter::new(cfg), remotes: HashMap::new(), smooth, inject: Box::new(inject) };
@@ -385,7 +365,7 @@ impl Default for Arrival {
 }
 
 impl Arrival {
-    /// `now_us`: the host's clock (`video::clock_us`).
+    /// `now_us`: the host's clock (`crate::clock_us`).
     pub fn add(&mut self, p: &Pointer, now_us: u64) {
         if self.last.is_some_and(|(seq, ..)| !newer(p.seq, seq)) {
             return; // a repeat

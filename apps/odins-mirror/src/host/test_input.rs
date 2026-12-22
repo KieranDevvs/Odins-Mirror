@@ -2,10 +2,10 @@
 //! nowhere near the real mouse and keyboard: it's logged, clicks leave marks
 //! on the test screen, and the pointer viewers see is a made-up one.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use om_input::{Injector, ScreenMap};
-use om_proto::{CursorShape, InputEvent, MouseButton};
+use om_proto::{InputEvent, MouseButton};
 use om_video::test_screen;
 use tokio::sync::watch;
 
@@ -20,24 +20,6 @@ fn pointer() -> &'static watch::Sender<CursorNow> {
 
 pub fn watch_pointer() -> watch::Receiver<CursorNow> {
     pointer().subscribe()
-}
-
-/// The usual arrow.
-pub fn arrow() -> Arc<CursorShape> {
-    const SIZE: i32 = 32;
-    let inside = |x: i32, y: i32| x >= 0 && y >= 0 && x <= y && y < 19 && (x + y < 26) || ((14..25).contains(&y) && (x - y / 2 + 1).abs() <= 2 && x > 3);
-    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let edge = [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().any(|(dx, dy)| !inside(x + dx, y + dy));
-            rgba.extend(match (inside(x, y), edge) {
-                (true, true) => [0, 0, 0, 255],
-                (true, false) => [255; 4],
-                _ => [0; 4],
-            });
-        }
-    }
-    Arc::new(CursorShape { id: SHAPE, width: SIZE as u32, height: SIZE as u32, hot_x: 0, hot_y: 0, rgba })
 }
 
 pub struct TestInjector;

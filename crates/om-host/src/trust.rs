@@ -1,11 +1,11 @@
 //! Devices this PC trusts: they connect and send commands (sleep, turn off…)
 //! without anyone here being asked.
 //!
-//! The rules, all enforced here or in `HostState`, never by the device:
+//! The rules, all enforced here or in `Door`, never by the device:
 //! - A device is its certificate's fingerprint, which it proved it holds the
 //!   key to in the TLS handshake (`om_net::peer_fingerprint`). Names, addresses
 //!   and anything else it says about itself don't count.
-//! - Only `grant` adds one, and only `HostState::trust` calls it: from a click
+//! - Only `grant` adds one, and only `Door::trust` calls it: from a click
 //!   at this PC, refused while any viewer has the keyboard or mouse. No
 //!   message can. There's nothing to forge: devices hold no token or password.
 //! - `revoke` works at once: open connections are watching (see `watch`), and

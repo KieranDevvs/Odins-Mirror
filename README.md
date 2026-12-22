@@ -42,6 +42,8 @@
   with a floating button for the keyboard, sound and every monitor, and a text box for pasting into fields that
   don't allow it. Or just put it to sleep, turn it off, wake it or switch its displays, without
   connecting to its screen. The desktop app can do the same to computers that trust it.
+- **Phones can be shared too.** Watch and control an Android phone from another phone, or from the desktop app: touch
+  it directly, type, hear its sound. Its user starts it each time, and their own touches come first.
 - **Per-app audio.** Choose which apps are streamed, so voice chat stays private and callers don't hear
   themselves.
 - **Friends without IP addresses** (optional). Sign in to an identity server, add friends, and open their computers;
@@ -97,6 +99,14 @@ their own capture, input and audio backends, but haven't been run on real machin
     <td></td>
   </tr>
   <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-share.png" width="300" alt="This phone, shared, with its address, someone watching and a Stop sharing button"><br><sub><b>Sharing a phone</b>: its address, and who's watching</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-on-phone.png" width="300" alt="A phone's screen on another phone, with the menu open: Back, Home, Recent apps, Notifications, keyboard, sound and lock"><br><sub><b>A phone on a phone</b>: only what a phone can do is in the menu</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-settings.png" width="300" alt="Settings for sharing a phone: frame rate, picture quality, text copied by viewers, sound and which apps, port"><br><sub><b>Android app › Settings</b>: how this phone is shared</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-on-pc.png" alt="A phone's screen in a viewer window on a PC, with the menu open"><br><sub><b>A phone on a PC</b>: the same viewer window</sub></td>
+  </tr>
+  <tr>
     <td align="center" valign="middle"><img src="docs/screenshots/controls.png" alt="A computer's right-click menu with Power open, and turning it off"><br><sub><b>A computer's menu</b>: power and displays of one that trusts this PC</sub></td>
     <td align="center" valign="middle"><img src="docs/screenshots/phone-confirm.png" width="300" alt="The Android app asking whether to restart a computer, with Yes and No"><br><sub><b>Android app</b>: every action asks first</sub></td>
   </tr>
@@ -118,6 +128,7 @@ their own capture, input and audio backends, but haven't been run on real machin
 - [Trusted devices](#trusted-devices)
 - [Power and displays](#power-and-displays)
 - [Android app](#android-app)
+- [Sharing a phone](#sharing-a-phone)
 - [Clipboard](#clipboard)
 - [Friends and the identity server](#friends-and-the-identity-server)
 - [Command line](#command-line)
@@ -399,7 +410,7 @@ these work for computers you reach by address, not yet for friends' computers th
 
 ### Android app
 
-For computers that trust your phone, in Rust like the rest, with the same look and the same list of computers. Tap
+For computers and [phones](#sharing-a-phone) that trust your phone, in Rust like the rest, with the same look and the same list of computers. Tap
 one to open it. Hold a finger on it for its menu: its [power and displays](#power-and-displays) (without connecting to
 its screen), renaming, and forgetting it. Tapping one that's off opens the menu too, for **Wake up**.
 
@@ -446,6 +457,39 @@ public address with its port forwarded, or a VPN. It doesn't use the identity se
 
 The phone's key is in the app's private storage, and left out of backups and phone-to-phone copies: a new phone has
 to be paired itself.
+
+### Sharing a phone
+
+A phone can be watched and controlled as a computer can, from another phone or from the desktop app. On the phone,
+tap **Share this phone**. Android asks each time whether to share the screen; nobody can start it from elsewhere.
+Then add the address under **This phone** on the other device, as for a computer. Whoever isn't
+[trusted](#trusted-devices) has to be let in on the phone, which shows a notification if you're in another app
+(Android hides what it says while the screen is shared). Sharing carries on while you use other apps, until you
+press **Stop sharing** in the app or its notification, or close the app.
+
+**To let viewers touch and type**, turn Odin's Mirror on in Android's accessibility settings: **Let viewers control it**
+opens them. Until then they can only watch. If Android calls the setting restricted, as it does for apps from
+outside a store, allow it in App info first: tap This phone's name, then **Touch and typing** has the way there. Your
+own touches come first: viewers' are paused until you've stopped for a moment. Tap someone watching to
+switch their keyboard or mouse off, or to disconnect them.
+
+| | On a shared phone |
+|---|---|
+| A finger, from another phone | Touches what's under it: tap, hold, swipe and drag. Two fingers still scroll and pinch to zoom, and a two-finger tap is Back |
+| The mouse, from a PC | Click and drag as a finger. Right-click is Back, middle-click Home, the wheel scrolls |
+| Keyboard | Types into the field that has the cursor, in your own keyboard's layout. Esc is Back, Win is Home, Alt+Tab is Recent apps |
+| Menu | **Back**, **Home**, **Recent apps** and **Notifications**, in place of game mode |
+| Sound | Every app that allows it, but those you leave out (Android 10 or later) |
+| Clipboard | Text copied on a PC that's watching goes to the phone. Not the other way, and no pictures or files: Android doesn't let apps in the background read what's copied |
+| Lock | From the menu, for devices it trusts. Newer versions of Android then stop sharing |
+
+What Android lets no app do isn't in a phone's menus: sleep, restart, turn off, wake up, displays, Ctrl+Alt+Del and
+game mode. Password screens and apps that forbid screenshots show up black. On Android 12 and older, typing can
+only change a field's text, without arrow keys or shortcuts. Phones aren't on the identity server and don't open a port on the
+router, so from another network use a VPN.
+
+**Settings › Sharing this phone** has the frame rate, picture quality, whether viewers can copy text to it, sound and
+which apps it comes from, and the port.
 
 ### Clipboard
 
@@ -687,11 +731,12 @@ containing "setup", the program shows the installer.
 | Path | What it is |
 |---|---|
 | `apps/odins-mirror` | The app: host (settings window, per-monitor pipelines, approvals, system helper) and viewer (winit + wgpu, egui overlay) |
-| `apps/odins-mirror-android` | The Android app (egui on `NativeActivity`; also runs in a desktop window) |
+| `apps/odins-mirror-android` | The Android app (egui on `NativeActivity`; also runs in a desktop window). `java/` has what only Java can do: capturing the screen and sound, and touching for viewers |
 | `apps/om-identity` | Identity server: accounts, friends, presence, introductions |
 | `crates/om-proto` | Wire messages (postcard), input events with HID key codes |
 | `crates/om-net` | QUIC transport, device keys and pairing codes, NAT helpers (STUN, hole punching) |
 | `crates/om-remote` | A connecting device's side: pairing, commands, Wake-on-LAN, and receiving video, sound and the pointer |
+| `crates/om-host` | The sharing side, for PCs and phones: letting people in, trust, sending video, input priority, congestion control |
 | `crates/om-ui` | The skinned egui controls, with a touch mode for phones |
 | `crates/om-video` | Capture, encode and decode traits and backends (DXGI, xcap, FFmpeg) |
 | `crates/om-audio` | Per-app audio capture, Opus, playback with a jitter buffer |
@@ -726,6 +771,11 @@ emulator with a test picture and logged input; its sound was received but not li
 there too, with 2,141 characters arriving complete and in order, but not yet typing into real programs. Its video also
 works on a real Snapdragon phone; the floating button and the better pinch were only tried on the emulator. The macOS
 and Linux versions of the commands still need trying.
+
+Sharing a phone is new. It was tested between two Android 15 emulators and from the desktop app to one: pairing, asking,
+revoking while watched, touches, swipes, holding, typing, the text box, the phone's own user taking over, turning the
+phone, locking and stopping. It hasn't been on a real phone yet, nor on older versions of Android; its sound arrived but
+wasn't listened to, and copying text to a phone wasn't tried.
 
 The single list of computers, the menus, the Yes/No box and remembering how each viewer was left are new. They were tested with scripted clicks in
 test copies, with friends through a local identity server, and on an Android 15 emulator.

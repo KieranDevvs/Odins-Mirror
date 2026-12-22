@@ -2,7 +2,7 @@
 //! the menu (right-click the panel) with everything there is to do.
 
 use egui::RichText;
-use om_proto::MonitorDesc;
+use om_proto::{MonitorDesc, PhoneButton};
 use om_remote::fleet::{Ask, Live};
 
 use crate::ui_theme::computer::{power_and_displays, question, About, Picked};
@@ -37,6 +37,9 @@ pub struct View<'a> {
     pub input_off: Option<&'static str>,
     /// The host takes Ctrl+Alt+Del from this viewer.
     pub ctrl_alt_del: bool,
+    /// The host is a phone, and one that only lets us watch.
+    pub phone: bool,
+    pub view_only: bool,
     pub logo: Option<egui::TextureId>,
     /// What controlling the computer itself (power, displays) has to say.
     /// None: it was reached through a friend's account.
@@ -85,6 +88,8 @@ pub enum Action {
     ToggleTearing,
     ToggleSmooth,
     CtrlAltDel,
+    /// One of a phone's own buttons.
+    Phone(PhoneButton),
     /// Asked and answered with Yes.
     Computer(Ask),
     Close,
@@ -148,10 +153,12 @@ pub fn show(ctx: &egui::Context, v: &View, local: &mut Local) -> Vec<Action> {
                     });
                 }
                 // Always one line, so nothing below jumps when the host takes the mouse.
-                if let Some(off) = v.input_off {
+                if v.view_only {
+                    ui.colored_label(WARN, "This phone only lets you watch for now.");
+                } else if let Some(off) = v.input_off {
                     ui.colored_label(WARN, format!("The host has turned off your {off}."));
                 } else if v.host_locked {
-                    ui.colored_label(WARN, "The host is using their mouse; yours is paused.");
+                    ui.colored_label(WARN, if v.phone { "Someone is using the phone; your mouse is paused." } else { "The host is using their mouse; yours is paused." });
                 } else {
                     ui.label(RichText::new("Your mouse is in control.").color(MUTED));
                 }
@@ -238,9 +245,20 @@ fn items(m: &mut Menu, v: &View, local: &mut Local, actions: &mut Vec<Action>) {
         }
         m.separator();
     }
-    let mut game = v.game_mode;
-    if m.check("Game mode (Ctrl+Alt+G)", &mut game) {
-        actions.push(Action::ToggleGameMode);
+    if v.phone {
+        // In place of game mode, which phones have no use for.
+        let can = !v.view_only && v.input_off.is_none_or(|off| off == "keyboard");
+        for (name, b) in [("Back (right-click)", PhoneButton::Back), ("Home (middle-click)", PhoneButton::Home), ("Recent apps", PhoneButton::Recents), ("Notifications", PhoneButton::Notifications)] {
+            if m.item(Item::new(name).enabled(can)) {
+                actions.push(Action::Phone(b));
+            }
+        }
+        m.separator();
+    } else {
+        let mut game = v.game_mode;
+        if m.check("Game mode (Ctrl+Alt+G)", &mut game) {
+            actions.push(Action::ToggleGameMode);
+        }
     }
     m.submenu("Picture", |m| {
         let mut on = v.smooth;
@@ -257,7 +275,7 @@ fn items(m: &mut Menu, v: &View, local: &mut Local, actions: &mut Vec<Action>) {
     });
     match v.computer {
         Some(live) => {
-            let about = About { name: v.host_name, known: true, can_wake: false, this: "this PC" };
+            let about = About { name: v.host_name, known: true, can_wake: false, this: "this PC", phone: v.phone };
             if let Some(Picked::Do(ask)) = power_and_displays(m, &about, Some(live), &mut local.force) {
                 local.asking = Some((question(v.host_name, &ask), ask));
             }
@@ -335,6 +353,8 @@ mod tests {
                 host_locked: false,
                 input_off: None,
                 ctrl_alt_del: true,
+                phone: false,
+                view_only: false,
                 logo: None,
                 computer: Some(&live),
             };

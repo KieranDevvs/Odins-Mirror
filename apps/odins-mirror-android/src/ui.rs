@@ -10,6 +10,7 @@ use om_ui::modal::Question;
 use om_ui::{self as t, card, list_item, pill, ListItem, BACK, BAD, GOOD, MUTED, WARN};
 
 use crate::model::{Computer, Model, Pairing};
+use crate::share::{self, Share};
 use crate::watch::Watch;
 
 /// What the app needs from the phone it runs on.
@@ -34,6 +35,8 @@ enum Tab {
 enum Sure {
     Do(Target, fleet::Ask),
     Forget(String),
+    /// Stop trusting a device.
+    Revoke(String),
 }
 
 /// Picked on a row or in its menu.
@@ -58,6 +61,7 @@ pub struct App {
     force: bool,
     /// Waiting for Yes or No.
     asking: Option<(Question, Sure)>,
+    share: Share,
 }
 
 pub fn style(ctx: &egui::Context) {
@@ -113,14 +117,14 @@ fn state_of(l: &Live) -> (&'static str, Color32) {
 
 impl App {
     pub fn new(model: Model, system: System, icon: Option<egui::TextureHandle>) -> Self {
-        Self { model, system, watch: None, icon, tab: Tab::Computers, address: String::new(), force: false, asking: None }
+        Self { model, system, watch: None, icon, tab: Tab::Computers, address: String::new(), force: false, asking: None, share: Share::default() }
     }
 
     fn list(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             const ADD: f32 = 64.0;
             let w = ui.available_width() - ADD - ui.spacing().item_spacing.x - 16.0;
-            t::text_field(ui, &mut self.address, "Computer's address", w);
+            t::text_field(ui, &mut self.address, "Address of a computer or phone", w);
             let typed = !self.address.trim().is_empty();
             if ui.add_enabled_ui(typed, |ui| t::touch_button(ui, "Add", ADD, false, None).clicked()).inner {
                 self.model.pair(self.address.trim().to_string());
@@ -131,9 +135,14 @@ impl App {
 
         let computers = self.model.get().computers.clone();
         let mut acts = Vec::new();
+        let name = self.model.get().device_name.clone();
+        if let Some((q, fingerprint)) = share::this_phone(ui, &self.model.host, &name) {
+            acts.push(Act::Ask(q, Sure::Revoke(fingerprint)));
+        }
+        ui.add_space(4.0);
         card(ui, "My computers", |ui| {
             if computers.is_empty() {
-                note(ui, "None yet. Add one running Odin's Mirror by its address, which is under This PC in the app there. It then has to trust this phone.", MUTED);
+                note(ui, "None yet. Add a computer or phone running Odin's Mirror by its address, which is under This PC or This phone in the app there. It then has to trust this phone.", MUTED);
             }
             for c in &computers {
                 self.computer(ui, c, &mut acts);
@@ -141,7 +150,7 @@ impl App {
         });
         if !computers.is_empty() {
             ui.add_space(4.0);
-            ui.vertical_centered(|ui| note(ui, "Tap a computer to open it. Hold it for more.", MUTED));
+            ui.vertical_centered(|ui| note(ui, "Tap one to open it. Hold it for more.", MUTED));
         }
         for a in acts {
             self.act(a);
@@ -183,7 +192,7 @@ impl App {
                 acts.push(Act::Pair(c.address.clone()));
             }
             m.separator();
-            let about = About { name: c.title(), known: true, can_wake: !c.wake.is_empty(), this: "this phone" };
+            let about = About { name: c.title(), known: true, can_wake: !c.wake.is_empty(), this: "this phone", phone: c.phone };
             match power_and_displays(m, &about, Some(&l), &mut self.force) {
                 Some(Picked::Do(ask)) => acts.push(Act::Ask(t::computer::question(c.title(), &ask), Sure::Do(c.target(), ask))),
                 Some(Picked::Wake) => acts.push(Act::Wake(c.clone())),
@@ -201,7 +210,7 @@ impl App {
             }
             m.submenu(Item::new("Forget").bad(), |m| {
                 let question = format!("Forget {}?", c.title());
-                let detail = "This only takes it off this phone. The computer still trusts the phone until you revoke it there, in Settings > Access.";
+                let detail = "This only takes it off this phone. It still trusts this phone until you revoke that there.";
                 if m.ask(&question, detail, "Forget", Some(BAD), |_| {}) {
                     acts.push(Act::Ask(Question::new(question, detail), Sure::Forget(c.fingerprint.clone())));
                 }
@@ -229,6 +238,7 @@ impl App {
         match self.asking.take() {
             Some((_, Sure::Do(to, ask))) if yes => self.model.fleet.send(&to, ask),
             Some((_, Sure::Forget(fingerprint))) if yes => self.model.forget(&fingerprint),
+            Some((_, Sure::Revoke(fingerprint))) if yes => self.model.host.door.trust.revoke(&fingerprint),
             _ => {}
         }
     }
@@ -240,7 +250,7 @@ impl App {
         match state {
             Pairing::Connecting => card(ui, "Asking it to trust this phone", |ui| note(ui, "Connecting...", MUTED)),
             Pairing::Waiting(code) => card(ui, "Compare the codes", |ui| {
-                note(ui, "On the computer, choose Always trust and check that it shows this code:", t::TEXT);
+                note(ui, "On the other device, choose Always trust and check that it shows this code:", t::TEXT);
                 ui.add_space(8.0);
                 // Three screen pixels to the font's one, so still sharp.
                 ui.vertical_centered(|ui| ui.label(RichText::new(code).size(48.0).color(t::TEXT)));
@@ -252,7 +262,7 @@ impl App {
                 self.address.clear();
                 card(ui, "Added", |ui| {
                     note(ui, format!("{host} trusts this phone."), GOOD);
-                    note(ui, "It can take that back at any time, in its Settings > Access.", MUTED);
+                    note(ui, "It can take that back at any time.", MUTED);
                 });
             }
             Pairing::Failed(e) => {
@@ -270,13 +280,15 @@ impl App {
         let mut name = self.model.get().device_name.clone();
         card(ui, "This phone", |ui| {
             note(ui, "Name", MUTED);
-            if field(ui, &mut name, "shown to computers") {
+            if field(ui, &mut name, "shown to others") {
                 self.model.rename_device(name);
             }
-            note(ui, "What computers call it when it asks to be trusted.", MUTED);
+            note(ui, "What others call it.", MUTED);
         });
         ui.add_space(4.0);
-        card(ui, "Viewing a computer", |ui| {
+        self.share.settings(ui, &self.model.host);
+        ui.add_space(4.0);
+        card(ui, "Viewing a computer or phone", |ui| {
             let mut on = !self.model.get().no_remember;
             if t::checkbox(ui, &mut on, "Remember how I leave each one").changed() {
                 self.model.set_remember(on);
@@ -305,7 +317,17 @@ impl eframe::App for App {
         let covered = (self.system.insets)().map(|px| px as f32 / scale);
         let whole = ctx.content_rect();
         t::set_safe_area(&ctx, egui::Rect::from_min_max(whole.min + egui::vec2(covered[0], covered[1]), whole.max - egui::vec2(covered[2], covered[3])));
+        // Whoever asks to be let in comes before everything else.
+        self.model.host.on_screen();
+        let asked = self.share.requests(&ctx, &self.model.host);
+        if asked && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack)) {
+            self.share.back();
+        }
         if let Some(w) = &mut self.watch {
+            w.covered = asked;
+            if w.control_changed() {
+                self.model.fleet.refresh(); // Locking it goes along with it.
+            }
             let back = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack));
             let done = egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| w.show(ui, &self.model, &self.system, covered, back)).inner;
             if done {

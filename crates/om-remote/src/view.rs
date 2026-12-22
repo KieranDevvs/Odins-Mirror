@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use om_net::{Bytes, Identity};
-use om_proto::{Auth, ClientMsg, Codec, ColorInfo, CursorShape, HostMsg, InputEvent, MonitorDesc, PROTOCOL_VERSION};
+use om_proto::{Auth, ClientMsg, Codec, ColorInfo, CursorShape, HostKind, HostMsg, InputEvent, MonitorDesc, PROTOCOL_VERSION};
 use tokio::sync::mpsc;
 
 use crate::media::{self, Frame, HostClock};
@@ -17,7 +17,7 @@ pub enum Event {
     /// The host is asking its user first (it no longer trusts this device,
     /// but may still let it in). The code to compare.
     Waiting(String),
-    Connected { host_name: String },
+    Connected { host_name: String, kind: HostKind },
     Monitors(Vec<MonitorDesc>),
     /// A new video stream; frames of others are stale.
     Stream { stream_id: u32, monitor: u32, codec: Codec, color: ColorInfo, width: u32, height: u32 },
@@ -29,7 +29,8 @@ pub enum Event {
     /// The host's own user has the mouse; ours is ignored meanwhile.
     Locked(bool),
     Allowed { keyboard: bool, mouse: bool },
-    Access { system_keys: bool, ctrl_alt_del: bool },
+    /// `view_only`: a phone that can't be controlled until its user turns that on.
+    Access { system_keys: bool, ctrl_alt_del: bool, view_only: bool },
     CursorShape(CursorShape),
     /// The host's pointer, normalised to the stream. Hidden: a game has it.
     Cursor { visible: bool, shape: u64, x: f32, y: f32 },
@@ -77,7 +78,7 @@ pub struct Outbox {
 /// disconnects.
 pub async fn run(id: &Identity, address: &str, fingerprint: &str, name: &str, out: Outbox, on: impl Fn(Event) + Send + Sync + 'static) -> Error {
     match session(id, address, fingerprint, name, out, Arc::new(on)).await {
-        Ok(()) => Error::Other("The computer ended the connection.".into()),
+        Ok(()) => Error::Other("It ended the connection.".into()),
         Err(e) => e,
     }
 }
@@ -110,8 +111,8 @@ async fn session(
     loop {
         match crate::next(&conn, &mut recv).await? {
             HostMsg::AwaitingApproval => on(Event::Waiting(om_net::pairing_code(&conn)?)),
-            HostMsg::Welcome { host_name, .. } => {
-                on(Event::Connected { host_name });
+            HostMsg::Welcome { host_name, kind, .. } => {
+                on(Event::Connected { host_name, kind });
                 break;
             }
             _ => return Err(Error::Other("Unexpected answer.".into())),
@@ -170,7 +171,7 @@ async fn session(
             HostMsg::Audio { enabled } => on(Event::Audio(enabled)),
             HostMsg::InputLock { locked } => on(Event::Locked(locked)),
             HostMsg::InputAccess { keyboard, mouse } => on(Event::Allowed { keyboard, mouse }),
-            HostMsg::Access { system_keys, ctrl_alt_del } => on(Event::Access { system_keys, ctrl_alt_del }),
+            HostMsg::Access { system_keys, ctrl_alt_del, view_only } => on(Event::Access { system_keys, ctrl_alt_del, view_only }),
             HostMsg::CursorShape(s) => on(Event::CursorShape(s)),
             HostMsg::Cursor { visible, shape, x, y } => on(Event::Cursor { visible, shape, x, y }),
             HostMsg::Pong { nonce, host_us } => c.clock.answered(nonce, host_us),

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use om_audio::playback::PlayerControls;
 use om_net::Identity;
-use om_proto::{ClientMsg, CursorShape, InputEvent, MonitorDesc};
+use om_proto::{ClientMsg, CursorShape, HostKind, InputEvent, MonitorDesc, PhoneButton};
 use om_remote::media::Frame;
 use om_remote::remember::Memory;
 use om_remote::view::{self, Controls, Event};
@@ -62,6 +62,9 @@ pub struct State {
     pub allowed: Option<(bool, bool)>,
     pub system_keys: bool,
     pub ctrl_alt_del: bool,
+    /// It's a phone, and one that only lets us watch.
+    pub phone: bool,
+    pub view_only: bool,
     pub shapes: HashMap<u64, CursorShape>,
     pub pointer: Option<Pointer>,
     /// Why there's no picture.
@@ -133,7 +136,8 @@ impl Viewer {
                         let _ = jobs.send(Job::Stream(stream_id, Format { codec, color, width, height }));
                     }
                     Event::Waiting(code) => s.phase = Phase::Waiting(code),
-                    Event::Connected { host_name } => {
+                    Event::Connected { host_name, kind } => {
+                        s.phone = kind == HostKind::Phone;
                         tracing::info!("watching {host_name}");
                         s.phase = Phase::On;
                     }
@@ -141,8 +145,8 @@ impl Viewer {
                     Event::Audio(on) => s.sound = on,
                     Event::Locked(l) => s.locked = l,
                     Event::Allowed { keyboard, mouse } => s.allowed = Some((keyboard, mouse)),
-                    Event::Access { system_keys, ctrl_alt_del } => {
-                        (s.system_keys, s.ctrl_alt_del) = (system_keys, ctrl_alt_del);
+                    Event::Access { system_keys, ctrl_alt_del, view_only } => {
+                        (s.system_keys, s.ctrl_alt_del, s.view_only) = (system_keys, ctrl_alt_del, view_only);
                     }
                     Event::CursorShape(c) => {
                         if s.shapes.len() > 64 {
@@ -210,6 +214,11 @@ impl Viewer {
 
     pub fn ctrl_alt_del(&self) {
         self.controls.send(ClientMsg::SecureAttention);
+    }
+
+    /// Press one of a phone's own buttons.
+    pub fn press(&self, b: PhoneButton) {
+        self.controls.send(ClientMsg::PhoneButton(b));
     }
 
     /// How the video is doing, for when there's no picture.

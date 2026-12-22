@@ -8,10 +8,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use om_net::Identity;
-use om_proto::HostStatus;
+use om_proto::{HostKind, HostStatus};
 use om_remote::fleet::{Fleet, Target};
 use om_remote::remember::Memory;
 use serde::{Deserialize, Serialize};
+
+use crate::host::Host;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Computer {
@@ -25,6 +27,9 @@ pub struct Computer {
     /// What you call it (empty: what it calls itself).
     #[serde(default)]
     pub label: String,
+    /// It's a phone itself, which can do less.
+    #[serde(default)]
+    pub phone: bool,
 }
 
 impl Computer {
@@ -86,6 +91,8 @@ pub struct Shared {
 pub struct Model {
     /// How the computers are doing, and commands to them.
     pub fleet: Fleet,
+    /// This phone, shared with others.
+    pub host: Arc<Host>,
     shared: Arc<Mutex<Shared>>,
     id: Arc<Identity>,
     path: PathBuf,
@@ -116,7 +123,9 @@ impl Model {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let (id, repaint) = (Arc::new(id), ctx.clone());
         let fleet = Fleet::new(id.clone(), rt.handle().clone(), move || repaint.request_repaint());
-        Ok(Self { fleet, shared: Arc::new(Mutex::new(shared)), id, path, rt, pairing_task: Mutex::new(None), ctx })
+        let repaint = ctx.clone();
+        let host = Host::new(&dir, shared.device_name.clone(), rt.handle().clone(), move || repaint.request_repaint())?;
+        Ok(Self { fleet, host, shared: Arc::new(Mutex::new(shared)), id, path, rt, pairing_task: Mutex::new(None), ctx })
     }
 
     pub fn get(&self) -> MutexGuard<'_, Shared> {
@@ -136,6 +145,7 @@ impl Model {
 
     pub fn rename_device(&self, name: String) {
         let mut s = self.get();
+        *self.host.door.host_name.lock().unwrap() = name.clone();
         s.device_name = name;
         save(&s, &self.path);
     }
@@ -202,6 +212,7 @@ impl Model {
                             address: om_remote::with_default_port(&address),
                             fingerprint: p.fingerprint,
                             wake: Vec::new(),
+                            phone: false,
                         });
                         save(&s, &path);
                     }
@@ -249,6 +260,7 @@ fn learn(s: &mut Shared, fingerprint: &str, status: &HostStatus, path: &Path) {
     let Some(c) = s.computers.iter_mut().find(|c| c.fingerprint == fingerprint) else { return };
     let mut new = c.clone();
     new.name = status.host_name.clone();
+    new.phone = status.kind == HostKind::Phone;
     if !status.wake.is_empty() {
         new.wake = status.wake.clone();
     }

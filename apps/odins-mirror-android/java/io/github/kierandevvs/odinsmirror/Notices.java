@@ -1,0 +1,62 @@
+package io.github.kierandevvs.odinsmirror;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
+
+/** The app's notifications: that the phone is shared, and that someone is asking to be let in. */
+final class Notices {
+    static final int SHARING = 1;
+    private static final int ASKING = 2;
+
+    private static NotificationManager manager(Context c) {
+        NotificationManager m = c.getSystemService(NotificationManager.class);
+        m.createNotificationChannel(new NotificationChannel("sharing", "While this phone is shared", NotificationManager.IMPORTANCE_LOW));
+        m.createNotificationChannel(new NotificationChannel("asking", "Someone wants to connect", NotificationManager.IMPORTANCE_HIGH));
+        return m;
+    }
+
+    private static PendingIntent open(Context c) {
+        Intent i = new Intent(c, Main.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        return PendingIntent.getActivity(c, 0, i, PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    static Notification sharing(Context c, int watchers) {
+        manager(c);
+        PendingIntent stop = PendingIntent.getService(c, 0, new Intent(c, Sharing.class).setAction("stop"), PendingIntent.FLAG_IMMUTABLE);
+        String who = watchers == 0 ? "Nobody is watching." : watchers == 1 ? "1 person is watching." : watchers + " people are watching.";
+        return new Notification.Builder(c, "sharing")
+                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .setContentTitle("This phone is shared")
+                .setContentText(who)
+                .setContentIntent(open(c))
+                .setOngoing(true)
+                .addAction(new Notification.Action.Builder(null, "Stop sharing", stop).build())
+                .build();
+    }
+
+    static void update(Context c, int watchers) {
+        manager(c).notify(SHARING, sharing(c, watchers));
+    }
+
+    /** `who` wants to connect; answering is done in the app. Empty: nobody does any more. */
+    static void asking(Context c, String who) {
+        NotificationManager m = manager(c);
+        if (who.isEmpty()) {
+            m.cancel(ASKING);
+            return;
+        }
+        m.notify(ASKING, new Notification.Builder(c, "asking")
+                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .setContentTitle(who)
+                .setContentText("Tap to answer.")
+                .setContentIntent(open(c))
+                .setAutoCancel(true)
+                .build());
+    }
+
+    private Notices() {}
+}

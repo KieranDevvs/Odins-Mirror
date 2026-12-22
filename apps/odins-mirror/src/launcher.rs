@@ -69,6 +69,8 @@ pub struct RecentHost {
     pub fingerprint: Option<String>,
     /// Its network adapters, to wake it with (known once it trusts this PC).
     pub wake: Vec<[u8; 6]>,
+    /// It's a phone, which can do less (known once it trusts this PC).
+    pub phone: bool,
     /// What you call it (empty: what it calls itself).
     pub label: String,
     /// The friend's shared computer that turned out to be this same one.

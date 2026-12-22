@@ -41,7 +41,7 @@ impl CursorWatch {
 /// then keeps the pointer, as before).
 pub fn spawn() -> Option<Arc<CursorWatch>> {
     if om_video::test_screen::enabled() {
-        let shapes = Mutex::new(HashMap::from([(super::test_input::SHAPE, super::test_input::arrow())]));
+        let shapes = Mutex::new(HashMap::from([(super::test_input::SHAPE, om_host::arrow(super::test_input::SHAPE))]));
         return Some(Arc::new(CursorWatch { now: super::test_input::watch_pointer(), shapes }));
     }
     #[cfg(windows)]

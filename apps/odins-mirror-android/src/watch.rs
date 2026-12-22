@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use egui::{pos2, vec2, Color32, Event, Key, Pos2, Rect, RichText, Sense, Ui, UiBuilder, Vec2};
 use om_input::keymap::char_to_hid;
 use om_input::shortcuts as keys;
-use om_proto::{HidKey, InputEvent};
+use om_proto::{HidKey, InputEvent, PhoneButton};
 use om_remote::fleet::Ask;
 use om_ui::computer::{power_and_displays, About, Picked};
 use om_ui::icon::{self, icon_button, Icon};
@@ -71,6 +71,23 @@ const MORE_KEYS: &[(&str, u16)] = &[
     ("F11", 0x44),
     ("F12", 0x45),
 ];
+/// All there is a use for on a phone.
+const PHONE_KEYS: &[(&str, u16)] = &[
+    ("Esc", keys::HID_ESCAPE),
+    ("Tab", keys::HID_TAB),
+    ("Ctrl", keys::HID_LCTRL),
+    ("Shift", keys::HID_LSHIFT),
+    ("Left", 0x50),
+    ("Right", 0x4F),
+    ("Up", 0x52),
+    ("Down", 0x51),
+    ("Del", 0x4C),
+    ("Enter", 0x28),
+    ("Line start", 0x4A),
+    ("Line end", 0x4D),
+];
+const PHONE_BUTTONS: &[(&str, PhoneButton)] =
+    &[("Back", PhoneButton::Back), ("Home", PhoneButton::Home), ("Recent apps", PhoneButton::Recents), ("Notifications", PhoneButton::Notifications)];
 
 fn is_modifier(k: u16) -> bool {
     (keys::HID_LCTRL..=keys::HID_RGUI).contains(&k)
@@ -98,6 +115,10 @@ struct TextBox {
 }
 
 pub struct Watch {
+    /// Something else is over it, and has the touches.
+    pub covered: bool,
+    /// Whether it could only be watched, last time we looked.
+    view_only: bool,
     viewer: Viewer,
     screen: Screen,
     fingers: Fingers,
@@ -222,8 +243,16 @@ fn special(k: Key) -> Option<u16> {
 }
 
 impl Watch {
+    /// Has it just begun or stopped letting us control it?
+    pub fn control_changed(&mut self) -> bool {
+        let now = self.viewer.state().view_only;
+        std::mem::replace(&mut self.view_only, now) != now
+    }
+
     pub fn new(viewer: Viewer, icon: Option<egui::TextureId>, button: Option<[f32; 2]>) -> Self {
         Self {
+            covered: false,
+            view_only: false,
             viewer,
             screen: Screen::default(),
             fingers: Fingers::default(),
@@ -453,7 +482,7 @@ impl Watch {
                 self.asking = None;
             }
         }
-        if open || self.asking.is_some() {
+        if open || self.asking.is_some() || self.covered {
             // Not even the touch that puts the menu away reaches the picture.
             self.covers.push(Rect::EVERYTHING);
         }
@@ -465,7 +494,7 @@ impl Watch {
     fn draw_button(&self, ui: &Ui, at: Pos2, lit: bool) {
         let warn = {
             let s = self.viewer.state();
-            s.locked || s.allowed.is_some_and(|(k, m)| !k || !m)
+            s.locked || s.view_only || s.allowed.is_some_and(|(k, m)| !k || !m)
         };
         let fade = if lit { 1.0 } else { 0.75 };
         // The menu says what the colour is about.
@@ -502,7 +531,7 @@ impl Watch {
             let note = |ui: &mut Ui, text: String, color| ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
             t::card(ui, &name, |ui| match phase {
                 Phase::Waiting(code) => {
-                    note(ui, "Someone at the computer has to let you in. It shows this code:".into(), t::TEXT);
+                    note(ui, "Someone there has to let you in. It shows this code:".into(), t::TEXT);
                     ui.vertical_centered(|ui| ui.label(RichText::new(code).size(48.0).color(t::TEXT)));
                 }
                 Phase::Ended(e) => {
@@ -525,11 +554,19 @@ impl Watch {
 
     /// Keys to use along with the picture, so they stay until closed.
     fn keys(&mut self, ui: &mut Ui) {
-        let (win, cad) = {
+        let (win, cad, phone) = {
             let s = self.viewer.state();
-            (s.system_keys, s.ctrl_alt_del)
+            (s.system_keys, s.ctrl_alt_del, s.phone)
         };
-        let mut page: Vec<(&str, u16)> = if self.page == Page::Keys { KEYS } else { MORE_KEYS }.to_vec();
+        if phone {
+            self.page = Page::Keys;
+        }
+        let mut page: Vec<(&str, u16)> = match self.page {
+            _ if phone => PHONE_KEYS,
+            Page::Keys => KEYS,
+            _ => MORE_KEYS,
+        }
+        .to_vec();
         if !win {
             page.retain(|(_, k)| !keys::is_gui(*k));
         }
@@ -537,14 +574,16 @@ impl Watch {
         if cad {
             b.push(("Ctrl Alt Del", false, None));
         }
-        b.push((if self.page == Page::Keys { "More" } else { "Less" }, false, Some(MUTED)));
+        if !phone {
+            b.push((if self.page == Page::Keys { "More" } else { "Less" }, false, Some(MUTED)));
+        }
         b.push(("Close", false, Some(MUTED)));
         let Some(i) = grid(ui, &b) else { return };
         if let Some((_, k)) = page.get(i) {
             self.button_key(*k);
         } else if i + 1 == b.len() {
             self.close_keys();
-        } else if i + 2 == b.len() {
+        } else if i + 2 == b.len() && !phone {
             self.page = if self.page == Page::Keys { Page::More } else { Page::Keys };
         } else {
             self.viewer.ctrl_alt_del();
@@ -554,7 +593,10 @@ impl Watch {
     /// Write or paste here; nothing goes to the computer until Send.
     fn text_box(&mut self, ui: &mut Ui, system: &System, room: Rect, busy: bool) {
         let ctx = ui.ctx().clone();
-        let allowed = self.viewer.state().allowed.is_none_or(|(keyboard, _)| keyboard);
+        let allowed = {
+            let s = self.viewer.state();
+            !s.view_only && s.allowed.is_none_or(|(keyboard, _)| keyboard)
+        };
         let b = &mut self.text_box;
         let panel = Rect::from_min_max(pos2(room.min.x, room.max.y - b.height), room.max);
         self.covers.push(panel);
@@ -578,7 +620,7 @@ impl Watch {
         }
 
         let used = ui.scope_builder(UiBuilder::new().max_rect(panel.shrink(SLIM)), |ui| {
-            let note = if allowed { b.note } else { "The computer has turned your keyboard off." };
+            let note = if allowed { b.note } else { "The other end has turned your keyboard off." };
             if !note.is_empty() {
                 ui.add(egui::Label::new(RichText::new(note).small().color(if allowed { MUTED } else { WARN })).wrap());
             }
@@ -668,10 +710,10 @@ impl Watch {
 
     /// What's in the menu; true to leave.
     fn items(&mut self, m: &mut menu::Menu, model: &Model) -> bool {
-        let (screens, now, sound, locked, allowed, cad) = {
+        let (screens, now, sound, locked, allowed, cad, phone, view_only) = {
             let s = self.viewer.state();
             let screens: Vec<u32> = s.monitors.iter().map(|m| m.index).collect();
-            (screens, s.stream.map(|x| x.0), s.sound, s.locked, s.allowed, s.ctrl_alt_del)
+            (screens, s.stream.map(|x| x.0), s.sound, s.locked, s.allowed, s.ctrl_alt_del, s.phone, s.view_only)
         };
         let computer = self.viewer.computer.clone();
         // For what can be done to it.
@@ -688,10 +730,12 @@ impl Watch {
                     Some((true, false)) => "Mouse off",
                     _ => "",
                 };
-                if !off.is_empty() {
+                if view_only {
+                    pill(ui, "View only", WARN);
+                } else if !off.is_empty() {
                     pill(ui, off, WARN);
                 } else if locked {
-                    pill(ui, "In use at the computer", WARN);
+                    pill(ui, if phone { "In use there" } else { "In use at the computer" }, WARN);
                 }
             });
         });
@@ -700,6 +744,19 @@ impl Watch {
             Some(Ok(done)) => m.note(done, GOOD),
             Some(Err(e)) => m.note(e, BAD),
             None => {}
+        }
+        if view_only {
+            m.note("Its user can let you touch and type there: under This phone in the app.", MUTED);
+        } else if phone {
+            let can = allowed.is_none_or(|(_, mouse)| mouse);
+            let picked = m.custom(0.0, |ui| {
+                let b: Vec<_> = PHONE_BUTTONS.iter().map(|(n, _)| (*n, false, None)).collect();
+                ui.add_enabled_ui(can, |ui| grid(ui, &b)).inner
+            });
+            if let Some(i) = picked.flatten() {
+                self.viewer.press(PHONE_BUTTONS[i].1);
+                m.close();
+            }
         }
         if screens.len() > 1 {
             let names: Vec<String> = (1..=screens.len()).map(|n| format!("Screen {n}")).collect();
@@ -715,7 +772,7 @@ impl Watch {
             }
         }
         let plain = self.typing && !self.text_box.open;
-        if m.item(if plain { "Hide the keyboard" } else { "Keyboard" }) {
+        if m.item(Item::new(if plain { "Hide the keyboard" } else { "Keyboard" }).enabled(plain || !view_only)) {
             self.typing = !plain;
             self.text_box.open = false;
             self.typing_seen = false;
@@ -724,14 +781,14 @@ impl Watch {
                 self.page = Page::None;
             }
         }
-        if m.item(if self.text_box.open { "Hide the text box" } else { "Keyboard with a text box" }) {
+        if m.item(Item::new(if self.text_box.open { "Hide the text box" } else { "Keyboard with a text box" }).enabled(self.text_box.open || !view_only)) {
             self.text_box.open = !self.text_box.open;
             (self.typing, self.typing_seen) = (self.text_box.open, false);
             if self.typing {
                 self.close_keys();
             }
         }
-        if m.item(if self.page == Page::None { "Keys" } else { "Hide the keys" }) {
+        if m.item(Item::new(if self.page == Page::None { "Keys" } else { "Hide the keys" }).enabled(self.page != Page::None || !view_only)) {
             if self.page == Page::None {
                 self.page = Page::Keys;
             } else {
@@ -751,7 +808,7 @@ impl Watch {
         self.viewer.memory.set(|k| k.readings = on);
         self.viewer.memory.save();
         m.separator();
-        let about = About { name: computer.title(), known: true, can_wake: false, this: "this phone" };
+        let about = About { name: computer.title(), known: true, can_wake: false, this: "this phone", phone };
         if let Some(Picked::Do(ask)) = power_and_displays(m, &about, Some(&live), &mut self.force) {
             self.asking = Some((t::computer::question(computer.title(), &ask), ask));
         }
@@ -767,10 +824,12 @@ impl Watch {
     /// follows the pointer) while typing.
     fn picture(&mut self, ui: &mut Ui, area: Rect, tall: f32) {
         let now = ui.input(|i| i.time);
-        let (stream, pointer, locked, problem) = {
+        let (stream, pointer, locked, problem, phone) = {
             let s = self.viewer.state();
-            (s.stream, s.pointer, s.locked, s.problem.clone())
+            // A phone has no pointer: fingers touch it directly.
+            (s.stream, s.pointer.filter(|_| !s.phone), s.locked, s.problem.clone(), s.phone)
         };
+        self.fingers.direct = phone;
         let Some((_, sw, sh)) = stream.filter(|_| problem.is_none() && area.height() > 1.0) else {
             let text = problem.unwrap_or_else(|| "Waiting for the picture...".into());
             ui.scope_builder(UiBuilder::new().max_rect(area.shrink(12.0)), |ui| {
@@ -778,6 +837,8 @@ impl Watch {
             });
             return;
         };
+        // Another phone is as tall as this one: show all of it above the keyboard.
+        let tall = if phone { area.height() } else { tall };
         let base = fit(vec2(area.width(), tall.max(area.height())), vec2(sw as f32, sh as f32));
 
         if area.size() != self.area {
@@ -802,6 +863,11 @@ impl Watch {
         for act in self.read_fingers(ui, area, now) {
             let size = base * self.zoom;
             match act {
+                Act::At(at) => {
+                    let r = place(area, size, &mut self.centre);
+                    self.at = ((at - r.min) / size).clamp(Vec2::ZERO, Vec2::splat(1.0));
+                    self.viewer.move_to(self.at.x, self.at.y);
+                }
                 Act::Move(by) if game => {
                     let by = by / size * vec2(sw as f32, sh as f32);
                     self.viewer.move_by(by.x, by.y);
@@ -889,6 +955,10 @@ impl Watch {
             }
             #[cfg(not(target_os = "android"))]
             out.extend(self.mouse(e, &ours, now));
+        }
+        out.extend(self.fingers.resting(now));
+        if let Some(left) = self.fingers.undecided(now) {
+            ui.ctx().request_repaint_after_secs(left as f32 + 0.005);
         }
         out
     }
