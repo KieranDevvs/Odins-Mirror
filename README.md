@@ -103,6 +103,10 @@ their own capture, input and audio backends, but haven't been run on real machin
     <td align="center" valign="middle"><img src="docs/screenshots/phone-request.png" width="300" alt="A friend asking to connect to this phone, with Allow, Always trust and Deny"><br><sub><b>A friend asks</b>: the phone says who they are, and its user decides</sub></td>
   </tr>
   <tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/account.png" alt="A new recovery code, with buttons to copy it, save it, or say it's been kept"><br><sub><b>Settings › Account</b>: a recovery code, shown once, for if you forget your password</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-control.png" width="300" alt="The steps to let viewers control the phone, and what to do when Android has it greyed out"><br><sub><b>Sharing a phone</b>: how to let viewers touch and type</sub></td>
+  </tr>
     <td align="center" valign="middle"><img src="docs/screenshots/phone-share.png" width="300" alt="This phone, shared, with its address, someone watching and a Stop sharing button"><br><sub><b>Sharing a phone</b>: its address, and who's watching</sub></td>
     <td align="center" valign="middle"><img src="docs/screenshots/phone-on-phone.png" width="300" alt="A phone's screen on another phone, with the menu open: Back, Home, Recent apps, Notifications, keyboard, sound and lock"><br><sub><b>A phone on a phone</b>: only what a phone can do is in the menu</sub></td>
   </tr>
@@ -495,10 +499,15 @@ Then add the address under **This phone** on the other device, as for a computer
 (Android hides what it says while the screen is shared). Sharing carries on while you use other apps, until you
 press **Stop sharing** in the app or its notification, or close the app.
 
-**To let viewers touch and type**, turn Odin's Mirror on in Android's accessibility settings: **Let viewers control it**
-opens them. Until then they can only watch. If Android calls the setting restricted, as it does for apps from
-outside a store, allow it in App info first: tap This phone's name, then **Touch and typing** has the way there. Your
-own touches come first: viewers' are paused until you've stopped for a moment. Tap someone watching to
+**To let viewers touch and type**, press **Let viewers control it** once you're sharing. Android only lets you turn
+this on yourself, so it takes you through the steps; until then viewers can only watch.
+
+1. Open **Accessibility settings**, tap Odin's Mirror, turn it on and tap **Allow**.
+2. If it's greyed out there, tap it anyway. Android says the app was denied access, as it does for apps from outside
+   a store. Then open **App info** (back in the steps), tap the three dots in the top corner, choose **Allow
+   restricted settings**, and do step 1 again.
+
+This is needed once, unless you uninstall the app. Your own touches come first: viewers' are paused until you've stopped for a moment. Tap someone watching to
 switch their keyboard or mouse off, or to disconnect them.
 
 | | On a shared phone |

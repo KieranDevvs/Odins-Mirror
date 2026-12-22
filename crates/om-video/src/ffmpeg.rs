@@ -412,6 +412,8 @@ pub struct FfDecoder {
     scaler: Option<(scaling::Context, Pixel, u32, u32)>,
     out: ff::frame::Video,
     last_fmt: Option<Pixel>,
+    /// Where it decodes has been logged.
+    said: bool,
     /// Kept between frames: GPU frames are transferred into it (no new 5 MB
     /// allocation per frame).
     sw: ff::frame::Video,
@@ -493,7 +495,7 @@ impl FfDecoder {
         // Slice threads only: frame threading adds a frame of latency per thread.
         ctx.set_threading(ff::threading::Config { kind: ff::threading::Type::Slice, count: 0 });
         let dec = ctx.decoder().video()?;
-        Ok(Self { dec, hw, scaler: None, out: ff::frame::Video::empty(), last_fmt: None, sw: ff::frame::Video::empty(), spare: Vec::new(), gpu_out: false, #[cfg(windows)] ring: None })
+        Ok(Self { dec, hw, scaler: None, out: ff::frame::Video::empty(), last_fmt: None, said: false, sw: ff::frame::Video::empty(), spare: Vec::new(), gpu_out: false, #[cfg(windows)] ring: None })
     }
 
     pub fn is_hw(&self) -> bool {
@@ -690,7 +692,7 @@ impl VideoDecoder for FfDecoder {
         let mut frame = ff::frame::Video::empty();
         while self.dec.receive_frame(&mut frame).is_ok() {
             let on_gpu = unsafe { !(*frame.as_ptr()).hw_frames_ctx.is_null() };
-            if self.last_fmt.is_none() {
+            if !std::mem::replace(&mut self.said, true) {
                 tracing::info!("decoding on {}", if on_gpu { "GPU" } else { "CPU" });
             }
             #[cfg(windows)]

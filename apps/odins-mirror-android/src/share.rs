@@ -18,9 +18,6 @@ use crate::clip;
 use crate::host::{Host, Sharing};
 use crate::phone::{self, Do};
 
-const CONTROL_HOW: &str = "Android keeps this for you to turn on: in its accessibility settings, find Odin's Mirror (it may be under Installed or Downloaded apps) and turn it on.";
-const RESTRICTED: &str = "If Android says the setting is restricted: open App info below, then Allow restricted settings in its corner menu, and try again.";
-
 /// What the share screens remember between frames.
 #[derive(Default)]
 pub struct Share {
@@ -29,6 +26,9 @@ pub struct Share {
     asked: Option<(u64, Instant, bool, String)>,
     /// The apps whose sound can be shared, once they've been looked up.
     apps: Vec<(String, String)>,
+    /// How to let viewers control the phone is on screen; true once they've
+    /// been to Android's settings for it.
+    pub guide: Option<bool>,
 }
 
 fn note(ui: &mut Ui, text: &str, color: Color32) {
@@ -49,7 +49,7 @@ fn wide(ui: &mut Ui, text: &str, color: Option<Color32>) -> bool {
 }
 
 /// The card on top of the list. Returns a device to stop trusting, once asked.
-pub fn this_phone(ui: &mut Ui, host: &Host, name: &str) -> Option<(Question, String)> {
+pub fn this_phone(ui: &mut Ui, host: &Host, name: &str, guide: &mut Option<bool>) -> Option<(Question, String)> {
     let sharing = host.sharing();
     let address = match &sharing {
         Sharing::On(port) => om_host::local_ip().map(|ip| format!("{ip}:{port}")),
@@ -76,7 +76,7 @@ pub fn this_phone(ui: &mut Ui, host: &Host, name: &str) -> Option<(Question, Str
                 menu::open(ui.ctx(), row.id, p);
             }
         }
-        menu::context(&row, |m| revoke = phone_menu(m, host, address.as_deref(), control));
+        menu::context(&row, |m| revoke = phone_menu(m, host, address.as_deref(), control, guide));
 
         for (id, name, since, allowed) in &watchers {
             let limits = match (allowed.keyboard, allowed.mouse) {
@@ -114,7 +114,7 @@ pub fn this_phone(ui: &mut Ui, host: &Host, name: &str) -> Option<(Question, Str
                 if !control {
                     note(ui, "Viewers can only watch. To let them touch and type too:", WARN);
                     if wide(ui, "Let viewers control it", None) {
-                        phone::call(Do::ControlSettings);
+                        *guide = Some(false);
                     }
                     ui.add_space(4.0);
                 } else if *host.locked.borrow() && !watchers.is_empty() {
@@ -135,7 +135,7 @@ pub fn this_phone(ui: &mut Ui, host: &Host, name: &str) -> Option<(Question, Str
     revoke
 }
 
-fn phone_menu(m: &mut Menu, host: &Host, address: Option<&str>, control: bool) -> Option<(Question, String)> {
+fn phone_menu(m: &mut Menu, host: &Host, address: Option<&str>, control: bool, guide: &mut Option<bool>) -> Option<(Question, String)> {
     let mut revoke = None;
     let on = address.is_some();
     if !on {
@@ -184,13 +184,13 @@ fn phone_menu(m: &mut Menu, host: &Host, address: Option<&str>, control: bool) -
         if control {
             m.note("Viewers can touch and type here, unless you turn it off for one of them. Your own touches come first.", MUTED);
         } else {
-            m.note(CONTROL_HOW, MUTED);
+            m.note("Viewers can only watch until you turn this on.", MUTED);
+            if m.item("Let viewers control it") {
+                *guide = Some(false);
+            }
         }
         if m.item("Accessibility settings") {
             phone::call(Do::ControlSettings);
-        }
-        if !control {
-            m.note(RESTRICTED, MUTED);
         }
         if m.item("App info") {
             phone::call(Do::AppSettings);
@@ -272,6 +272,41 @@ impl Share {
             note(ui, &format!("Declined automatically in {left} s.{more}"), MUTED);
         });
         true
+    }
+
+    /// How to let viewers control the phone, step by step; closes itself once
+    /// it's on.
+    pub fn show_guide(&mut self, ctx: &egui::Context) {
+        let Some(been) = self.guide else { return };
+        if *phone::control().borrow() {
+            self.guide = None;
+            return;
+        }
+        over(ctx, "om-control-guide", "Let viewers control it", |ui| {
+            note(ui, "Android only lets you turn this on yourself, in its own settings:", TEXT);
+            note(ui, "1. Open Accessibility settings below.", TEXT);
+            note(ui, "2. Tap Odin's Mirror. It may be under Downloaded apps or Installed apps.", TEXT);
+            note(ui, "3. Turn it on and tap Allow, then come back here.", TEXT);
+            ui.add_space(4.0);
+            if wide(ui, "Accessibility settings", Some(GOOD)) {
+                phone::call(Do::ControlSettings);
+                self.guide = Some(true);
+            }
+            if been {
+                t::separator(ui);
+                note(ui, "Still off. If it was greyed out, tap it anyway: Android says access was denied, as it does for apps that aren't from a store. Then:", WARN);
+                note(ui, "1. Open App info below.", TEXT);
+                note(ui, "2. Tap the three dots in the top corner, then Allow restricted settings.", TEXT);
+                note(ui, "3. Come back and turn it on as above.", TEXT);
+                ui.add_space(4.0);
+                if wide(ui, "App info", None) {
+                    phone::call(Do::AppSettings);
+                }
+            }
+            if wide(ui, "Not now", None) {
+                self.guide = None;
+            }
+        });
     }
 
     /// Android's back gesture: out of the question about trust, if it's open.

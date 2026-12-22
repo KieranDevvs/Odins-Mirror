@@ -1095,6 +1095,36 @@ fn tap_anywhere(ui: &Ui, whole: Rect, text: &Response) {
 }
 
 fn text_field_ex(ui: &mut Ui, text: &mut String, hint: &str, width: f32, password: bool) -> Response {
+/// The box being typed in comes back into view when a phone's keyboard covers
+/// it, with its label above and what follows below. After that it can be
+/// scrolled away as ever.
+fn keep_in_view(ui: &Ui, whole: Rect, text: &Response) {
+    if !touch() {
+        return;
+    }
+    let id = egui::Id::unique("om-typing-in");
+    type Seen = (egui::Id, f32, f64);
+    let before = ui.data(|d| d.get_temp::<Seen>(id));
+    if !text.has_focus() {
+        if before.is_some_and(|b| b.0 == text.id) {
+            ui.data_mut(|d| d.remove::<Seen>(id));
+        }
+        return;
+    }
+    let (view, now) = (ui.clip_rect(), ui.input(|i| i.time));
+    // The keyboard slides up, moving the edge many times, and nothing else has
+    // each of them drawn.
+    let since = before.filter(|b| b.0 == text.id && b.1 == view.bottom()).map_or(now, |b| b.2);
+    ui.data_mut(|d| d.insert_temp::<Seen>(id, (text.id, view.bottom(), since)));
+    let want = whole.expand2(vec2(0.0, 30.0));
+    if now - since < 1.0 {
+        ui.ctx().request_repaint();
+        if want.bottom() > view.bottom() || want.top() < view.top() {
+            ui.scroll_to_rect_animation(want, None, egui::style::ScrollAnimation::none());
+        }
+    }
+}
+
     let slot = ui.painter().add(Shape::Noop);
     let inner = egui::Frame::NONE.inner_margin(if touch() { egui::Margin::symmetric(8, 13) } else { egui::Margin::symmetric(6, 4) }).show(ui, |ui| {
         ui.add(
@@ -1110,6 +1140,7 @@ fn text_field_ex(ui: &mut Ui, text: &mut String, hint: &str, width: f32, passwor
     let r = inner.response.rect;
     tap_anywhere(ui, r, &inner.inner);
     if auto::enabled() {
+    keep_in_view(ui, r, &inner.inner);
         let mut value = if password { "*".repeat(text.chars().count()) } else { text.clone() };
         if inner.inner.has_focus() {
             value += " [focused]";

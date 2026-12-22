@@ -1,10 +1,12 @@
 package io.github.kierandevvs.odinsmirror;
 
 import android.app.Activity;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ResolveInfo;
 import android.net.Uri;
+import android.os.Bundle;
 import android.provider.Settings;
 import android.util.Log;
 import java.nio.ByteBuffer;
@@ -200,6 +202,13 @@ final class Phone {
         Intent i = which == 0
                 ? new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
                 : new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", m.getPackageName(), null));
+        if (which == 0) {
+            // Many phones scroll to it and light it up.
+            String us = new ComponentName(m, Control.class).flattenToString();
+            Bundle args = new Bundle();
+            args.putString(":settings:fragment_args_key", us);
+            i.putExtra(":settings:fragment_args_key", us).putExtra(":settings:show_fragment_args", args);
+        }
         m.runOnUiThread(() -> m.startActivity(i));
     }
 

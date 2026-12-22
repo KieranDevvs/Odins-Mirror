@@ -92,24 +92,37 @@ pub fn style(ctx: &egui::Context) {
     t::use_touch();
     t::apply(ctx);
     ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
-    ctx.add_plugin(KeepKeyboard);
+    ctx.add_plugin(KeepKeyboard::default());
     #[cfg(target_os = "android")]
     ctx.add_plugin(CopyHere);
 }
 
 /// Whenever the focus moves, egui has the keyboard put away and brought back, to
 /// end half-composed text. Android doesn't give us any, and there it blinks out
-/// (or stays away).
-struct KeepKeyboard;
+/// (or stays away). It also goes away with a box that's out of sight, as the one
+/// being typed in is for a moment when the keyboard comes up over it.
+#[derive(Default)]
+struct KeepKeyboard {
+    /// The box it's up for.
+    typing_in: Option<(egui::Id, egui::output::IMEOutput)>,
+}
 
 impl egui::Plugin for KeepKeyboard {
     fn debug_name(&self) -> &'static str {
         "keep the keyboard up"
     }
 
-    fn output_hook(&mut self, _ctx: &egui::Context, out: &mut egui::FullOutput) {
-        if let Some(ime) = &mut out.platform_output.ime {
-            ime.should_interrupt_composition = false;
+    fn output_hook(&mut self, ctx: &egui::Context, out: &mut egui::FullOutput) {
+        let focused = ctx.memory(|m| m.focused());
+        match &mut out.platform_output.ime {
+            Some(ime) => {
+                ime.should_interrupt_composition = false;
+                self.typing_in = focused.map(|id| (id, *ime));
+            }
+            None => {
+                self.typing_in = self.typing_in.take().filter(|(id, _)| Some(*id) == focused);
+                out.platform_output.ime = self.typing_in.as_ref().map(|(_, ime)| *ime);
+            }
         }
     }
 }
@@ -184,7 +197,7 @@ impl App {
         friends::requests(ui, &friends, &mut acts);
 
         let name = self.model.get().device_name.clone();
-        if let Some((q, fingerprint)) = share::this_phone(ui, &self.model.host, &name) {
+        if let Some((q, fingerprint)) = share::this_phone(ui, &self.model.host, &name, &mut self.share.guide) {
             acts.push(Act::Ask(q, Sure::Revoke(fingerprint)));
         }
         let transfers = &self.model.host.transfers;
@@ -529,6 +542,12 @@ impl eframe::App for App {
         if let Some(w) = &mut self.watch {
             w.covered = asked;
             if w.control_changed() {
+        if !asked && self.watch.is_none() {
+            if self.share.guide.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack)) {
+                self.share.guide = None;
+            }
+            self.share.show_guide(&ctx);
+        }
                 self.model.fleet.refresh(); // Locking it goes along with it.
             }
             let back = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack));
@@ -556,9 +575,11 @@ impl eframe::App for App {
             }
         }
         // Clear of the status bar and such, with a little room at the sides.
-        let [left, top, right, bottom] = covered.map(|pt| (pt.ceil() + 6.0) as i8);
-        let margin = egui::Margin { left, right, top, bottom };
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(BACK).inner_margin(margin)).show(ui, |ui| {
+        // (Not as the panel's margin: that only goes up to 127, and a keyboard is taller.)
+        let [left, top, right, bottom] = covered.map(|pt| pt.ceil() + 6.0);
+        let page = egui::Rect::from_min_max(whole.min + egui::vec2(left, top), whole.max - egui::vec2(right, bottom));
+        ui.painter().rect_filled(whole, 0.0, BACK);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(page), |ui| {
             let asked = self.model.account.state().friends.incoming.len();
             let computers = if asked > 0 { format!("Computers ({asked})") } else { "Computers".into() };
             t::tab_bar(ui, &mut self.tab, &[(Tab::Computers, computers.as_str()), (Tab::Settings, "Settings")], |ui| {
