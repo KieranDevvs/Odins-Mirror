@@ -18,6 +18,20 @@ use crate::clip;
 use crate::host::{Host, Sharing};
 use crate::phone::{self, Do};
 
+/// Where someone is in letting viewers control the phone. Android turns apps
+/// from outside a store away at first, and tells no app that it did, so
+/// they're asked.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Guide {
+    TurnOn,
+    /// They've been to Android's settings, and it's still off.
+    StillOff,
+    /// Android said that access was denied.
+    Denied,
+    /// They've been to App info to allow it.
+    Allowed,
+}
+
 /// What the share screens remember between frames.
 #[derive(Default)]
 pub struct Share {
@@ -26,9 +40,8 @@ pub struct Share {
     asked: Option<(u64, Instant, bool, String)>,
     /// The apps whose sound can be shared, once they've been looked up.
     apps: Vec<(String, String)>,
-    /// How to let viewers control the phone is on screen; true once they've
-    /// been to Android's settings for it.
-    pub guide: Option<bool>,
+    /// How to let viewers control the phone, if that's on screen.
+    pub guide: Option<Guide>,
 }
 
 fn note(ui: &mut Ui, text: &str, color: Color32) {
@@ -49,7 +62,7 @@ fn wide(ui: &mut Ui, text: &str, color: Option<Color32>) -> bool {
 }
 
 /// The card on top of the list. Returns a device to stop trusting, once asked.
-pub fn this_phone(ui: &mut Ui, host: &Host, name: &str, guide: &mut Option<bool>) -> Option<(Question, String)> {
+pub fn this_phone(ui: &mut Ui, host: &Host, name: &str, guide: &mut Option<Guide>) -> Option<(Question, String)> {
     let sharing = host.sharing();
     let address = match &sharing {
         Sharing::On(port) => om_host::local_ip().map(|ip| format!("{ip}:{port}")),
@@ -114,7 +127,7 @@ pub fn this_phone(ui: &mut Ui, host: &Host, name: &str, guide: &mut Option<bool>
                 if !control {
                     note(ui, "Viewers can only watch. To let them touch and type too:", WARN);
                     if wide(ui, "Let viewers control it", None) {
-                        *guide = Some(false);
+                        *guide = Some(Guide::TurnOn);
                     }
                     ui.add_space(4.0);
                 } else if *host.locked.borrow() && !watchers.is_empty() {
@@ -135,7 +148,7 @@ pub fn this_phone(ui: &mut Ui, host: &Host, name: &str, guide: &mut Option<bool>
     revoke
 }
 
-fn phone_menu(m: &mut Menu, host: &Host, address: Option<&str>, control: bool, guide: &mut Option<bool>) -> Option<(Question, String)> {
+fn phone_menu(m: &mut Menu, host: &Host, address: Option<&str>, control: bool, guide: &mut Option<Guide>) -> Option<(Question, String)> {
     let mut revoke = None;
     let on = address.is_some();
     if !on {
@@ -186,7 +199,7 @@ fn phone_menu(m: &mut Menu, host: &Host, address: Option<&str>, control: bool, g
         } else {
             m.note("Viewers can only watch until you turn this on.", MUTED);
             if m.item("Let viewers control it") {
-                *guide = Some(false);
+                *guide = Some(Guide::TurnOn);
             }
         }
         if m.item("Accessibility settings") {
@@ -277,34 +290,59 @@ impl Share {
     /// How to let viewers control the phone, step by step; closes itself once
     /// it's on.
     pub fn show_guide(&mut self, ctx: &egui::Context) {
-        let Some(been) = self.guide else { return };
+        let Some(at) = self.guide else { return };
         if *phone::control().borrow() {
             self.guide = None;
             return;
         }
         over(ctx, "om-control-guide", "Let viewers control it", |ui| {
-            note(ui, "Android only lets you turn this on yourself, in its own settings:", TEXT);
-            note(ui, "1. Open Accessibility settings below.", TEXT);
-            note(ui, "2. Tap Odin's Mirror. It may be under Downloaded apps or Installed apps.", TEXT);
-            note(ui, "3. Turn it on and tap Allow, then come back here.", TEXT);
-            ui.add_space(4.0);
-            if wide(ui, "Accessibility settings", Some(GOOD)) {
-                phone::call(Do::ControlSettings);
-                self.guide = Some(true);
+            let mut next = None;
+            match at {
+                Guide::TurnOn => {
+                    note(ui, "Android only lets you turn this on yourself, in its own settings:", TEXT);
+                    note(ui, "1. Open Accessibility settings below.", TEXT);
+                    note(ui, "2. Tap Odin's Mirror, even if it's greyed out. It may be under Downloaded apps or Installed apps.", TEXT);
+                    note(ui, "3. Turn it on and tap Allow, then come back here.", TEXT);
+                    note(ui, "Android may say that the app was denied access. That's expected: close that, come back here, and the next steps sort it out.", WARN);
+                }
+                Guide::StillOff => {
+                    note(ui, "It's still off. What happened?", TEXT);
+                    ui.add_space(4.0);
+                    if wide(ui, "Android said access was denied", Some(GOOD)) {
+                        next = Some(Guide::Denied);
+                    }
+                    note(ui, "If it was greyed out, tap it anyway, so that Android says that. Or if you haven't turned it on yet:", MUTED);
+                }
+                Guide::Denied => {
+                    note(ui, "Android does this to every app that isn't from a store, until you allow it once:", TEXT);
+                    note(ui, "1. Open App info below.", TEXT);
+                    note(ui, "2. Tap the three dots in the top corner, then Allow restricted settings. Android may ask for your PIN or fingerprint.", TEXT);
+                    note(ui, "3. Come back here to turn it on.", TEXT);
+                    ui.add_space(4.0);
+                    if wide(ui, "App info", Some(GOOD)) {
+                        phone::call(Do::AppSettings);
+                        next = Some(Guide::Allowed);
+                    }
+                }
+                Guide::Allowed => {
+                    note(ui, "Allowed it? Then it can be turned on now: open Accessibility settings, tap Odin's Mirror, turn it on and tap Allow.", TEXT);
+                }
             }
-            if been {
-                t::separator(ui);
-                note(ui, "Still off. If it was greyed out, tap it anyway: Android says access was denied, as it does for apps that aren't from a store. Then:", WARN);
-                note(ui, "1. Open App info below.", TEXT);
-                note(ui, "2. Tap the three dots in the top corner, then Allow restricted settings.", TEXT);
-                note(ui, "3. Come back and turn it on as above.", TEXT);
-                ui.add_space(4.0);
+            ui.add_space(4.0);
+            if at != Guide::Denied && wide(ui, "Accessibility settings", (at != Guide::StillOff).then_some(GOOD)) {
+                phone::call(Do::ControlSettings);
+                next = Some(Guide::StillOff);
+            }
+            if at == Guide::Allowed {
+                note(ui, "No Allow restricted settings there? It only appears once Android has denied access: tap Odin's Mirror in Accessibility settings, close what Android says, then look in App info again. On some phones it's at the bottom of that page.", MUTED);
                 if wide(ui, "App info", None) {
                     phone::call(Do::AppSettings);
                 }
             }
             if wide(ui, "Not now", None) {
                 self.guide = None;
+            } else if next.is_some() {
+                self.guide = next;
             }
         });
     }

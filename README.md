@@ -105,7 +105,7 @@ their own capture, input and audio backends, but haven't been run on real machin
   </tr>
   <tr>
     <td align="center" valign="middle"><img src="docs/screenshots/account.png" alt="A new recovery code, with buttons to copy it, save it, or say it's been kept"><br><sub><b>Settings › Account</b>: a recovery code, shown once, for if you forget your password</sub></td>
-    <td align="center" valign="middle"><img src="docs/screenshots/phone-control.png" width="300" alt="The steps to let viewers control the phone, and what to do when Android has it greyed out"><br><sub><b>Sharing a phone</b>: how to let viewers touch and type</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-control.png" width="300" alt="The steps to let viewers control the phone, and what to do when Android denies access"><br><sub><b>Sharing a phone</b>: how to let viewers touch and type</sub></td>
   </tr>
   <tr>
     <td align="center" valign="middle"><img src="docs/screenshots/phone-share.png" width="300" alt="This phone, shared, with its address, someone watching and a Stop sharing button"><br><sub><b>Sharing a phone</b>: its address, and who's watching</sub></td>
@@ -524,9 +524,12 @@ press **Stop sharing** in the app or its notification, or close the app.
 this on yourself, so it takes you through the steps; until then viewers can only watch.
 
 1. Open **Accessibility settings**, tap Odin's Mirror, turn it on and tap **Allow**.
-2. If it's greyed out there, tap it anyway. Android says the app was denied access, as it does for apps from outside
-   a store. Then open **App info** (back in the steps), tap the three dots in the top corner, choose **Allow
-   restricted settings**, and do step 1 again.
+2. If Android says **App was denied access** (it does that to apps from outside a store, and may grey it out: tap it
+   anyway), close that and go back to the app. Choose **Android said access was denied**, then **App info**, tap the three dots in the
+   top corner and choose **Allow restricted settings**. Then do step 1 again. The choice is only there once Android has
+   denied access; on some phones it's at the bottom of that page.
+3. If your phone has no such choice at all, a PC with Android's `adb` can allow it:
+   `adb shell appops set io.github.kierandevvs.odinsmirror ACCESS_RESTRICTED_SETTINGS allow`
 
 This is needed once, unless you uninstall the app. Your own touches come first: viewers' are paused until you've stopped for a moment. Tap someone watching to
 switch their keyboard or mouse off, or to disconnect them.
