@@ -312,17 +312,6 @@ fn input_off(allowed: (bool, bool)) -> Option<&'static str> {
     }
 }
 
-/// Turn the errors an incompatible (older) host produces into a readable reason.
-fn incompatible_or(e: anyhow::Error) -> anyhow::Error {
-    let s = format!("{e:#}");
-    // An older host rejects our ALPN during TLS, or closes with its own reason.
-    if s.contains("no_application_protocol") || s.contains("no application protocol") || s.contains("NoApplicationProtocol") || s.contains("incompatible") {
-        anyhow::anyhow!("This host runs a different, incompatible version of Odin's Mirror. Both computers need the same version.")
-    } else {
-        e.context("connect")
-    }
-}
-
 /// One status line for the app that launched this viewer (see launcher.rs):
 /// `@status connected <fingerprint> <host name>` / `@status closed <reason>`.
 fn report(line: &str) {
@@ -365,7 +354,7 @@ async fn dial_direct(args: &ConnectArgs, host: &str) -> Result<(om_net::quinn::E
             "No reply from {addr}. Check that the host has clicked Start sharing, that the router forwards UDP port {} to the host PC's local address, and that the host isn't behind carrier-grade NAT.",
             addr.port()
         ),
-        Err(e) => return Err(incompatible_or(e.into())),
+        Err(e) => return Err(om_friends::route::incompatible_or(e.into())),
     };
     if args.fingerprint.is_none() {
         tracing::warn!("host fingerprint not verified; pass --fingerprint to pin it");
@@ -376,7 +365,6 @@ async fn dial_direct(args: &ConnectArgs, host: &str) -> Result<(om_net::quinn::E
 /// A friend's machine: ask the identity server for an introduction, then
 /// reach the host directly (both sides send at once to open their routers).
 async fn dial_friend(args: &ConnectArgs, friend: &str) -> Result<(om_net::quinn::Endpoint, om_net::quinn::Connection, Auth)> {
-    use om_proto::identity::{IdEvent, IdRequest};
     // The app passes the sign-in explicitly; from a terminal, use the saved one.
     let saved = crate::launcher::ClientConfig::load(&crate::config_dir().join("client.toml")).account;
     let (server, token) = match (&args.identity, &args.token) {
@@ -386,109 +374,9 @@ async fn dial_friend(args: &ConnectArgs, friend: &str) -> Result<(om_net::quinn:
             (a.server, a.token)
         }
     };
-    // Find this socket's public address (STUN) while signing in: the host
-    // sends to exactly that address to open its router for us.
-    let id = our_identity()?;
-    let (endpoint, nat) = om_net::client_endpoint(None, &id)?;
-    let stun = tokio::spawn({
-        let nat = nat.clone();
-        async move { tokio::time::timeout(Duration::from_secs(5), nat.public_addr()).await.ok().and_then(|r| r.ok()) }
-    });
-    let mut link = crate::account::IdLink::open(&server).await?;
-    if let Err(reason) = link.sign_in(IdRequest::Resume { token }).await? {
-        bail!("{reason}");
-    }
-    let machine = match args.machine {
-        Some(m) => m,
-        // Pick the friend's machine from the friend list sent after sign-in.
-        None => loop {
-            match tokio::time::timeout(Duration::from_secs(10), link.recv()).await.context("the identity server didn't answer")? {
-                Some(IdEvent::Friends(list)) => {
-                    let f = list
-                        .friends
-                        .iter()
-                        .find(|f| f.username == om_proto::identity::normalise_username(friend))
-                        .with_context(|| format!("{friend} isn't one of your friends"))?;
-                    match f.machines.as_slice() {
-                        [] => bail!("{friend} isn't sharing a computer right now"),
-                        [m] => break m.id,
-                        many => bail!(
-                            "{friend} is sharing several computers; pick one with --machine: {}",
-                            many.iter().map(|m| format!("{} = {}", m.id, m.name)).collect::<Vec<_>>().join(", ")
-                        ),
-                    }
-                }
-                Some(_) => {}
-                None => bail!("lost the connection to the identity server"),
-            }
-        },
-    };
-    let from = stun.await.ok().flatten();
-    if from.is_none() {
-        tracing::warn!("couldn't find this computer's public address (STUN); only UPnP or LAN routes will work");
-    }
-    link.send(&IdRequest::Connect { username: friend.to_string(), machine, from }).await?;
-    let (ticket, fingerprint, host_name, candidates) = loop {
-        match tokio::time::timeout(Duration::from_secs(15), link.recv()).await.context("the identity server didn't answer")? {
-            Some(IdEvent::Route { ticket, fingerprint, host_name, candidates }) => break (ticket, fingerprint, host_name, candidates),
-            Some(IdEvent::Notice { message }) => bail!("{message}"),
-            Some(_) => {}
-            None => bail!("lost the connection to the identity server"),
-        }
-    };
-    tracing::info!("introduced to {friend}'s {host_name}; trying {candidates:?}");
-
-    // Race every candidate; the first to complete the handshake wins.
-    let cfg = om_net::client_config(Some(&fingerprint), &id)?;
-    let mut tries = tokio::task::JoinSet::new();
-    for (i, addr) in candidates.iter().copied().enumerate() {
-        let connecting = endpoint.connect_with(cfg.clone(), addr, "odins-mirror");
-        tries.spawn(async move {
-            // Give the first (best) candidate a head start so a reachable LAN
-            // address isn't beaten by a hairpinned public one.
-            tokio::time::sleep(Duration::from_millis(50 * i as u64)).await;
-            let r = match connecting {
-                Ok(c) => c.await.map_err(anyhow::Error::from),
-                Err(e) => Err(anyhow::Error::from(e)),
-            };
-            (addr, r)
-        });
-    }
-    let deadline = tokio::time::sleep(Duration::from_secs(12));
-    tokio::pin!(deadline);
-    let mut last_err = None;
-    let conn: Option<om_net::quinn::Connection> = loop {
-        tokio::select! {
-            r = tries.join_next() => match r {
-                Some(Ok((addr, Ok(conn)))) => {
-                    tracing::info!("reached {friend}'s {host_name} at {addr}");
-                    break Some(conn);
-                }
-                Some(Ok((addr, Err(e)))) => {
-                    tracing::debug!("{addr}: {e:#}");
-                    if !e.to_string().contains("timed out") {
-                        last_err = Some(e);
-                    }
-                }
-                Some(Err(_)) => {}
-                None => break None,
-            },
-            _ = &mut deadline => break None,
-        }
-    };
-    // Done with the server; the host connection carries on alone.
-    link.close().await;
-    let Some(conn) = conn else {
-        if let Some(e) = last_err {
-            return Err(incompatible_or(e));
-        }
-        bail!(
-            "Couldn't reach {friend}'s {host_name}. Both networks block incoming connections (strict NAT). Turning on UPnP on either router, or forwarding UDP {} on {friend}'s router, usually fixes this.",
-            candidates.first().map(|a| a.port()).unwrap_or(crate::launcher::DEFAULT_PORT)
-        );
-    };
-    tries.abort_all();
-    Ok((endpoint, conn, Auth::Ticket(ticket)))
+    let to = om_friends::route::To { server, token, friend: friend.into(), machine: args.machine };
+    let r = om_friends::route::dial(&our_identity()?, &to).await?;
+    Ok((r.endpoint, r.conn, Auth::Ticket(r.ticket)))
 }
 
 async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceiver<ClientMsg>) -> Result<()> {
@@ -509,7 +397,7 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
         let reply = tokio::time::timeout(Duration::from_secs(10), om_net::read_handshake_reply(&mut recv))
             .await
             .context("the host didn't answer the version check")?
-            .map_err(incompatible_or)?;
+            .map_err(om_friends::route::incompatible_or)?;
         if !reply.accepted {
             bail!("{}", reply.reason);
         }
@@ -522,7 +410,7 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
     .await?;
     let connected_to: String;
     loop {
-        match om_net::read_msg::<HostMsg>(&mut recv).await.map_err(incompatible_or)?.context("host hung up")? {
+        match om_net::read_msg::<HostMsg>(&mut recv).await.map_err(om_friends::route::incompatible_or)?.context("host hung up")? {
             HostMsg::AwaitingApproval => {
                 // The host sees the same code, unless someone is in between.
                 let code = om_net::pairing_code(&conn)?;

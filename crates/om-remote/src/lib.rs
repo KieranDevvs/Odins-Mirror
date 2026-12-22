@@ -77,6 +77,11 @@ async fn dial(id: &Identity, address: &str, pin: Option<&str>) -> Result<Link, E
         Ok(Err(e)) if e.to_string().contains("does not match pinned") => return Err(Error::WrongHost),
         Ok(Err(e)) => return Err(Error::Other(e.to_string())),
     };
+    greet(endpoint, conn).await
+}
+
+/// The version check every connection starts with.
+async fn greet(endpoint: Endpoint, conn: Connection) -> Result<Link, Error> {
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| Error::Other(e.to_string()))?;
     om_net::send_version(&mut send).await?;
     let reply = tokio::time::timeout(Duration::from_secs(10), om_net::read_handshake_reply(&mut recv))

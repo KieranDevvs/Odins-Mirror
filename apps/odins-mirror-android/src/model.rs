@@ -7,10 +7,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use om_friends::account::{Account, SavedAccount};
+use om_friends::{route, Via};
 use om_net::Identity;
+use om_proto::identity::Machine;
 use om_proto::{HostKind, HostStatus};
 use om_remote::fleet::{Fleet, Target};
 use om_remote::remember::Memory;
+use om_remote::view::To;
 use serde::{Deserialize, Serialize};
 
 use crate::host::Host;
@@ -30,9 +34,32 @@ pub struct Computer {
     /// It's a phone itself, which can do less.
     #[serde(default)]
     pub phone: bool,
+    /// The friend's shared device that turned out to be this same one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<Via>,
+}
+
+/// Something to open.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Place {
+    /// What it's called here.
+    pub title: String,
+    pub at: At,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum At {
+    /// `fingerprint`: its own, once it's known.
+    Address { address: String, fingerprint: Option<String> },
+    /// Through the friend's account.
+    Friend { friend: String, machine: Machine },
 }
 
 impl Computer {
+    pub fn place(&self) -> Place {
+        Place { title: self.title().into(), at: At::Address { address: self.address.clone(), fingerprint: Some(self.fingerprint.clone()) } }
+    }
+
     pub fn title(&self) -> &str {
         if self.label.trim().is_empty() { &self.name } else { &self.label }
     }
@@ -51,6 +78,8 @@ struct Saved {
     /// Don't remember how each computer's viewer was left.
     #[serde(default)]
     no_remember: bool,
+    /// Identity server sign-in, if any.
+    account: Option<SavedAccount>,
     #[serde(default)]
     computer: Vec<Computer>,
 }
@@ -84,6 +113,7 @@ pub struct Shared {
     pub device_name: String,
     pub button: Option<[f32; 2]>,
     pub no_remember: bool,
+    pub signed_in: Option<SavedAccount>,
     /// Bumped to make an abandoned pairing attempt's news irrelevant.
     attempt: u64,
 }
@@ -93,6 +123,8 @@ pub struct Model {
     pub fleet: Fleet,
     /// This phone, shared with others.
     pub host: Arc<Host>,
+    /// The sign-in, and friends.
+    pub account: Account,
     shared: Arc<Mutex<Shared>>,
     id: Arc<Identity>,
     path: PathBuf,
@@ -102,7 +134,7 @@ pub struct Model {
 }
 
 fn save(s: &Shared, path: &Path) {
-    let saved = Saved { device_name: Some(s.device_name.clone()), button: s.button, no_remember: s.no_remember, computer: s.computers.clone() };
+    let saved = Saved { device_name: Some(s.device_name.clone()), button: s.button, no_remember: s.no_remember, account: s.signed_in.clone(), computer: s.computers.clone() };
     if let Err(e) = saved.save(path) {
         eprintln!("save {}: {e:#}", path.display());
     }
@@ -118,14 +150,27 @@ impl Model {
             button: saved.button,
             no_remember: saved.no_remember,
             device_name: saved.device_name.unwrap_or(default_name),
+            signed_in: saved.account,
             ..Default::default()
         };
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let (id, repaint) = (Arc::new(id), ctx.clone());
         let fleet = Fleet::new(id.clone(), rt.handle().clone(), move || repaint.request_repaint());
         let repaint = ctx.clone();
-        let host = Host::new(&dir, shared.device_name.clone(), rt.handle().clone(), move || repaint.request_repaint())?;
-        Ok(Self { fleet, host, shared: Arc::new(Mutex::new(shared)), id, path, rt, pairing_task: Mutex::new(None), ctx })
+        let account = Account::start(rt.handle(), shared.signed_in.clone(), move || repaint.request_repaint());
+        let repaint = ctx.clone();
+        let host = Host::new(&dir, shared.device_name.clone(), rt.handle().clone(), account.saved.clone(), move || repaint.request_repaint())?;
+        let shared = Arc::new(Mutex::new(shared));
+        // Keep the sign-in when it changes (signed in, out, or expired).
+        let (mut saved, keep, to) = (account.saved.clone(), shared.clone(), path.clone());
+        rt.spawn(async move {
+            while saved.changed().await.is_ok() {
+                let mut s = keep.lock().unwrap();
+                s.signed_in = saved.borrow_and_update().clone();
+                save(&s, &to);
+            }
+        });
+        Ok(Self { fleet, host, account, shared, id, path, rt, pairing_task: Mutex::new(None), ctx })
     }
 
     pub fn get(&self) -> MutexGuard<'_, Shared> {
@@ -189,6 +234,8 @@ impl Model {
             s.pairing = Some(Pairing::Connecting);
             (s.attempt, s.device_name.clone())
         };
+        // If it's known, only that very device is asked.
+        let pin = self.find(&address).map(|c| c.fingerprint);
         let (shared, id, path, ctx, fleet) = (self.shared.clone(), self.id.clone(), self.path.clone(), self.ctx.clone(), self.fleet.clone());
         let task = self.rt.spawn(async move {
             let set = |p: Pairing| {
@@ -198,22 +245,12 @@ impl Model {
                     ctx.request_repaint();
                 }
             };
-            match om_remote::pair(&id, &address, None, &name, |code| set(Pairing::Waiting(code))).await {
+            match om_remote::pair(&id, &address, pin.as_deref(), &name, |code| set(Pairing::Waiting(code))).await {
                 Ok(p) => {
                     {
                         let mut s = shared.lock().unwrap();
                         fleet.forget(&p.fingerprint);
-                        // Asked again: it keeps the name it was given here.
-                        let label = s.computers.iter().find(|c| c.fingerprint == p.fingerprint).map(|c| c.label.clone()).unwrap_or_default();
-                        s.computers.retain(|c| c.fingerprint != p.fingerprint);
-                        s.computers.push(Computer {
-                            label,
-                            name: p.host_name.clone(),
-                            address: om_remote::with_default_port(&address),
-                            fingerprint: p.fingerprint,
-                            wake: Vec::new(),
-                            phone: false,
-                        });
+                        reached(&mut s, &om_remote::with_default_port(&address), &p.host_name, &p.fingerprint);
                         save(&s, &path);
                     }
                     set(Pairing::Done(p.host_name));
@@ -234,14 +271,46 @@ impl Model {
         s.pairing = None;
     }
 
+    /// The saved one at an address.
+    pub fn find(&self, address: &str) -> Option<Computer> {
+        let address = om_remote::with_default_port(address);
+        self.get().computers.iter().find(|c| c.address.eq_ignore_ascii_case(&address)).cloned()
+    }
+
     /// Show its screen and control it.
-    pub fn watch(&self, c: &Computer) -> crate::viewer::Viewer {
-        let (name, remember) = {
+    pub fn watch(&self, place: Place) -> crate::viewer::Viewer {
+        let (name, remember, account) = {
             let s = self.get();
-            (s.device_name.clone(), !s.no_remember)
+            (s.device_name.clone(), !s.no_remember, s.signed_in.clone().unwrap_or_default())
         };
-        let memory = Memory::open(self.dir(), &c.fingerprint, remember);
-        crate::viewer::Viewer::open(&self.rt, self.id.clone(), c.clone(), name, memory, self.ctx.clone())
+        let to = match &place.at {
+            At::Address { address, fingerprint } => To::Address { address: address.clone(), pin: fingerprint.clone() },
+            At::Friend { friend, machine } => {
+                // Its number may have changed since.
+                let now = Via { friend: friend.clone(), name: machine.name.clone() }.find(&self.account.state().friends);
+                let machine = Some(now.map_or(machine.id, |m| m.id));
+                To::Friend(route::To { server: account.server, token: account.token, friend: friend.clone(), machine })
+            }
+        };
+        // What there is to learn once it lets us in: who it is.
+        let (shared, path, fleet, dir, at) = (self.shared.clone(), self.path.clone(), self.fleet.clone(), self.dir().to_path_buf(), place.at.clone());
+        let learn = move |host_name: &str, fingerprint: &str| {
+            let mut s = shared.lock().unwrap();
+            match &at {
+                At::Address { address, .. } => {
+                    reached(&mut s, address, host_name, fingerprint);
+                    fleet.forget(fingerprint);
+                }
+                At::Friend { friend, machine } => {
+                    if let Some(c) = s.computers.iter_mut().find(|c| c.fingerprint == fingerprint) {
+                        c.via = Some(Via { friend: friend.clone(), name: machine.name.clone() });
+                    }
+                }
+            }
+            save(&s, &path);
+            Memory::open(&dir, fingerprint, remember)
+        };
+        crate::viewer::Viewer::open(&self.rt, self.id.clone(), place, to, name, learn, self.ctx.clone())
     }
 
     /// Take a computer off this phone's list. (The computer still trusts the
@@ -253,6 +322,22 @@ impl Model {
         om_remote::remember::forget(self.dir(), fingerprint);
         save(&s, &self.path);
     }
+}
+
+/// The device at `address` proved to be `fingerprint`: put it on the list, or
+/// bring what's there up to date. It keeps the name it was given here.
+fn reached(s: &mut Shared, address: &str, host_name: &str, fingerprint: &str) {
+    let known = s.computers.iter().position(|c| c.fingerprint == fingerprint);
+    // Something else was there before (and its new identity was accepted).
+    let known = known.or_else(|| s.computers.iter().position(|c| c.address.eq_ignore_ascii_case(address)));
+    let mut c = Computer { name: host_name.into(), address: address.into(), fingerprint: fingerprint.into(), wake: vec![], label: String::new(), phone: false, via: None };
+    let Some(i) = known else { return s.computers.push(c) };
+    let old = &mut s.computers[i];
+    c.label = old.label.clone();
+    if old.fingerprint == fingerprint {
+        (c.wake, c.phone, c.via) = (old.wake.clone(), old.phone, old.via.clone());
+    }
+    *old = c;
 }
 
 /// Keep the name and wake addresses fresh, for when it's asleep.
@@ -281,5 +366,33 @@ mod tests {
         assert_eq!(c.title(), "PC");
         c.label = "Desk".into();
         assert_eq!(c.title(), "Desk");
+    }
+
+    #[test]
+    fn a_device_is_on_the_list_once() {
+        let mut s = Shared::default();
+        reached(&mut s, "a:1", "PC", "F1");
+        s.computers[0].label = "Desk".into();
+        s.computers[0].wake = vec![[1; 6]];
+        // The same one, elsewhere.
+        reached(&mut s, "b:1", "PC", "F1");
+        assert_eq!((s.computers.len(), s.computers[0].address.as_str(), s.computers[0].title()), (1, "b:1", "Desk"));
+        assert_eq!(s.computers[0].wake.len(), 1);
+        // Reinstalled: another key at the same address.
+        reached(&mut s, "b:1", "PC", "F2");
+        assert_eq!((s.computers.len(), s.computers[0].fingerprint.as_str(), s.computers[0].title()), (1, "F2", "Desk"));
+        assert!(s.computers[0].wake.is_empty());
+        reached(&mut s, "c:1", "Other", "F3");
+        assert_eq!(s.computers.len(), 2);
+    }
+
+    #[test]
+    fn the_sign_in_is_kept() {
+        let s = Shared { signed_in: Some(SavedAccount { server: "id.example.com".into(), username: "odin".into(), token: "t".into(), ..Default::default() }), ..Default::default() };
+        let dir = std::env::temp_dir().join(format!("om-model-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        save(&s, &dir.join("computers.toml"));
+        assert_eq!(Saved::load(&dir.join("computers.toml")).account, s.signed_in);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

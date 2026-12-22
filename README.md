@@ -46,8 +46,8 @@
   it directly, type, hear its sound. Its user starts it each time, and their own touches come first.
 - **Per-app audio.** Choose which apps are streamed, so voice chat stays private and callers don't hear
   themselves.
-- **Friends without IP addresses** (optional). Sign in to an identity server, add friends, and open their computers;
-  computers find each other through UDP hole punching and video never passes through the server.
+- **Friends without IP addresses** (optional). Sign in to an identity server, add friends, and open their computers
+  and phones, from a computer or a phone; devices find each other through UDP hole punching and video never passes through the server.
 - **Full control when you allow it.** System shortcuts, admin windows, UAC prompts, the lock screen and
   Ctrl+Alt+Del, each of which the host can turn off. Each viewer's keyboard and mouse can be switched off on
   their own, at any time, from the viewer's menu.
@@ -96,7 +96,11 @@ their own capture, input and audio backends, but haven't been run on real machin
   </tr>
   <tr>
     <td align="center" valign="middle"><img src="docs/screenshots/phone-text-box.png" width="300" alt="A text box above the phone's keyboard with buttons to paste and send, under the computer's screen"><br><sub><b>Android app</b>: write or paste first, then send it all</sub></td>
-    <td></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-friends.png" width="300" alt="The phone's list: this phone, a computer added by address, and two friends with a computer and a phone they share"><br><sub><b>Android app</b>: the same list, with what your friends share</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-account.png" width="300" alt="The Account page: server, username, password, Sign in and Create account"><br><sub><b>Android app › Settings › Account</b>: signing in to an identity server</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-request.png" width="300" alt="A friend asking to connect to this phone, with Allow, Always trust and Deny"><br><sub><b>A friend asks</b>: the phone says who they are, and its user decides</sub></td>
   </tr>
   <tr>
     <td align="center" valign="middle"><img src="docs/screenshots/phone-share.png" width="300" alt="This phone, shared, with its address, someone watching and a Stop sharing button"><br><sub><b>Sharing a phone</b>: its address, and who's watching</sub></td>
@@ -410,9 +414,16 @@ these work for computers you reach by address, not yet for friends' computers th
 
 ### Android app
 
-For computers and [phones](#sharing-a-phone) that trust your phone, in Rust like the rest, with the same look and the same list of computers. Tap
-one to open it. Hold a finger on it for its menu: its [power and displays](#power-and-displays) (without connecting to
+For your computers and [phones](#sharing-a-phone), and your friends', in Rust like the rest, with the same look and
+the same list as the desktop app. Tap one to open it; if it doesn't trust your phone, someone there is asked to let
+you in. Hold a finger on it for its menu: its [power and displays](#power-and-displays) (without connecting to
 its screen), renaming, and forgetting it. Tapping one that's off opens the menu too, for **Wake up**.
+
+**Friends.** Sign in to an [identity server](#friends-and-the-identity-server) on Settings › Account, or create an
+account there. What your friends share is then in the list, under their names, and they can ask to connect to
+your phone while you [share it](#sharing-a-phone). Type a username in the box on top and choose
+**Send a friend request** from **Add**; requests to you appear in the list. Hold a finger on a friend's name to
+remove them.
 
 **Opening a computer** shows the computer's screen and works its mouse and keyboard, decoding the video with the
 phone's own hardware:
@@ -451,9 +462,11 @@ signs like £ don't arrive. Pasted into the text box they do, except on a Linux 
 keyboard.
 
 Build it with `scripts/build-android.sh` ([Building](#building)) and install `dist/Odins-Mirror-Android.apk`. Type the
-address shown under This PC on the computer's Computers tab, press **Add**, then compare the codes as
-[above](#trusted-devices). The phone's own name is in its Settings. Both need this version or later. From outside your home network, use the computer's
-public address with its port forwarded, or a VPN. It doesn't use the identity server yet.
+address shown under This PC on the computer's Computers tab and press **Add**: **Connect to it** asks someone there each
+time, and **Ask it to trust this phone** compares codes once, as [above](#trusted-devices). The phone's own name is in Settings › This app. Both
+need this version or later. From outside your home network, connect through a friend's account, use the computer's
+public address with its port forwarded, or a VPN. Some mobile networks block the direct connection that
+friends' devices make; Wi-Fi usually works then.
 
 The phone's key is in the app's private storage, and left out of backups and phone-to-phone copies: a new phone has
 to be paired itself.
@@ -485,11 +498,15 @@ switch their keyboard or mouse off, or to disconnect them.
 
 What Android lets no app do isn't in a phone's menus: sleep, restart, turn off, wake up, displays, Ctrl+Alt+Del and
 game mode. Password screens and apps that forbid screenshots show up black. On Android 12 and older, typing can
-only change a field's text, without arrow keys or shortcuts. Phones aren't on the identity server and don't open a port on the
-router, so from another network use a VPN.
+only change a field's text, without arrow keys or shortcuts.
 
-**Settings › Sharing this phone** has the frame rate, picture quality, whether viewers can copy text to it, sound and
-which apps it comes from, and the port.
+**From another network**, your friends can ask to connect while the phone is shared and you're
+[signed in](#friends-and-the-identity-server); the phone says which friend is asking. On Wi-Fi the app also asks the
+router to forward its port (UPnP). Hold a finger on This phone's name for its addresses, **Copy invite** and
+**Sharing details**, which says whether friends can see it and how it's reached.
+
+**Settings › Sharing** has the frame rate, picture quality, whether viewers can copy text to it, sound and
+which apps it comes from, the port, and router forwarding.
 
 ### Clipboard
 
@@ -531,8 +548,8 @@ flip-model fullscreen, where it does.
 ## Friends and the identity server
 
 Connecting by address always works on its own. Signing in to an identity server adds friends: add people by
-username, and once they accept, each of you sees which of the other's computers are shared and can connect
-from the Computers tab. Sign in on Settings › Account. You still approve every request; the prompt marks them as a verified friend.
+username, and once they accept, each of you sees which of the other's computers and phones are shared and can connect
+from the Computers tab, in the desktop app and the [Android app](#android-app) alike. Sign in on Settings › Account. You still approve every request; the prompt marks them as a verified friend.
 
 The server only introduces computers to each other:
 
@@ -735,6 +752,7 @@ containing "setup", the program shows the installer.
 | `apps/om-identity` | Identity server: accounts, friends, presence, introductions |
 | `crates/om-proto` | Wire messages (postcard), input events with HID key codes |
 | `crates/om-net` | QUIC transport, device keys and pairing codes, NAT helpers (STUN, hole punching) |
+| `crates/om-friends` | Accounts, friends, and reaching their devices through the identity server; router forwarding |
 | `crates/om-remote` | A connecting device's side: pairing, commands, Wake-on-LAN, and receiving video, sound and the pointer |
 | `crates/om-host` | The sharing side, for PCs and phones: letting people in, trust, sending video, input priority, congestion control |
 | `crates/om-ui` | The skinned egui controls, with a touch mode for phones |
@@ -776,6 +794,10 @@ Sharing a phone is new. It was tested between two Android 15 emulators and from 
 revoking while watched, touches, swipes, holding, typing, the text box, the phone's own user taking over, turning the
 phone, locking and stopping. It hasn't been on a real phone yet, nor on older versions of Android; its sound arrived but
 wasn't listened to, and copying text to a phone wasn't tried.
+
+Accounts and friends on phones are new too: signing up, requests both ways, opening a friend's PC and phone, and sharing
+a phone with friends were tested between those emulators and a PC through a local identity server, on one network. Real
+mobile networks, where the direct connection may be blocked, still need trying.
 
 The single list of computers, the menus, the Yes/No box and remembering how each viewer was left are new. They were tested with scripted clicks in
 test copies, with friends through a local identity server, and on an Android 15 emulator.

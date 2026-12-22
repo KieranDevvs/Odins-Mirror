@@ -1,5 +1,5 @@
 //! UPnP (IGD) port forwarding: while sharing, ask the router to forward the
-//! sharing port (UDP, since QUIC runs over UDP) to this PC, so viewers outside
+//! sharing port (UDP, since QUIC runs over UDP) to this device, so viewers outside
 //! the LAN can reach it without manual router setup.
 //!
 //! Two ways to talk to the router:
@@ -30,7 +30,7 @@ const DESCRIPTION: &str = "Odin's Mirror";
 pub enum UpnpStatus {
     Off,
     Searching,
-    /// The router forwards `public` to this PC.
+    /// The router forwards `public` to this device.
     Forwarded { public: SocketAddr, carrier_nat: bool },
     Unavailable(String),
 }
@@ -49,7 +49,7 @@ pub struct PortForward {
 }
 
 impl PortForward {
-    /// Start forwarding `local` (this PC's LAN address and the sharing port).
+    /// Start forwarding `local` (this device's LAN address and the sharing port).
     pub fn start(rt: &tokio::runtime::Handle, local: SocketAddr, status: Arc<Mutex<UpnpStatus>>) -> Self {
         let mapping: Mapping = Arc::default();
         let m = mapping.clone();

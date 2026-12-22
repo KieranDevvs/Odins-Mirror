@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use egui::{Color32, RichText, Ui};
 use om_audio::FilterMode;
+use om_friends::presence::PresenceStatus;
+use om_friends::upnp::UpnpStatus;
 use om_host::door::{ApprovalRequest, APPROVAL_TIMEOUT};
 use om_host::input::Allowed;
 use om_ui::menu::{self, Item, Menu};
@@ -134,13 +136,31 @@ pub fn this_phone(ui: &mut Ui, host: &Host, name: &str) -> Option<(Question, Str
 
 fn phone_menu(m: &mut Menu, host: &Host, address: Option<&str>, control: bool) -> Option<(Question, String)> {
     let mut revoke = None;
-    match address {
-        Some(a) => m.note(&format!("Others on the same network or VPN connect to {a}"), MUTED),
-        None => m.note("Shared only while you want it to be: Android asks you each time.", MUTED),
+    let on = address.is_some();
+    if !on {
+        m.note("Shared only while you want it to be: Android asks you each time.", MUTED);
     }
-    if m.item(Item::new("Copy address").enabled(address.is_some())) {
+    let upnp = host.upnp.lock().unwrap().clone();
+    let public = match &upnp {
+        UpnpStatus::Forwarded { public, .. } if on => Some(*public),
+        _ => None,
+    };
+    if m.item(Item::new("Copy address").enabled(on)) {
         m.ctx().copy_text(address.unwrap_or_default().to_string());
     }
+    if let Some(p) = public {
+        if m.item("Copy internet address") {
+            m.ctx().copy_text(p.to_string());
+        }
+    }
+    if m.item(Item::new("Copy invite").enabled(on)) {
+        let internet = public.map(|p| format!("internet:      {p}\n")).unwrap_or_default();
+        m.ctx().copy_text(format!("Odin's Mirror\nsame network:  {}\n{internet}fingerprint:   {}", address.unwrap_or_default(), host.fingerprint));
+    }
+    m.submenu("Sharing details", |m| {
+        details(m, host, address, &upnp);
+    });
+    m.separator();
     m.submenu("Trusted devices", |m| {
         if let Some(p) = host.door.trust.problem() {
             m.note(&p, BAD);
@@ -176,6 +196,41 @@ fn phone_menu(m: &mut Menu, host: &Host, address: Option<&str>, control: bool) -
         }
     });
     revoke
+}
+
+fn details(m: &mut Menu, host: &Host, address: Option<&str>, upnp: &UpnpStatus) {
+    m.note("Same network", MUTED);
+    m.note(address.unwrap_or("Not shared right now"), TEXT);
+    if address.is_some() {
+        m.note("Internet", MUTED);
+        match upnp {
+            UpnpStatus::Forwarded { public, carrier_nat } => {
+                m.note(&public.to_string(), TEXT);
+                if *carrier_nat {
+                    m.note("Your router's own address is private (often your provider's doing), so this probably can't be reached from the internet. Friends can still connect.", WARN);
+                }
+            }
+            UpnpStatus::Searching => m.note("Asking the router...", TEXT),
+            UpnpStatus::Unavailable(_) => m.note("Not forwarded: there's no router that does that here. That's usual on mobile data.", TEXT),
+            UpnpStatus::Off => m.note("Router forwarding is off (Settings > Sharing)", TEXT),
+        }
+        m.note("Friends", MUTED);
+        match &*host.presence.lock().unwrap() {
+            PresenceStatus::Off => m.note("Sign in (Settings > Account) and your friends can ask to connect", TEXT),
+            PresenceStatus::Connecting => m.note("Telling the identity server...", TEXT),
+            PresenceStatus::Online { username } => m.note(&format!("{username}'s friends see this phone"), GOOD),
+            PresenceStatus::Failed(why) => m.note(why, WARN),
+        }
+    }
+    let f = &host.fingerprint;
+    if f.len() > 22 {
+        m.note("Fingerprint, which proves to viewers that they reached this phone", MUTED);
+        m.note(&format!("{}...{}", &f[..11], &f[f.len() - 11..]), TEXT);
+        m.separator();
+        if m.item("Copy fingerprint") {
+            m.ctx().copy_text(f.clone());
+        }
+    }
 }
 
 impl Share {
@@ -285,6 +340,8 @@ impl Share {
                 _ => ("A number from 1024 to 65535.", WARN),
             };
             note(ui, says, color);
+            t::checkbox(ui, &mut c.upnp, "Have the router let others in (UPnP)");
+            note(ui, "For connecting to this phone's address from the internet, while it's shared on Wi-Fi. Friends can usually do without.", MUTED);
         });
         if c != before {
             host.configure(|now| *now = c);
@@ -301,8 +358,19 @@ fn installed() -> Vec<(String, String)> {
 }
 
 fn who(ui: &mut Ui, r: &ApprovalRequest) {
-    ui.label(RichText::new(&r.name).strong().size(t::LARGE).color(TEXT));
-    note(ui, &format!("From {}", r.addr.ip()), MUTED);
+    let machine = r.friend.as_ref().and_then(|f| r.name.strip_prefix(f.as_str())).map(|m| m.trim().trim_matches(['(', ')']));
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(r.friend.as_ref().unwrap_or(&r.name)).strong().size(t::LARGE).color(TEXT));
+        match &r.friend {
+            Some(_) => pill(ui, "Friend", GOOD),
+            None if !r.pairing => pill(ui, "Not a friend", WARN),
+            None => {}
+        }
+    });
+    match machine {
+        Some(m) if !m.is_empty() => note(ui, &format!("On {m}"), MUTED),
+        _ => note(ui, &format!("From {}", r.addr.ip()), MUTED),
+    }
     note(ui, if r.pairing { "Wants this phone to trust it." } else { "Wants to view and control this phone." }, TEXT);
 }
 

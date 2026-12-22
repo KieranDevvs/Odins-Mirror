@@ -10,11 +10,8 @@ mod cursor;
 mod test_input;
 pub mod power;
 pub mod config;
-pub mod presence;
-pub mod upnp;
 mod video;
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -38,10 +35,9 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 pub use config::HostConfig;
 use config::VideoConfig;
-use presence::PresenceStatus;
-use upnp::{PortForward, UpnpStatus};
-
-use crate::account::SavedAccount;
+use om_friends::account::SavedAccount;
+use om_friends::presence::{self, PresenceStatus, Tickets};
+use om_friends::upnp::{PortForward, UpnpStatus};
 use video::{Pipeline, Pipelines};
 
 /// This PC as a host. What it shares with phones (who gets in and who is
@@ -64,8 +60,8 @@ pub struct HostState {
     input: std_mpsc::Sender<InputCmd>,
     /// Snapshot of running pipelines for the GUI (updated by the runtime).
     pub streams: Mutex<Vec<StreamInfo>>,
-    /// One-time tickets for friends the identity server introduced: ticket -> (username, issued).
-    pub tickets: Mutex<HashMap<String, (String, Instant)>>,
+    /// One-time tickets for friends the identity server introduced.
+    pub tickets: Arc<Tickets>,
     /// This PC's clipboard, shared with viewers (None where unsupported).
     clipboard: Option<Arc<crate::clipboard::Clipboard>>,
     /// Files viewers copied, to save from the app.
@@ -282,7 +278,7 @@ impl HostService {
             audio_tx,
             input: input_tx,
             streams: Mutex::new(Vec::new()),
-            tickets: Mutex::new(HashMap::new()),
+            tickets: Arc::default(),
             clipboard: crate::clipboard::Clipboard::start(),
             // The app window checks for offers twice a second anyway.
             transfers: crate::transfers::Transfers::new(|| {}),
@@ -377,7 +373,12 @@ impl HostService {
             &self.rt,
             nat,
             local.port(),
-            self.state.clone(),
+            presence::Device {
+                name: Box::new(hostname),
+                fingerprint: self.state.fingerprint.clone(),
+                lan: Box::new(local_ip),
+                tickets: self.state.tickets.clone(),
+            },
             self.login.clone(),
             self.upnp_status.clone(),
             self.presence_status.clone(),
@@ -623,7 +624,7 @@ async fn handle_client(conn: Connection, state: Arc<HostState>) -> Result<()> {
     // anyone else is just the name they typed.
     let friend = match &visitor.auth {
         Auth::Direct => None,
-        Auth::Ticket(ticket) => match take_ticket(&state, ticket).await {
+        Auth::Ticket(ticket) => match state.tickets.take(ticket).await {
             Some(friend) => {
                 visitor.name = format!("{friend} ({})", visitor.name);
                 Some(friend)
@@ -1038,19 +1039,6 @@ fn spawn_lock_forwarder(state: &Arc<HostState>, ctl: &mpsc::UnboundedSender<Host
 }
 
 // ---------------------------------------------------------------- misc
-
-/// Use up a friend's ticket. The viewer can arrive a moment before the
-/// server's notice about it, so wait briefly for unknown tickets.
-async fn take_ticket(state: &HostState, ticket: &str) -> Option<String> {
-    for _ in 0..15 {
-        let found = state.tickets.lock().unwrap().remove(ticket);
-        if let Some((user, at)) = found {
-            return (at.elapsed() < presence::TICKET_TTL).then_some(user);
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    None
-}
 
 pub fn hostname() -> String {
     std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "host".into())

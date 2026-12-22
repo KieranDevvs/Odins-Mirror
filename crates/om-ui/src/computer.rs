@@ -79,6 +79,16 @@ pub fn power_and_displays(m: &mut Menu, about: &About, l: Option<&Live>, force: 
     ask.map(Picked::Do)
 }
 
+/// In place of those menus: it was reached through a friend's account.
+/// `phone`: it's known to be one.
+pub fn not_through_a_friend(m: &mut Menu, phone: bool) {
+    let what: &[&str] = if phone { &[Action::Lock.label()] } else { &["Power", "Displays"] };
+    for name in what {
+        m.submenu(Item::new(*name).enabled(false), |_| {});
+    }
+    m.note(if phone { "For now this needs its address: add it to your computers." } else { "For now these need its address: add it to your computers." }, MUTED);
+}
+
 /// Phones can only be locked: Android lets no app do more.
 fn phone(m: &mut Menu, about: &About, status: Option<&Result<HostStatus, Error>>, on: Option<&HostStatus>) -> Option<Picked> {
     let mut picked = None;

@@ -1,10 +1,11 @@
-//! Watching and controlling a host that trusts this device: the connection
-//! behind the phone's viewer. What arrives goes to a callback; drawing,
+//! Watching and controlling a host: the connection behind the phone's viewer.
+//! The host lets in devices it trusts, and asks its user about others. What arrives goes to a callback; drawing,
 //! decoding and playing it is up to the app.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use om_friends::route;
 use om_net::{Bytes, Identity};
 use om_proto::{Auth, ClientMsg, Codec, ColorInfo, CursorShape, HostKind, HostMsg, InputEvent, MonitorDesc, PROTOCOL_VERSION};
 use tokio::sync::mpsc;
@@ -13,11 +14,20 @@ use crate::media::{self, Frame, HostClock};
 use crate::pointer::PointerOut;
 use crate::Error;
 
+/// How to get to the host.
+#[derive(Debug, Clone)]
+pub enum To {
+    /// `pin`: its fingerprint, if it's known: then nobody else will do.
+    Address { address: String, pin: Option<String> },
+    /// A friend's, through the identity server.
+    Friend(route::To),
+}
+
 pub enum Event {
-    /// The host is asking its user first (it no longer trusts this device,
-    /// but may still let it in). The code to compare.
+    /// The host is asking its user first. The code to compare.
     Waiting(String),
-    Connected { host_name: String, kind: HostKind },
+    /// `fingerprint`: the host's own.
+    Connected { host_name: String, kind: HostKind, fingerprint: String },
     Monitors(Vec<MonitorDesc>),
     /// A new video stream; frames of others are stale.
     Stream { stream_id: u32, monitor: u32, codec: Codec, color: ColorInfo, width: u32, height: u32 },
@@ -76,8 +86,8 @@ pub struct Outbox {
 
 /// Connect and stay connected; returns why it ended. Dropping the future
 /// disconnects.
-pub async fn run(id: &Identity, address: &str, fingerprint: &str, name: &str, out: Outbox, on: impl Fn(Event) + Send + Sync + 'static) -> Error {
-    match session(id, address, fingerprint, name, out, Arc::new(on)).await {
+pub async fn run(id: &Identity, to: &To, name: &str, out: Outbox, on: impl Fn(Event) + Send + Sync + 'static) -> Error {
+    match session(id, to, name, out, Arc::new(on)).await {
         Ok(()) => Error::Other("It ended the connection.".into()),
         Err(e) => e,
     }
@@ -95,24 +105,28 @@ impl Drop for CloseOnDrop {
 
 async fn session(
     id: &Identity,
-    address: &str,
-    fingerprint: &str,
+    to: &To,
     name: &str,
     mut out: Outbox,
     on: Arc<impl Fn(Event) + Send + Sync + 'static>,
 ) -> Result<(), Error> {
-    if fingerprint.is_empty() {
-        return Err(Error::WrongHost);
-    }
     let c = out.controls;
-    let crate::Link { _endpoint, conn, mut send, mut recv } = crate::dial(id, address, Some(fingerprint)).await?;
+    let (link, auth) = match to {
+        To::Address { address, pin } => (crate::dial(id, address, pin.as_deref()).await?, Auth::Direct),
+        To::Friend(to) => {
+            let r = route::dial(id, to).await?;
+            (crate::greet(r.endpoint, r.conn).await?, Auth::Ticket(r.ticket))
+        }
+    };
+    let crate::Link { _endpoint, conn, mut send, mut recv } = link;
+    let fingerprint = om_net::peer_fingerprint(&conn).ok_or(Error::Other("The computer has no key.".into()))?;
     let _close = CloseOnDrop(conn.clone(), c.pointer.clone());
-    om_net::write_msg(&mut send, &ClientMsg::Hello { version: PROTOCOL_VERSION, name: name.into(), auth: Auth::Direct }).await?;
+    om_net::write_msg(&mut send, &ClientMsg::Hello { version: PROTOCOL_VERSION, name: name.into(), auth }).await?;
     loop {
         match crate::next(&conn, &mut recv).await? {
             HostMsg::AwaitingApproval => on(Event::Waiting(om_net::pairing_code(&conn)?)),
             HostMsg::Welcome { host_name, kind, .. } => {
-                on(Event::Connected { host_name, kind });
+                on(Event::Connected { host_name, kind, fingerprint });
                 break;
             }
             _ => return Err(Error::Other("Unexpected answer.".into())),

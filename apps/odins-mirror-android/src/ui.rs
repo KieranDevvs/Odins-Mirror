@@ -2,6 +2,8 @@
 //! (Watching a computer is in `watch`.)
 
 use egui::{Color32, RichText, Ui};
+use om_friends::account::Cmd;
+use om_proto::identity::{FriendList, Machine};
 use om_remote::fleet::{self, describe, Live, Target};
 use om_remote::Error;
 use om_ui::computer::{power_and_displays, About, Picked};
@@ -9,7 +11,8 @@ use om_ui::menu::{self, Item};
 use om_ui::modal::Question;
 use om_ui::{self as t, card, list_item, pill, ListItem, BACK, BAD, GOOD, MUTED, WARN};
 
-use crate::model::{Computer, Model, Pairing};
+use crate::friends::{self, only_an_address, shared_by, SignIn};
+use crate::model::{At, Computer, Model, Pairing, Place};
 use crate::share::{self, Share};
 use crate::watch::Watch;
 
@@ -31,25 +34,40 @@ enum Tab {
     Settings,
 }
 
+/// Pages of the settings.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Page {
+    Sharing,
+    App,
+    Account,
+}
+
 /// What to do once "Are you sure?" is answered with Yes, by fingerprint.
-enum Sure {
+pub enum Sure {
     Do(Target, fleet::Ask),
     Forget(String),
     /// Stop trusting a device.
     Revoke(String),
+    RemoveFriend(String),
+    /// Accept that something else is there now.
+    TrustNew(Computer),
 }
 
 /// Picked on a row or in its menu.
-enum Act {
-    Open(Computer),
+pub enum Act {
+    Open(Place),
     Pair(String),
     Wake(Computer),
     Rename(String, String),
     Ask(Question, Sure),
+    AddFriend(String),
+    /// Decline or cancel a request (removing a friend is asked about first).
+    DropRequest(String),
+    Settings(Page),
 }
 
 pub struct App {
-    model: Model,
+    pub(crate) model: Model,
     system: System,
     /// Watching a computer; covers everything else.
     watch: Option<Watch>,
@@ -62,6 +80,9 @@ pub struct App {
     /// Waiting for Yes or No.
     asking: Option<(Question, Sure)>,
     share: Share,
+    page: Page,
+    pub(crate) sign_in: SignIn,
+    pub(crate) show_offline: bool,
 }
 
 pub fn style(ctx: &egui::Context) {
@@ -96,20 +117,21 @@ pub fn icon(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     Some(ctx.load_texture("icon", egui::ColorImage::from_rgba_unmultiplied(size, &i), egui::TextureOptions::LINEAR))
 }
 
-fn wide(ui: &mut Ui, text: &str, color: Option<Color32>) -> bool {
+pub fn wide(ui: &mut Ui, text: &str, color: Option<Color32>) -> bool {
     let w = ui.available_width();
     t::touch_button(ui, text, w, false, color).clicked()
 }
 
-fn note(ui: &mut Ui, text: impl Into<String>, color: Color32) {
+pub fn note(ui: &mut Ui, text: impl Into<String>, color: Color32) {
     ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
 }
 
 fn state_of(l: &Live) -> (&'static str, Color32) {
     let color = match &l.state {
-        Some(Ok(_)) => GOOD,
+        // It's on; that it doesn't trust this phone is for its menu to say.
+        Some(Ok(_) | Err(Error::NotTrusted)) => return ("On", GOOD),
         None | Some(Err(Error::Unreachable)) => MUTED,
-        Some(Err(Error::NotTrusted | Error::WrongHost)) => BAD,
+        Some(Err(Error::WrongHost)) => return ("Identity changed", BAD),
         Some(Err(Error::Other(_))) => WARN,
     };
     (l.label(), color)
@@ -117,49 +139,100 @@ fn state_of(l: &Live) -> (&'static str, Color32) {
 
 impl App {
     pub fn new(model: Model, system: System, icon: Option<egui::TextureHandle>) -> Self {
-        Self { model, system, watch: None, icon, tab: Tab::Computers, address: String::new(), force: false, asking: None, share: Share::default() }
+        Self { model, system, watch: None, icon, tab: Tab::Computers, address: String::new(), force: false, asking: None, share: Share::default(), page: Page::Sharing, sign_in: SignIn::default(), show_offline: false }
     }
 
     fn list(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            const ADD: f32 = 64.0;
-            let w = ui.available_width() - ADD - ui.spacing().item_spacing.x - 16.0;
-            t::text_field(ui, &mut self.address, "Address of a computer or phone", w);
-            let typed = !self.address.trim().is_empty();
-            if ui.add_enabled_ui(typed, |ui| t::touch_button(ui, "Add", ADD, false, None).clicked()).inner {
-                self.model.pair(self.address.trim().to_string());
-            }
-        });
+        let st = self.model.account.state();
+        let signed_in = self.model.get().signed_in.is_some();
+        let friends = if signed_in { st.friends } else { FriendList::default() };
+        let mut acts = Vec::new();
+        self.add_box(ui, signed_in, &mut acts);
+        if let Some(n) = st.notice.filter(|_| signed_in) {
+            note(ui, n, WARN);
+        }
         ui.add_space(6.0);
         self.pairing(ui);
+        friends::requests(ui, &friends, &mut acts);
 
-        let computers = self.model.get().computers.clone();
-        let mut acts = Vec::new();
         let name = self.model.get().device_name.clone();
         if let Some((q, fingerprint)) = share::this_phone(ui, &self.model.host, &name) {
             acts.push(Act::Ask(q, Sure::Revoke(fingerprint)));
         }
         ui.add_space(4.0);
+        let computers = self.model.get().computers.clone();
         card(ui, "My computers", |ui| {
-            if computers.is_empty() {
-                note(ui, "None yet. Add a computer or phone running Odin's Mirror by its address, which is under This PC or This phone in the app there. It then has to trust this phone.", MUTED);
+            let mine: Vec<_> = computers.iter().filter(|c| shared_by(c, &friends).is_none()).collect();
+            if mine.is_empty() {
+                note(ui, "Add a computer or phone running Odin's Mirror by its address, above. It's under This PC or This phone in the app there.", MUTED);
             }
-            for c in &computers {
-                self.computer(ui, c, &mut acts);
+            for c in mine {
+                self.computer(ui, c, None, &mut acts);
             }
         });
-        if !computers.is_empty() {
-            ui.add_space(4.0);
-            ui.vertical_centered(|ui| note(ui, "Tap one to open it. Hold it for more.", MUTED));
-        }
+        ui.add_space(4.0);
+        self.friends(ui, &friends, signed_in, &mut acts);
+        ui.vertical_centered(|ui| note(ui, "Tap a computer to open it. Hold anything here for more.", MUTED));
         for a in acts {
             self.act(a);
         }
     }
 
-    fn computer(&mut self, ui: &mut Ui, c: &Computer, acts: &mut Vec<Act>) {
+    /// Where new computers and friends come from.
+    fn add_box(&mut self, ui: &mut Ui, signed_in: bool, acts: &mut Vec<Act>) {
+        ui.horizontal(|ui| {
+            const ADD: f32 = 64.0;
+            let w = ui.available_width() - ADD - ui.spacing().item_spacing.x - 16.0;
+            let hint = if signed_in { "Address, or a friend's username" } else { "Address of a computer or phone" };
+            let edit = t::text_field(ui, &mut self.address, hint, w);
+            let typed = self.address.trim().to_string();
+            let add = ui.add_enabled_ui(!typed.is_empty(), |ui| t::touch_button(ui, "Add", ADD, false, None)).inner;
+            let id = add.id.with("menu");
+            if add.clicked() || edit.lost_focus() && !typed.is_empty() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                menu::open(ui.ctx(), id, add.rect.left_bottom() + egui::vec2(0.0, 2.0));
+            }
+            let known = self.model.find(&typed);
+            let mut done = false;
+            menu::show(ui.ctx(), id, |m| {
+                if m.item(Item::new("Connect to it").good()) {
+                    let new = || {
+                        let address = om_remote::with_default_port(&typed);
+                        Place { title: address.clone(), at: At::Address { address, fingerprint: None } }
+                    };
+                    acts.push(Act::Open(known.as_ref().map_or_else(new, Computer::place)));
+                    done = true;
+                }
+                if m.item("Ask it to trust this phone") {
+                    acts.push(Act::Pair(typed.clone()));
+                    done = true;
+                }
+                match &known {
+                    Some(_) => m.note("Known: if a different device answers there, it's refused.", GOOD),
+                    None => m.note("Someone there is asked to let you in.", MUTED),
+                }
+                m.separator();
+                if m.item(Item::new("Send a friend request").enabled(signed_in && !only_an_address(&typed))) {
+                    acts.push(Act::AddFriend(typed.clone()));
+                    done = true;
+                }
+                if !signed_in {
+                    m.note("Sign in (Settings > Account) to add friends.", MUTED);
+                }
+            });
+            if done {
+                self.address.clear();
+            }
+        });
+    }
+
+    /// A row for one computer. `shared`: the friend sharing it right now, and
+    /// what it is to the identity server.
+    pub(crate) fn computer(&mut self, ui: &mut Ui, c: &Computer, shared: Option<(&str, &Machine)>, acts: &mut Vec<Act>) {
         let l = self.model.fleet.get(&c.fingerprint);
-        let (state, color) = state_of(&l);
+        let unreachable = matches!(l.state, None | Some(Err(Error::Unreachable)));
+        // Shared by a friend right now: it's on, whether or not its address
+        // works from here.
+        let (state, color) = if unreachable && shared.is_some() { ("On", GOOD) } else { state_of(&l) };
         let (detail, detail_color) = match l.news() {
             _ if l.busy => ("Sending...", MUTED),
             Some(Ok(done)) => (done.as_str(), GOOD),
@@ -170,10 +243,15 @@ impl App {
         let (row, ()) = list_item(ui, &c.fingerprint, item, |ui| {
             pill(ui, state, color);
         });
-        let on = matches!(l.state, Some(Ok(_)));
+        let changed = matches!(l.state, Some(Err(Error::WrongHost)));
+        // If it doesn't trust this phone, someone there is asked.
+        let on = matches!(l.state, Some(Ok(_) | Err(Error::NotTrusted)));
+        // The way in that works.
+        let through = shared.map(|(friend, m)| friends::through(friend, m, c.title()));
+        let way = if on { Some(c.place()) } else { through.clone().filter(|_| !changed) };
         if row.clicked() {
-            if on {
-                acts.push(Act::Open(c.clone()));
+            if let Some(p) = &way {
+                acts.push(Act::Open(p.clone()));
             } else if let Some(p) = row.interact_pointer_pos() {
                 // Its menu has what can be done about that.
                 menu::open(ui.ctx(), row.id, p);
@@ -182,14 +260,25 @@ impl App {
         menu::context(&row, |m| {
             match &l.state {
                 Some(Ok(s)) => m.note(&describe(s), MUTED),
+                Some(Err(Error::NotTrusted)) => m.note("It doesn't trust this phone, so someone there is asked to let you in.", MUTED),
+                Some(Err(Error::Unreachable)) if through.is_some() => m.note("Its address doesn't work from here, so it's reached through your friend's account.", MUTED),
                 Some(Err(e)) => m.note(&e.to_string(), WARN),
                 None => m.note("Checking...", MUTED),
             }
-            if m.item(Item::new("View and control").good().enabled(on)) {
-                acts.push(Act::Open(c.clone()));
+            if m.item(Item::new("View and control").good().enabled(way.is_some())) {
+                acts.extend(way.clone().map(Act::Open));
             }
-            if matches!(l.state, Some(Err(Error::NotTrusted))) && m.item("Ask it to trust this phone") {
-                acts.push(Act::Pair(c.address.clone()));
+            if let (Some((friend, _)), Some(p)) = (shared, &through) {
+                if on && m.item(&*format!("Connect through {friend}")) {
+                    acts.push(Act::Open(p.clone()));
+                }
+            }
+            if changed && m.item(Item::new("Trust new identity").warn()) {
+                let q = Question::new(
+                    format!("Trust the new identity of {}?", c.title()),
+                    "Its identity isn't the one it had before. That's expected if it was reinstalled or its keys were reset. If not, something may be posing as it.",
+                );
+                acts.push(Act::Ask(q, Sure::TrustNew(c.clone())));
             }
             m.separator();
             let about = About { name: c.title(), known: true, can_wake: !c.wake.is_empty(), this: "this phone", phone: c.phone };
@@ -208,9 +297,14 @@ impl App {
             if m.item("Copy address") {
                 m.ctx().copy_text(c.address.clone());
             }
+            let trusted = matches!(l.state, Some(Ok(_)));
+            if m.item(Item::new(if trusted { "Trusts this phone" } else { "Ask it to trust this phone" }).enabled(!trusted).current(trusted)) {
+                acts.push(Act::Pair(c.address.clone()));
+            }
+            m.separator();
             m.submenu(Item::new("Forget").bad(), |m| {
                 let question = format!("Forget {}?", c.title());
-                let detail = "This only takes it off this phone. It still trusts this phone until you revoke that there.";
+                let detail = "It leaves this list, with its name and how you left its viewer. If it trusts this phone, it does so until you revoke that there.";
                 if m.ask(&question, detail, "Forget", Some(BAD), |_| {}) {
                     acts.push(Act::Ask(Question::new(question, detail), Sure::Forget(c.fingerprint.clone())));
                 }
@@ -220,14 +314,17 @@ impl App {
 
     fn act(&mut self, a: Act) {
         match a {
-            Act::Open(c) => {
+            Act::Open(place) => {
                 (self.system.stay_on)(true);
-                self.watch = Some(Watch::new(self.model.watch(&c), self.icon.as_ref().map(|i| i.id()), self.model.button()));
+                self.watch = Some(Watch::new(self.model.watch(place), self.icon.as_ref().map(|i| i.id()), self.model.button()));
             }
             Act::Pair(address) => self.model.pair(address),
             Act::Wake(c) => self.model.fleet.wake(&c.target(), c.wake.clone()),
             Act::Rename(fingerprint, label) => self.model.rename(&fingerprint, label),
             Act::Ask(q, sure) => self.asking = Some((q, sure)),
+            Act::AddFriend(name) => self.model.account.send(Cmd::AddFriend(name)),
+            Act::DropRequest(name) => self.model.account.send(Cmd::RemoveFriend(name)),
+            Act::Settings(page) => (self.tab, self.page) = (Tab::Settings, page),
         }
     }
 
@@ -239,6 +336,11 @@ impl App {
             Some((_, Sure::Do(to, ask))) if yes => self.model.fleet.send(&to, ask),
             Some((_, Sure::Forget(fingerprint))) if yes => self.model.forget(&fingerprint),
             Some((_, Sure::Revoke(fingerprint))) if yes => self.model.host.door.trust.revoke(&fingerprint),
+            Some((_, Sure::RemoveFriend(name))) if yes => self.model.account.send(Cmd::RemoveFriend(name)),
+            Some((_, Sure::TrustNew(c))) if yes => {
+                let at = At::Address { address: c.address.clone(), fingerprint: None };
+                self.act(Act::Open(Place { title: c.title().into(), at }));
+            }
             _ => {}
         }
     }
@@ -277,6 +379,25 @@ impl App {
     }
 
     fn settings(&mut self, ui: &mut Ui) {
+        let pages = [(Page::Sharing, "Sharing"), (Page::App, "This app"), (Page::Account, "Account")];
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let w = (ui.available_width() - 8.0) / 3.0;
+            for (page, name) in pages {
+                if t::touch_button(ui, name, w, self.page == page, None).clicked() {
+                    self.page = page;
+                }
+            }
+        });
+        ui.add_space(4.0);
+        match self.page {
+            Page::Sharing => self.share.settings(ui, &self.model.host),
+            Page::App => self.this_app(ui),
+            Page::Account => self.account(ui),
+        }
+    }
+
+    fn this_app(&mut self, ui: &mut Ui) {
         let mut name = self.model.get().device_name.clone();
         card(ui, "This phone", |ui| {
             note(ui, "Name", MUTED);
@@ -285,8 +406,6 @@ impl App {
             }
             note(ui, "What others call it.", MUTED);
         });
-        ui.add_space(4.0);
-        self.share.settings(ui, &self.model.host);
         ui.add_space(4.0);
         card(ui, "Viewing a computer or phone", |ui| {
             let mut on = !self.model.get().no_remember;
@@ -352,7 +471,9 @@ impl eframe::App for App {
         let [left, top, right, bottom] = covered.map(|pt| (pt.ceil() + 6.0) as i8);
         let margin = egui::Margin { left, right, top, bottom };
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BACK).inner_margin(margin)).show(ui, |ui| {
-            t::tab_bar(ui, &mut self.tab, &[(Tab::Computers, "Computers"), (Tab::Settings, "Settings")], |ui| {
+            let asked = self.model.account.state().friends.incoming.len();
+            let computers = if asked > 0 { format!("Computers ({asked})") } else { "Computers".into() };
+            t::tab_bar(ui, &mut self.tab, &[(Tab::Computers, computers.as_str()), (Tab::Settings, "Settings")], |ui| {
                 // Holds the strip's full height, so the page starts below it.
                 ui.allocate_space(egui::vec2(1.0, ui.available_height()))
             });

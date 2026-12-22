@@ -10,6 +10,7 @@ members = [
     "crates/om-remote",
     "crates/om-ui",
     "crates/om-host",
+    "crates/om-friends",
     "apps/odins-mirror",
     "apps/om-identity",
     "apps/odins-mirror-android",
@@ -30,6 +31,7 @@ om-sign = { path = "crates/om-sign" }
 om-remote = { path = "crates/om-remote" }
 om-ui = { path = "crates/om-ui" }
 om-host = { path = "crates/om-host" }
+om-friends = { path = "crates/om-friends" }
 
 anyhow = "1"
 thiserror = "2"

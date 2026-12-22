@@ -1,0 +1,28 @@
+[package]
+name = "om-friends"
+description = "Accounts, friends and reaching each other's devices through the identity server, for both apps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+om-proto.workspace = true
+om-net.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+tracing.workspace = true
+igd-next = { version = "0.18", default-features = false, features = ["aio_tokio"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1.0.12"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_System_Com",
+    "Win32_System_Variant",
+] }

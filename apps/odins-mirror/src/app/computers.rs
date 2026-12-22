@@ -9,8 +9,8 @@ use om_remote::fleet::{describe, Ask, Live, Target as Remote};
 use om_remote::Error;
 
 use super::{how_long, App, Pending, SettingsPage, SharingKey, Tab};
-use crate::account::Cmd as AccountCmd;
-use crate::host::upnp::UpnpStatus;
+use om_friends::account::Cmd as AccountCmd;
+use om_friends::upnp::UpnpStatus;
 use crate::host::{Allowed, HostConfig, Sharing};
 use crate::launcher::{self, RecentHost, SessionStatus, Target, Via, ViewerSession};
 use crate::ui_theme::menu::{self, Item, Menu};
@@ -434,9 +434,7 @@ impl App {
             let Some(r) = saved else {
                 if matches!(whom, Whom::Friend(..)) {
                     m.separator();
-                    m.submenu(Item::new("Power").enabled(false), |_| {});
-                    m.submenu(Item::new("Displays").enabled(false), |_| {});
-                    m.note("For now these need its address: add it to your computers.", MUTED);
+                    t::computer::not_through_a_friend(m, false);
                 }
                 return;
             };
@@ -637,11 +635,7 @@ fn only_an_address(s: &str) -> bool {
 /// Whether a saved computer is in a friend's group instead of this one's.
 fn shared_by(r: &RecentHost, list: &FriendList) -> Option<Whom> {
     let via = r.via.as_ref()?;
-    let f = list.friends.iter().find(|f| f.online && f.username == via.friend)?;
-    // Two with the same name can't be told apart: then they keep their own rows.
-    let mut same = f.machines.iter().filter(|m| m.name == via.name);
-    let m = same.next().filter(|_| same.next().is_none())?;
-    Some(Whom::Friend(f.username.clone(), m.clone()))
+    Some(Whom::Friend(via.friend.clone(), via.find(list)?))
 }
 
 /// Requests both ways. Accept and Decline stay in sight.

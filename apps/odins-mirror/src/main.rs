@@ -3,7 +3,6 @@
 // the CLI still prints (see `attach_console`).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-mod account;
 mod app;
 mod approval_popup;
 mod automation;
@@ -469,14 +468,14 @@ fn account_command(cmd: AccountCmd) -> anyhow::Result<()> {
     let request = match cmd {
         AccountCmd::Register { server, username } => {
             let pw = read_account_password()?;
-            let acc = rt.block_on(account::sign_in(&server, &username, &pw, true))?;
+            let acc = rt.block_on(om_friends::account::sign_in(&server, &username, &pw, true))?;
             println!("Created '{}' on {} and signed in.", acc.username, acc.server);
             client.account = Some(acc);
             return client.save(&path);
         }
         AccountCmd::Login { server, username } => {
             let pw = read_account_password()?;
-            let acc = rt.block_on(account::sign_in(&server, &username, &pw, false))?;
+            let acc = rt.block_on(om_friends::account::sign_in(&server, &username, &pw, false))?;
             println!("Signed in as '{}' on {}.", acc.username, acc.server);
             client.account = Some(acc);
             return client.save(&path);
@@ -489,7 +488,7 @@ fn account_command(cmd: AccountCmd) -> anyhow::Result<()> {
     let acc = client.account.clone().context("not signed in: run `odins-mirror account login <server> <username>` first")?;
     let logout = request == Some(IdRequest::Logout);
     let result: anyhow::Result<()> = rt.block_on(async {
-        let mut link = account::IdLink::open(&acc.server).await?;
+        let mut link = om_friends::account::IdLink::open(&acc.server).await?;
         if let Err(reason) = link.sign_in(IdRequest::Resume { token: acc.token.clone() }).await? {
             anyhow::bail!("{reason}");
         }

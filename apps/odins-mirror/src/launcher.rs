@@ -28,7 +28,7 @@ pub struct ClientConfig {
     /// Most recent first.
     pub recent: Vec<RecentHost>,
     /// Identity server sign-in, if any (optional: direct connections don't need it).
-    pub account: Option<crate::account::SavedAccount>,
+    pub account: Option<om_friends::account::SavedAccount>,
     /// Viewers show frames the moment they arrive (lowest latency, may tear).
     pub allow_tearing: bool,
     /// Keep the Windows key, Alt+Tab... on this PC (normally they go to the host).
@@ -77,14 +77,7 @@ pub struct RecentHost {
     pub via: Option<Via>,
 }
 
-/// A friend's computer by name: the identity server's number for it changes
-/// every time it reconnects.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-#[serde(default)]
-pub struct Via {
-    pub friend: String,
-    pub name: String,
-}
+pub use om_friends::Via;
 
 impl RecentHost {
     pub fn title(&self) -> &str {
@@ -150,24 +143,7 @@ impl ClientConfig {
 
 /// "pc.local" -> "pc.local:47800"; leaves an explicit port (or IPv6 [..]:port) alone.
 pub fn with_default_port(address: &str) -> String {
-    with_port(address, DEFAULT_PORT)
-}
-
-/// Add `port` unless `address` already has one.
-pub fn with_port(address: &str, port: u16) -> String {
-    let a = address.trim();
-    let has_port = match a.rfind(':') {
-        Some(i) if a.starts_with('[') => a[..i].ends_with(']'),
-        Some(i) => a[..i].find(':').is_none() && a[i + 1..].parse::<u16>().is_ok(),
-        None => false,
-    };
-    if has_port || a.is_empty() {
-        a.to_string()
-    } else if a.contains(':') && !a.starts_with('[') {
-        format!("[{a}]:{port}") // bare IPv6
-    } else {
-        format!("{a}:{port}")
-    }
+    om_friends::with_port(address, DEFAULT_PORT)
 }
 
 // ---------------------------------------------------------------- sessions
@@ -194,7 +170,7 @@ pub enum Target {
     /// An address; the person at the host decides whether to let us in.
     Direct { address: String, pin: Option<String> },
     /// A friend's machine, found through the identity server.
-    Friend { account: crate::account::SavedAccount, friend: String, machine: u64, machine_name: String },
+    Friend { account: om_friends::account::SavedAccount, friend: String, machine: u64, machine_name: String },
 }
 
 pub struct ViewerSession {

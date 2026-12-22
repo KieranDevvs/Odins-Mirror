@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use om_audio::playback::PlayerControls;
@@ -11,11 +11,12 @@ use om_net::Identity;
 use om_proto::{ClientMsg, CursorShape, HostKind, InputEvent, MonitorDesc, PhoneButton};
 use om_remote::media::Frame;
 use om_remote::remember::Memory;
-use om_remote::view::{self, Controls, Event};
+use om_remote::fleet::Target;
+use om_remote::view::{self, Controls, Event, To};
 use om_remote::Error;
 
 use crate::decode::{Decoder, Format, Route};
-use crate::model::Computer;
+use crate::model::{At, Place};
 use crate::picture::Slot;
 use crate::typing::Typing;
 
@@ -53,6 +54,8 @@ pub struct Pointer {
 #[derive(Default)]
 pub struct State {
     pub phase: Phase,
+    /// Who it is, once it has let us in.
+    pub fingerprint: Option<String>,
     pub monitors: Vec<MonitorDesc>,
     /// The monitor being shown and the video's size.
     pub stream: Option<(u32, u32, u32)>,
@@ -72,9 +75,9 @@ pub struct State {
 }
 
 pub struct Viewer {
-    pub computer: Computer,
-    /// How this computer was left last time.
-    pub memory: Memory,
+    place: Place,
+    /// How this computer was left last time (once it's known which it is).
+    memory: Arc<Mutex<Memory>>,
     state: Arc<Mutex<State>>,
     controls: Controls,
     pub slot: Arc<Slot>,
@@ -91,7 +94,17 @@ enum Job {
 }
 
 impl Viewer {
-    pub fn open(rt: &tokio::runtime::Runtime, id: Arc<Identity>, computer: Computer, name: String, memory: Memory, ctx: egui::Context) -> Self {
+    /// `learn` is told who it is (its name and fingerprint) and returns how it
+    /// was left.
+    pub fn open(
+        rt: &tokio::runtime::Runtime,
+        id: Arc<Identity>,
+        place: Place,
+        to: To,
+        name: String,
+        learn: impl Fn(&str, &str) -> Memory + Send + Sync + 'static,
+        ctx: egui::Context,
+    ) -> Self {
         let (controls, outbox) = Controls::new();
         let state: Arc<Mutex<State>> = Arc::default();
         let slot: Arc<Slot> = Arc::default();
@@ -100,12 +113,14 @@ impl Viewer {
 
         let queued = Arc::new(AtomicUsize::new(0));
         let jobs = decoder_thread(controls.clone(), state.clone(), slot.clone(), queued.clone(), ctx.clone());
-        let sound = om_audio::playback::spawn(audio.clone(), memory.get().volume(), memory.get().muted).ok();
-        // The screen that was on last time, once the first one shows up.
-        let screen = Mutex::new(memory.get().screen);
+        let memory: Arc<Mutex<Memory>> = Arc::default();
+        // Once it's connected: the player, and the screen that was on last time.
+        let sound: OnceLock<mpsc::Sender<Vec<u8>>> = OnceLock::new();
+        let screen = Mutex::new(None);
         let received = Arc::new(AtomicUsize::new(0));
         let on = {
             let (state, ctx, received, controls) = (state.clone(), ctx.clone(), received.clone(), controls.clone());
+            let (memory, audio) = (memory.clone(), audio.clone());
             move |e: Event| {
                 // The busy ones first, without waiting on the screen's lock.
                 let e = match e {
@@ -116,13 +131,21 @@ impl Viewer {
                         return;
                     }
                     Event::Sound(d) => {
-                        if let Some(tx) = &sound {
+                        if let Some(tx) = sound.get() {
                             let _ = tx.send(d.to_vec());
                         }
                         return;
                     }
                     e => e,
                 };
+                if let Event::Connected { host_name, fingerprint, .. } = &e {
+                    let m = learn(host_name, fingerprint);
+                    *screen.lock().unwrap() = m.get().screen;
+                    if let Ok(tx) = om_audio::playback::spawn(audio.clone(), m.get().volume(), m.get().muted) {
+                        let _ = sound.set(tx);
+                    }
+                    *memory.lock().unwrap() = m;
+                }
                 let mut s = state.lock().unwrap();
                 match e {
                     Event::Frame(_) | Event::Sound(_) => {}
@@ -136,7 +159,8 @@ impl Viewer {
                         let _ = jobs.send(Job::Stream(stream_id, Format { codec, color, width, height }));
                     }
                     Event::Waiting(code) => s.phase = Phase::Waiting(code),
-                    Event::Connected { host_name, kind } => {
+                    Event::Connected { host_name, kind, fingerprint } => {
+                        s.fingerprint = Some(fingerprint);
                         s.phone = kind == HostKind::Phone;
                         tracing::info!("watching {host_name}");
                         s.phase = Phase::On;
@@ -161,7 +185,7 @@ impl Viewer {
             }
         };
         let task = {
-            let (computer, state, drawn) = (computer.clone(), state.clone(), drawn.clone());
+            let (state, drawn) = (state.clone(), drawn.clone());
             rt.spawn(async move {
                 let away = async {
                     while drawn.lock().unwrap().elapsed() < AWAY {
@@ -169,7 +193,7 @@ impl Viewer {
                     }
                 };
                 let phase = tokio::select! {
-                    e = view::run(&id, &computer.address, &computer.fingerprint, &name, outbox, on) => Phase::Ended(e),
+                    e = view::run(&id, &to, &name, outbox, on) => Phase::Ended(e),
                     _ = away => Phase::Away,
                 };
                 tracing::info!("stopped watching: {phase:?}");
@@ -177,11 +201,39 @@ impl Viewer {
                 ctx.request_repaint();
             })
         };
-        Self { computer, memory, state, controls, slot, received, audio, drawn, task, rt: rt.handle().clone() }
+        Self { place, memory, state, controls, slot, received, audio, drawn, task, rt: rt.handle().clone() }
     }
 
     pub fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap()
+    }
+
+    /// Where it is, to open it again.
+    pub fn place(&self) -> Place {
+        let mut p = self.place.clone();
+        if let At::Address { fingerprint, .. } = &mut p.at {
+            // Whoever it was has to be there again.
+            *fingerprint = fingerprint.take().or_else(|| self.state().fingerprint.clone());
+        }
+        p
+    }
+
+    pub fn title(&self) -> &str {
+        &self.place.title
+    }
+
+    /// For what can be done to it (nothing, if it was reached through a
+    /// friend's account).
+    pub fn target(&self) -> Option<Target> {
+        match self.place().at {
+            At::Address { address, fingerprint } => Some(Target { address, fingerprint: fingerprint? }),
+            At::Friend { .. } => None,
+        }
+    }
+
+    /// How this computer was left last time.
+    pub fn memory(&self) -> MutexGuard<'_, Memory> {
+        self.memory.lock().unwrap()
     }
 
     /// The screen is being drawn: keep the video coming.

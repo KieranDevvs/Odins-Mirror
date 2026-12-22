@@ -23,13 +23,13 @@ om-audio.workspace = true
 om-sign.workspace = true
 om-ui.workspace = true
 om-host.workspace = true
+om-friends.workspace = true
 serde.workspace = true
 postcard.workspace = true
 ureq = { version = "2", default-features = false, features = ["tls"] }
 serde_json = "1"
 semver = "1"
 toml = "1"
-igd-next = { version = "0.18", default-features = false, features = ["aio_tokio"] }
 image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
 egui = "0.37"
 egui-wgpu = "0.37"
@@ -45,11 +45,6 @@ sha2 = "0.10"
 winit = "0.30"
 wgpu = "30"
 pollster = "1"
-tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
-futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
-webpki-roots = "1.0.12"
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
@@ -60,7 +55,6 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
-    "Win32_NetworkManagement_WindowsFirewall",
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",

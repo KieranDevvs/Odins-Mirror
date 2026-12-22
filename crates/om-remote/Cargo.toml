@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 om-proto.workspace = true
 om-net.workspace = true
+om-friends.workspace = true
 serde.workspace = true
 tokio.workspace = true
 toml = "1"

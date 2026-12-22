@@ -4,7 +4,8 @@
 //!
 //! Android has its user agree to sharing the screen every time, so sharing is
 //! switched on by hand and lasts until it's switched off, the app is closed or
-//! Android ends it (it may when the phone locks).
+//! Android ends it (it may when the phone locks). While it's on and its user is
+//! signed in, their friends see the phone and can ask to connect.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,9 @@ use om_host::door::{Commands, Door, Seat, Visitor};
 use om_host::feed::{spawn_video_forwarder, Packet, RateLimits};
 use om_host::input::{input_loop, Allowed, Arrival, InputCmd};
 use om_host::trust::TrustStore;
+use om_friends::account::SavedAccount;
+use om_friends::presence::{self, PresenceStatus, Tickets};
+use om_friends::upnp::{PortForward, UpnpStatus};
 use om_input::{ArbiterConfig, HostActivity, Rect, ScreenMap};
 use om_net::quinn::{Connection, Endpoint};
 use om_net::Identity;
@@ -44,12 +48,14 @@ pub struct Config {
     pub filter: AudioFilter,
     /// Text viewers copy goes on this phone's clipboard.
     pub clipboard: bool,
+    /// Ask the router to forward the port while sharing.
+    pub upnp: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
         let filter = AudioFilter { mode: FilterMode::Exclude, apps: vec!["com.discord".into()] };
-        Self { port: om_remote::DEFAULT_PORT, fps: 60, bitrate_kbps: 10_000, sound: true, filter, clipboard: true }
+        Self { port: om_remote::DEFAULT_PORT, fps: 60, bitrate_kbps: 10_000, sound: true, filter, clipboard: true, upnp: true }
     }
 }
 
@@ -96,12 +102,22 @@ impl Stream {
 struct Server {
     endpoint: Endpoint,
     task: tokio::task::JoinHandle<()>,
+    presence: tokio::task::JoinHandle<()>,
+    forward: Option<PortForward>,
 }
 
 pub struct Host {
     pub door: Arc<Door>,
     /// Someone is using the phone itself, so viewers' touches wait.
     pub locked: watch::Receiver<bool>,
+    /// Proves to viewers that they reached this phone.
+    pub fingerprint: String,
+    /// The router's part in letting others in.
+    pub upnp: Arc<Mutex<UpnpStatus>>,
+    /// Whether friends see it.
+    pub presence: Arc<Mutex<PresenceStatus>>,
+    login: watch::Receiver<Option<SavedAccount>>,
+    tickets: Arc<Tickets>,
     config: watch::Sender<Config>,
     path: PathBuf,
     sharing: watch::Sender<Sharing>,
@@ -125,7 +141,7 @@ pub struct Host {
 }
 
 impl Host {
-    pub fn new(dir: &Path, name: String, rt: tokio::runtime::Handle, changed: impl Fn() + Send + Sync + 'static) -> Result<Arc<Self>> {
+    pub fn new(dir: &Path, name: String, rt: tokio::runtime::Handle, login: watch::Receiver<Option<SavedAccount>>, changed: impl Fn() + Send + Sync + 'static) -> Result<Arc<Self>> {
         let identity = Identity::load_or_generate(dir, Identity::HOST).context("this phone's key for sharing")?;
         let path = dir.join("sharing.toml");
         let config = Config::load(&path);
@@ -140,6 +156,11 @@ impl Host {
         let host = Arc::new(Self {
             door: Arc::new(Door::new(name, TrustStore::load(&dir.join("trusted.toml")))),
             locked,
+            fingerprint: identity.fingerprint(),
+            upnp: Arc::new(Mutex::new(UpnpStatus::Off)),
+            presence: Arc::default(),
+            login,
+            tickets: Arc::default(),
             rate: Arc::new(RateLimits::new(config.bitrate_kbps)),
             config: watch::channel(config).0,
             path,
@@ -314,7 +335,7 @@ impl Host {
         self.close();
         let _rt = self.rt.enter();
         let bind = SocketAddr::from(([0, 0, 0, 0], port));
-        let (endpoint, _) = om_net::server_endpoint(bind, &self.identity).with_context(|| format!("listen on port {port}"))?;
+        let (endpoint, nat) = om_net::server_endpoint(bind, &self.identity).with_context(|| format!("listen on port {port}"))?;
         let port = endpoint.local_addr()?.port();
         let (accept, host) = (endpoint.clone(), self.clone());
         let task = self.rt.spawn(async move {
@@ -337,7 +358,17 @@ impl Host {
             }
         });
         tracing::info!("sharing on port {port}");
-        *self.server.lock().unwrap() = Some(Server { endpoint, task });
+        let door = self.door.clone();
+        let device = presence::Device {
+            name: Box::new(move || door.host_name.lock().unwrap().clone()),
+            fingerprint: self.fingerprint.clone(),
+            lan: Box::new(om_host::local_ip),
+            tickets: self.tickets.clone(),
+        };
+        let presence = presence::spawn(&self.rt, nat, port, device, self.login.clone(), self.upnp.clone(), self.presence.clone());
+        let lan = om_host::local_ip().filter(|_| self.config().upnp);
+        let forward = lan.map(|ip| PortForward::start(&self.rt, SocketAddr::new(ip, port), self.upnp.clone()));
+        *self.server.lock().unwrap() = Some(Server { endpoint, task, presence, forward });
         Ok(port)
     }
 
@@ -345,6 +376,12 @@ impl Host {
         if let Some(s) = self.server.lock().unwrap().take() {
             s.endpoint.close(0u32.into(), b"host stopped sharing");
             s.task.abort();
+            s.presence.abort();
+            if let Some(f) = s.forward {
+                f.stop(&self.rt);
+            }
+            *self.upnp.lock().unwrap() = UpnpStatus::Off;
+            *self.presence.lock().unwrap() = PresenceStatus::Off;
             tracing::info!("sharing stopped");
         }
         self.stream.send_replace(None);
@@ -404,11 +441,21 @@ impl Host {
     /// One connection, from the handshake to the end.
     async fn viewer(self: Arc<Self>, conn: Connection) -> Result<()> {
         let Some(mut v) = self.door.meet(&conn, Arc::new(Orders(self.clone()))).await? else { return Ok(()) };
-        if v.auth != Auth::Direct {
-            om_host::door::refuse(&conn, &mut v.send, "this phone can only be reached by its address").await?;
-            bail!("came with a friend's ticket");
-        }
-        self.door.admit(&conn, &mut v, None).await?;
+        let friend = match &v.auth {
+            Auth::Direct => None,
+            // It proves who they are: the identity server vouches for them.
+            Auth::Ticket(ticket) => match self.tickets.take(ticket).await {
+                Some(friend) => {
+                    v.name = format!("{friend} ({})", v.name);
+                    Some(friend)
+                }
+                None => {
+                    om_host::door::refuse(&conn, &mut v.send, "the introduction expired; try connecting again").await?;
+                    bail!("came with a friend's ticket that's no good");
+                }
+            },
+        };
+        self.door.admit(&conn, &mut v, friend).await?;
         let Visitor { mut send, mut recv, name, guard: _guard, .. } = v;
         tracing::info!("'{name}' connected from {}", conn.remote_address());
 

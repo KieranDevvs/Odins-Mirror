@@ -22,7 +22,7 @@ use egui::RichText;
 use om_audio::FilterMode;
 use tokio::sync::watch;
 
-use crate::account::{Account, Cmd as AccountCmd, Phase};
+use om_friends::account::{Account, Cmd as AccountCmd, Phase};
 use crate::host::config::NetworkConfig;
 use crate::host::{HostConfig, HostService, Overrides, Sharing};
 use crate::launcher::{ClientConfig, SessionStatus, Target, ViewerSession};
@@ -1171,7 +1171,7 @@ impl App {
         });
     }
 
-    fn sign_in_card(&mut self, ui: &mut egui::Ui, st: &crate::account::AccountState) {
+    fn sign_in_card(&mut self, ui: &mut egui::Ui, st: &om_friends::account::AccountState) {
         let busy = st.phase == Phase::SigningIn;
         let mut action = None;
         card(ui, "Sign in", |ui| {

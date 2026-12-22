@@ -286,11 +286,7 @@ fn items(m: &mut Menu, v: &View, local: &mut Local, actions: &mut Vec<Action>) {
                 None => {}
             }
         }
-        None => {
-            m.submenu(Item::new("Power").enabled(false), |_| {});
-            m.submenu(Item::new("Displays").enabled(false), |_| {});
-            m.note("For now these need its address: add it to your computers.", MUTED);
-        }
+        None => t::computer::not_through_a_friend(m, v.phone),
     }
     if v.ctrl_alt_del && m.item("Send Ctrl+Alt+Del (Ctrl+Alt+End)") {
         actions.push(Action::CtrlAltDel);

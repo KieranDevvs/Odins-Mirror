@@ -4,8 +4,8 @@
 //! The server is reached over a WebSocket (`wss://<server>/v1`), so it can sit
 //! behind an HTTPS proxy such as Cloudflare. [`Account`] keeps one connection
 //! open while signed in, for the friend list and presence, and reconnects by
-//! itself. Hosting and viewing open their own (see `host::presence` and the
-//! viewer); each finds its own public UDP address with STUN (`om_net::nat`).
+//! itself. Hosting and viewing open their own (see `presence` and `route`);
+//! each finds its own public UDP address with STUN (`om_net::nat`).
 
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -282,7 +282,7 @@ fn parse_server(server: &str) -> Result<(bool, String, u16, String)> {
         bail!("no server address");
     }
     let default_port = if tls { 443 } else { DEFAULT_ID_PORT };
-    let with_port = crate::launcher::with_port(authority, default_port);
+    let with_port = crate::with_port(authority, default_port);
     let (host, port) = with_port.rsplit_once(':').context("bad server address")?;
     let port: u16 = port.parse().context("bad port")?;
     let host = host.trim_start_matches('[').trim_end_matches(']').to_string();
@@ -381,13 +381,25 @@ impl IdLink {
     /// Close politely, so the server marks us offline at once.
     pub async fn close(mut self) {
         let _ = tokio::time::timeout(Duration::from_secs(2), self.sink.close()).await;
+    }
+}
+
+/// However it ends: the reader holds the connection open (and answers for
+/// it), so the server would go on thinking this device is there.
+impl Drop for IdLink {
+    fn drop(&mut self) {
         self.reader.abort();
     }
 }
 
+/// The server pings every 30 seconds. Silence for three of those: the way to it
+/// is gone, though nothing says so (a phone that changed networks, a computer
+/// that slept).
+const SILENCE: Duration = Duration::from_secs(90);
+
 async fn next_binary(stream: &mut SplitStream<Ws>) -> Result<Vec<u8>> {
     loop {
-        match stream.next().await {
+        match tokio::time::timeout(SILENCE, stream.next()).await.context("the server went quiet")? {
             Some(Ok(Message::Binary(b))) => return Ok(b.to_vec()),
             Some(Ok(Message::Close(_))) | None => bail!("connection closed"),
             Some(Ok(_)) => {}
@@ -399,6 +411,22 @@ async fn next_binary(stream: &mut SplitStream<Ws>) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn letting_go_of_a_link_closes_it() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut ws = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0).await.unwrap();
+            ws.next().await.unwrap().unwrap();
+            let yes = om_proto::HandshakeReply { host: om_proto::PeerVersion::ours(), accepted: true, reason: String::new() };
+            ws.send(Message::Binary(om_proto::encode_handshake_reply(&yes).into())).await.unwrap();
+            // Until the other end is gone.
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+        drop(IdLink::open(&address).await.unwrap());
+        tokio::time::timeout(Duration::from_secs(5), server).await.expect("still connected").unwrap();
+    }
 
     #[test]
     fn server_addresses() {

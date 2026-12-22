@@ -356,7 +356,7 @@ impl Watch {
         let ctx = ui.ctx().clone();
         self.viewer.drawing();
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
-        self.viewer.set_muted(self.viewer.memory.get().muted);
+        self.viewer.set_muted(self.viewer.memory().get().muted);
         let phase = self.viewer.state().phase.clone();
         if phase == Phase::Away {
             // Back from the background: pick up where it was.
@@ -477,7 +477,9 @@ impl Watch {
         if let Some((q, ask)) = &mut self.asking {
             if let Some(yes) = q.show(&ctx) {
                 if yes {
-                    model.fleet.send(&self.viewer.computer.target(), *ask);
+                    if let Some(to) = self.viewer.target() {
+                        model.fleet.send(&to, *ask);
+                    }
                 }
                 self.asking = None;
             }
@@ -516,7 +518,7 @@ impl Watch {
     }
 
     fn restart(&mut self, model: &Model) {
-        self.viewer = model.watch(&self.viewer.computer);
+        self.viewer = model.watch(self.viewer.place());
         self.held.clear();
         self.fingers = Fingers::default();
         self.moved = -SETTLE;
@@ -526,7 +528,7 @@ impl Watch {
         let mut leave = false;
         self.typing = false;
         ui.painter().rect_filled(ui.max_rect(), 0.0, BACK);
-        let name = self.viewer.computer.title().to_string();
+        let name = self.viewer.title().to_string();
         ui.scope_builder(UiBuilder::new().max_rect(room.shrink(8.0)), |ui| {
             let note = |ui: &mut Ui, text: String, color| ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
             t::card(ui, &name, |ui| match phase {
@@ -715,10 +717,12 @@ impl Watch {
             let screens: Vec<u32> = s.monitors.iter().map(|m| m.index).collect();
             (screens, s.stream.map(|x| x.0), s.sound, s.locked, s.allowed, s.ctrl_alt_del, s.phone, s.view_only)
         };
-        let computer = self.viewer.computer.clone();
+        let title = self.viewer.title().to_string();
         // For what can be done to it.
-        model.fleet.keep_checking(&computer.target());
-        let live = model.fleet.get(&computer.fingerprint);
+        let live = self.viewer.target().map(|to| {
+            model.fleet.keep_checking(&to);
+            model.fleet.get(&to.fingerprint)
+        });
 
         m.custom(0.0, |ui| {
             ui.horizontal(|ui| {
@@ -739,11 +743,11 @@ impl Watch {
                 }
             });
         });
-        match live.news() {
-            _ if live.busy => m.note("Sending...", MUTED),
-            Some(Ok(done)) => m.note(done, GOOD),
-            Some(Err(e)) => m.note(e, BAD),
-            None => {}
+        match live.as_ref().map(|l| (l.busy, l.news())) {
+            Some((true, _)) => m.note("Sending...", MUTED),
+            Some((_, Some(Ok(done)))) => m.note(done, GOOD),
+            Some((_, Some(Err(e)))) => m.note(e, BAD),
+            _ => {}
         }
         if view_only {
             m.note("Its user can let you touch and type there: under This phone in the app.", MUTED);
@@ -766,7 +770,7 @@ impl Watch {
             });
             if let Some(i) = picked.flatten() {
                 self.viewer.select_monitor(screens[i]);
-                self.viewer.memory.set(|k| k.screen = Some(screens[i]));
+                self.viewer.memory().set(|k| k.screen = Some(screens[i]));
                 (self.zoom, self.centre) = (1.0, Vec2::splat(0.5));
                 m.close();
             }
@@ -799,18 +803,22 @@ impl Watch {
             (self.zoom, self.centre) = (1.0, Vec2::splat(0.5));
         }
         if sound {
-            let mut on = !self.viewer.memory.get().muted;
+            let mut on = !self.viewer.memory().get().muted;
             m.check("Sound", &mut on);
-            self.viewer.memory.set(|k| k.muted = !on);
+            self.viewer.memory().set(|k| k.muted = !on);
         }
-        let mut on = self.viewer.memory.get().readings;
+        let mut on = self.viewer.memory().get().readings;
         m.check("Speed readings", &mut on);
-        self.viewer.memory.set(|k| k.readings = on);
-        self.viewer.memory.save();
+        self.viewer.memory().set(|k| k.readings = on);
+        self.viewer.memory().save();
         m.separator();
-        let about = About { name: computer.title(), known: true, can_wake: false, this: "this phone", phone };
-        if let Some(Picked::Do(ask)) = power_and_displays(m, &about, Some(&live), &mut self.force) {
-            self.asking = Some((t::computer::question(computer.title(), &ask), ask));
+        if live.is_some() {
+            let about = About { name: &title, known: true, can_wake: false, this: "this phone", phone };
+            if let Some(Picked::Do(ask)) = power_and_displays(m, &about, live.as_ref(), &mut self.force) {
+                self.asking = Some((t::computer::question(&title, &ask), ask));
+            }
+        } else {
+            t::computer::not_through_a_friend(m, phone);
         }
         if cad && m.item("Send Ctrl+Alt+Del") {
             self.viewer.ctrl_alt_del();
@@ -905,9 +913,9 @@ impl Watch {
         let shown = r.intersect(area);
         let part = Rect::from_min_max(((shown.min - r.min) / size).to_pos2(), ((shown.max - r.min) / size).to_pos2());
         self.screen.draw(ui, &self.viewer.slot, shown, part);
-        if self.viewer.memory.get().readings || !self.viewer.slot.showing() {
+        if self.viewer.memory().get().readings || !self.viewer.slot.showing() {
             ui.scope_builder(UiBuilder::new().max_rect(area.shrink(12.0)), |ui| {
-                let wait = if self.viewer.memory.get().readings { "" } else { "Waiting for the picture...\n" };
+                let wait = if self.viewer.memory().get().readings { "" } else { "Waiting for the picture...\n" };
                 let text = format!("{wait}{sw}x{sh}, {}", self.viewer.report());
                 ui.add(egui::Label::new(RichText::new(text).color(MUTED).background_color(BACK)).wrap().selectable(false));
             });

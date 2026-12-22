@@ -22,6 +22,7 @@ om-ui.workspace = true
 om-audio.workspace = true
 om-input.workspace = true
 om-host.workspace = true
+om-friends.workspace = true
 tracing = { workspace = true, features = ["log"] }
 anyhow.workspace = true
 serde.workspace = true

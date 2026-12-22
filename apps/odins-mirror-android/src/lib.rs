@@ -7,6 +7,7 @@
 //! in `java/`, reached through `phone`. `main.rs` opens the same app in a desktop window.
 
 mod decode;
+mod friends;
 mod hands;
 mod host;
 mod model;
