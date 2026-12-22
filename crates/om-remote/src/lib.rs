@@ -1,10 +1,11 @@
 //! A trusted device's side: pair with a host once, then send it commands
-//! (sleep, turn off…) without watching it. Used by the Android app.
+//! (sleep, turn off…) without watching it. Used by both apps.
 //!
 //! The device only ever *asks* to be trusted. The host's decision lives on
 //! the host, keyed by this device's proven certificate; nothing kept here
 //! grants anything, and the host can take it back at any time.
 
+pub mod fleet;
 pub mod media;
 pub mod pointer;
 pub mod view;
@@ -116,8 +117,9 @@ pub struct Paired {
 /// Ask a host to trust this device. `code` is called with the code to show;
 /// the person at the host compares it with theirs before saying yes, which
 /// proves to both sides that nobody sits in between. Waits for the answer.
-pub async fn pair(id: &Identity, address: &str, name: &str, code: impl FnOnce(String)) -> Result<Paired, Error> {
-    let mut l = dial(id, address, None).await?;
+/// `pin`: the host's fingerprint, if it's known already.
+pub async fn pair(id: &Identity, address: &str, pin: Option<&str>, name: &str, code: impl FnOnce(String)) -> Result<Paired, Error> {
+    let mut l = dial(id, address, pin).await?;
     let fingerprint = om_net::peer_fingerprint(&l.conn).ok_or(Error::Other("The computer has no key.".into()))?;
     om_net::write_msg(&mut l.send, &ClientMsg::Pair { name: name.into() }).await?;
     let mut code = Some(code);

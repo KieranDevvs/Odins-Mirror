@@ -15,7 +15,7 @@ async fn main() {
     let id = Identity::load_or_generate(dir.as_ref(), Identity::CLIENT).unwrap();
     println!("device {}", id.fingerprint());
     if what == "pair" {
-        println!("{:?}", pair(&id, address, arg, |c| println!("code {c}")).await);
+        println!("{:?}", pair(&id, address, None, arg, |c| println!("code {c}")).await);
         return;
     }
     let mut r = match Remote::open(&id, address, what).await {

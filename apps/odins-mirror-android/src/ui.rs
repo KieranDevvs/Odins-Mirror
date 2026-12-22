@@ -2,11 +2,12 @@
 //! (Watching a computer is in `watch`.)
 
 use egui::{Color32, RichText, Ui};
-use om_proto::{DisplayMode, HostCommand, HostStatus};
+use om_proto::{DisplayMode, HostStatus};
+use om_remote::fleet::{self, describe, Action, Live};
 use om_remote::Error;
 use om_ui::{self as t, card, pill, BACK, BAD, GOOD, MUTED, WARN};
 
-use crate::model::{Computer, Live, Model, Pairing};
+use crate::model::{Computer, Model, Pairing};
 use crate::watch::Watch;
 
 /// What the app needs from the phone it runs on.
@@ -24,10 +25,9 @@ enum Screen {
     Pair,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 enum Ask {
-    Off,
-    Restart,
+    Do(fleet::Ask),
     Forget,
 }
 
@@ -41,7 +41,6 @@ pub struct App {
     address: String,
     /// Waiting for "yes, really".
     ask: Option<Ask>,
-    force: bool,
 }
 
 pub fn style(ctx: &egui::Context) {
@@ -77,32 +76,27 @@ fn note(ui: &mut Ui, text: impl Into<String>, color: Color32) {
 }
 
 fn state_of(l: &Live) -> (&'static str, Color32) {
-    match &l.state {
-        None => ("Checking", MUTED),
-        Some(Ok(_)) => ("On", GOOD),
-        Some(Err(Error::Unreachable)) => ("No reply", MUTED),
-        Some(Err(Error::NotTrusted)) => ("Not trusted", BAD),
-        Some(Err(Error::WrongHost)) => ("Wrong computer", BAD),
-        Some(Err(Error::Other(_))) => ("Problem", WARN),
-    }
+    let color = match &l.state {
+        Some(Ok(_)) => GOOD,
+        None | Some(Err(Error::Unreachable)) => MUTED,
+        Some(Err(Error::NotTrusted | Error::WrongHost)) => BAD,
+        Some(Err(Error::Other(_))) => WARN,
+    };
+    (l.label(), color)
 }
 
 impl App {
     pub fn new(model: Model, system: System, icon: Option<egui::TextureHandle>) -> Self {
-        Self { model, system, watch: None, icon, screen: Screen::List, address: String::new(), ask: None, force: false }
+        Self { model, system, watch: None, icon, screen: Screen::List, address: String::new(), ask: None }
     }
 
     fn go(&mut self, to: Screen) {
         self.screen = to;
         self.ask = None;
-        self.force = false;
     }
 
     fn list(&mut self, ui: &mut Ui) {
-        let (computers, live) = {
-            let s = self.model.get();
-            (s.computers.clone(), s.live.clone())
-        };
+        let computers = self.model.get().computers.clone();
         let mut open = None;
         card(ui, "Computers", |ui| {
             if computers.is_empty() {
@@ -112,7 +106,7 @@ impl App {
                 if i > 0 {
                     t::separator(ui);
                 }
-                let (state, color) = state_of(&live.get(&c.fingerprint).cloned().unwrap_or_default());
+                let (state, color) = state_of(&self.model.fleet.get(&c.fingerprint));
                 ui.horizontal(|ui| {
                     if t::touch_button(ui, "Open", 64.0, false, None).clicked() {
                         open = Some(c.fingerprint.clone());
@@ -131,19 +125,14 @@ impl App {
             self.go(Screen::Pair);
         }
         if let Some(fp) = open {
-            self.model.refresh();
+            self.model.fleet.refresh();
             self.go(Screen::Computer(fp));
         }
     }
 
     fn computer(&mut self, ui: &mut Ui, fingerprint: &str) {
-        let (found, l) = {
-            let s = self.model.get();
-            (
-                s.computers.iter().find(|c| c.fingerprint == fingerprint).cloned(),
-                s.live.get(fingerprint).cloned().unwrap_or_default(),
-            )
-        };
+        let found = self.model.get().computers.iter().find(|c| c.fingerprint == fingerprint).cloned();
+        let l = self.model.fleet.get(fingerprint);
         let Some(c) = found else { return self.go(Screen::List) };
 
         let (state, color) = state_of(&l);
@@ -176,7 +165,7 @@ impl App {
                     self.watch = Some(Watch::new(self.model.watch(&c), self.icon.as_ref().map(|i| i.id()), self.model.button()));
                 }
                 ui.add_space(4.0);
-                ui.add_enabled_ui(!l.busy, |ui| self.controls(ui, &c, s));
+                ui.add_enabled_ui(!l.busy, |ui| self.controls(ui, s));
             }
             Some(Err(Error::NotTrusted)) => {
                 if wide(ui, "Ask to be trusted again", None) {
@@ -187,7 +176,7 @@ impl App {
             }
             Some(Err(Error::Unreachable)) => card(ui, "Power", |ui| {
                 if !c.wake.is_empty() && wide(ui, "Wake up", None) {
-                    self.model.wake(&c);
+                    self.model.fleet.wake(&c.target(), c.wake.clone());
                 }
                 note(ui, "Waking works on the same network, if Wake-on-LAN is on in the computer's settings.", MUTED);
             }),
@@ -203,76 +192,73 @@ impl App {
         }
     }
 
-    fn controls(&mut self, ui: &mut Ui, c: &Computer, s: &HostStatus) {
-        let send = |cmd, done| self.model.command(c, cmd, done);
-        let mut ask = None;
+    fn controls(&mut self, ui: &mut Ui, s: &HostStatus) {
+        let ask = std::cell::Cell::new(None);
+        let pick = |ui: &mut Ui, a: Action, b: Action| {
+            let look = |a: Action| {
+                let color = match a {
+                    Action::TurnOff => Some(BAD),
+                    Action::Restart => Some(WARN),
+                    _ => None,
+                };
+                (a.label(), matches!(a, Action::Display(m) if s.display == Some(m)), color)
+            };
+            let (x, y) = pair_of(ui, look(a), look(b));
+            if x || y {
+                ask.set(Some(if x { a } else { b }));
+            }
+        };
         card(ui, "Power", |ui| {
             if s.can_sleep {
-                let (sleep, lock) = pair_of(ui, ("Sleep", false, None), ("Lock", false, None));
-                if sleep {
-                    send(HostCommand::Sleep, "Going to sleep.");
-                }
-                if lock {
-                    send(HostCommand::Lock, "Locked.");
-                }
-            } else if wide(ui, "Lock", None) {
-                send(HostCommand::Lock, "Locked.");
+                pick(ui, Action::Sleep, Action::Lock);
+            } else if wide(ui, Action::Lock.label(), None) {
+                ask.set(Some(Action::Lock));
             }
-            let (off, restart) = pair_of(ui, ("Turn off", false, Some(BAD)), ("Restart", false, Some(WARN)));
-            if off {
-                ask = Some(Ask::Off);
-            }
-            if restart {
-                ask = Some(Ask::Restart);
-            }
+            pick(ui, Action::TurnOff, Action::Restart);
         });
         card(ui, "Displays", |ui| {
-            if let Some(now) = s.display {
-                let pick = |ui: &mut Ui, a: (&str, DisplayMode), b: (&str, DisplayMode)| {
-                    let (x, y) = pair_of(ui, (a.0, now == a.1, None), (b.0, now == b.1, None));
-                    for (pressed, mode) in [(x, a.1), (y, b.1)] {
-                        if pressed {
-                            send(HostCommand::Display(mode), "Displays switched.");
-                        }
-                    }
-                };
-                pick(ui, ("First only", DisplayMode::PcOnly), ("Second only", DisplayMode::SecondOnly));
-                pick(ui, ("Extend", DisplayMode::Extend), ("Duplicate", DisplayMode::Duplicate));
+            if s.display.is_some() {
+                pick(ui, Action::Display(DisplayMode::PcOnly), Action::Display(DisplayMode::SecondOnly));
+                pick(ui, Action::Display(DisplayMode::Extend), Action::Display(DisplayMode::Duplicate));
             }
-            if wide(ui, "Screens off", None) {
-                send(HostCommand::ScreensOff, "Screens off.");
+            if wide(ui, Action::ScreensOff.label(), None) {
+                ask.set(Some(Action::ScreensOff));
             }
         });
-        if ask.is_some() {
-            self.ask = ask;
+        if let Some(a) = ask.get() {
+            self.ask = Some(Ask::Do(fleet::Ask::new(a)));
         }
     }
 
-    fn confirm(&mut self, ui: &mut Ui, c: &Computer, ask: Ask) {
-        let (question, yes) = match ask {
-            Ask::Off => (format!("Turn off {}?", c.name), "Turn off"),
-            Ask::Restart => (format!("Restart {}?", c.name), "Restart"),
-            Ask::Forget => (format!("Remove {}?", c.name), "Remove"),
+    /// Nothing happens to a computer without a second tap.
+    fn confirm(&mut self, ui: &mut Ui, c: &Computer, mut ask: Ask) {
+        let (question, warning, yes) = match &ask {
+            Ask::Do(a) => (a.action.question(&c.name), a.action.warning(), a.action.label()),
+            Ask::Forget => (
+                format!("Remove {}?", c.name),
+                "This only takes it off this phone. The computer still trusts the phone until you revoke it there, in Settings > Access.",
+                "Remove",
+            ),
         };
         let mut answer = (false, false);
         card(ui, &question, |ui| {
-            if ask == Ask::Forget {
-                note(ui, "This only takes it off this phone. The computer still trusts the phone until you revoke it there, in Settings > Access.", MUTED);
-            } else {
-                note(ui, "Programs with unsaved work can hold this up. Forcing closes them and loses that work.", MUTED);
-                ui.add_space(4.0);
-                let w = ui.available_width();
-                if t::touch_button(ui, if self.force { "Force: on" } else { "Force: off" }, w, self.force, None).clicked() {
-                    self.force = !self.force;
+            note(ui, warning, MUTED);
+            ui.add_space(4.0);
+            if let Ask::Do(a) = &mut ask {
+                if a.action.can_force() {
+                    let w = ui.available_width();
+                    if t::touch_button(ui, if a.force { "Force: on" } else { "Force: off" }, w, a.force, None).clicked() {
+                        a.force = !a.force;
+                    }
                 }
             }
             answer = pair_of(ui, ("Cancel", false, None), (yes, false, Some(BAD)));
         });
+        self.ask = Some(ask);
         if answer.1 {
-            let force = self.force;
             match ask {
-                Ask::Off => self.model.command(c, HostCommand::Shutdown { force }, "Turning off."),
-                Ask::Restart => self.model.command(c, HostCommand::Restart { force }, "Restarting."),
+                Ask::Do(a) if a.ready() => self.model.fleet.send(&c.target(), a),
+                Ask::Do(_) => return,
                 Ask::Forget => {
                     self.model.forget(&c.fingerprint);
                     return self.go(Screen::List);
@@ -281,7 +267,6 @@ impl App {
         }
         if answer.0 || answer.1 {
             self.ask = None;
-            self.force = false;
         }
     }
 
@@ -349,11 +334,6 @@ fn field(ui: &mut Ui, text: &mut String, hint: &str) -> bool {
     t::text_field(ui, text, hint, w).changed()
 }
 
-fn describe(s: &HostStatus) -> String {
-    let count = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-    format!("{}, {}", count(s.monitors.len(), "display on", "displays on"), count(s.viewers as usize, "person watching", "people watching"))
-}
-
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         egui::Rgba::from(BACK).to_array()
@@ -370,7 +350,7 @@ impl eframe::App for App {
             if done {
                 self.watch = None;
                 (self.system.stay_on)(false);
-                self.model.refresh();
+                self.model.fleet.refresh();
                 ctx.request_repaint();
             }
             return;

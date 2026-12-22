@@ -90,6 +90,9 @@ their own capture, input and audio backends, but haven't been run on real machin
     <td align="center" valign="middle"><img src="docs/screenshots/phone-typing.png" width="300" alt="Typing on a computer with the phone's keyboard, under its screen"><br><sub><b>Android app</b>: typing with the phone's own keyboard</sub></td>
   </tr>
   <tr>
+    <td align="center" colspan="2"><img src="docs/screenshots/phone-confirm.png" width="300" alt="The Android app asking whether to turn off a computer"><br><sub><b>Android app</b>: every action asks first</sub></td>
+  </tr>
+  <tr>
     <td align="center" colspan="2"><img src="docs/screenshots/phone.png" width="360" alt="The Android app's controls for a computer: view and control, sleep, lock, turn off, restart, and display modes"><br><sub><b>Android app</b>: power and displays, without connecting to the screen</sub></td>
   </tr>
 </table>
@@ -378,11 +381,12 @@ signs like £ don't arrive.
 
 The rest needs no connection to the screen, so it's quick and nobody at the computer sees a viewer:
 
-- **Sleep**, **Lock**, **Turn off** and **Restart**. The last two ask first, and can force programs with unsaved
-  work to close.
+- **Sleep**, **Lock**, **Turn off** and **Restart**. The last two can force programs with unsaved work to close.
 - **Displays**: first only, second only, extend or duplicate (as Win+P does), or **Screens off**.
 - **Wake up** when it doesn't answer, by Wake-on-LAN. That works on the same network, if it's turned on in the
   computer's firmware and network adapter settings.
+
+Everything but waking asks you to confirm first, and a double tap doesn't count as a yes.
 
 Build it with `scripts/build-android.sh` ([Building](#building)) and install `dist/Odins-Mirror-Android.apk`. In
 its **Pair** tab, type the address from the computer's This PC tab, then compare the codes as

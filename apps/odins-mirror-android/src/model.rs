@@ -2,19 +2,15 @@
 //! pairing. Network work runs in the background and wakes the screen when
 //! something changes.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use om_net::Identity;
-use om_proto::{HostCommand, HostStatus};
-use om_remote::{Error, Remote};
+use om_proto::HostStatus;
+use om_remote::fleet::{Fleet, Target};
 use serde::{Deserialize, Serialize};
-
-/// How often a computer on screen is checked.
-const CHECK_EVERY: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Computer {
@@ -25,6 +21,12 @@ pub struct Computer {
     /// Network adapters to wake it with.
     #[serde(default)]
     pub wake: Vec<[u8; 6]>,
+}
+
+impl Computer {
+    pub fn target(&self) -> Target {
+        Target { address: self.address.clone(), fingerprint: self.fingerprint.clone() }
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -50,18 +52,6 @@ impl Saved {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct Live {
-    /// The last answer; None until the first.
-    pub state: Option<Result<HostStatus, Error>>,
-    checked: Option<Instant>,
-    checking: bool,
-    /// A command on its way.
-    pub busy: bool,
-    /// How the last command went.
-    pub said: Option<Result<String, String>>,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum Pairing {
     Connecting,
@@ -74,8 +64,6 @@ pub enum Pairing {
 #[derive(Default)]
 pub struct Shared {
     pub computers: Vec<Computer>,
-    /// By fingerprint.
-    pub live: HashMap<String, Live>,
     pub pairing: Option<Pairing>,
     pub device_name: String,
     pub button: Option<[f32; 2]>,
@@ -84,6 +72,8 @@ pub struct Shared {
 }
 
 pub struct Model {
+    /// How the computers are doing, and commands to them.
+    pub fleet: Fleet,
     shared: Arc<Mutex<Shared>>,
     id: Arc<Identity>,
     path: PathBuf,
@@ -111,7 +101,9 @@ impl Model {
             ..Default::default()
         };
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-        Ok(Self { shared: Arc::new(Mutex::new(shared)), id: Arc::new(id), path, rt, pairing_task: Mutex::new(None), ctx })
+        let (id, repaint) = (Arc::new(id), ctx.clone());
+        let fleet = Fleet::new(id.clone(), rt.handle().clone(), move || repaint.request_repaint());
+        Ok(Self { fleet, shared: Arc::new(Mutex::new(shared)), id, path, rt, pairing_task: Mutex::new(None), ctx })
     }
 
     pub fn get(&self) -> MutexGuard<'_, Shared> {
@@ -135,92 +127,16 @@ impl Model {
         save(&s, &self.path);
     }
 
-    /// Check every computer that hasn't been checked for a while.
+    /// Keep checking every computer, and what's learnt from them.
     pub fn keep_checking(&self) {
-        let due: Vec<Computer> = {
-            let mut s = self.get();
-            let list = s.computers.clone();
-            list.into_iter()
-                .filter(|c| {
-                    let l = s.live.entry(c.fingerprint.clone()).or_default();
-                    let due = !l.checking && !l.busy && l.checked.is_none_or(|t| t.elapsed() > CHECK_EVERY);
-                    l.checking |= due;
-                    due
-                })
-                .collect()
-        };
-        for c in due {
-            let (shared, id, path, ctx) = (self.shared.clone(), self.id.clone(), self.path.clone(), self.ctx.clone());
-            self.rt.spawn(async move {
-                let r = Remote::open(&id, &c.address, &c.fingerprint).await;
-                let r = r.map(|remote| {
-                    let status = remote.status.clone();
-                    remote.close();
-                    status
-                });
-                let mut s = shared.lock().unwrap();
-                if let Ok(status) = &r {
-                    learn(&mut s, &c.fingerprint, status, &path);
-                }
-                let l = s.live.entry(c.fingerprint).or_default();
-                l.checking = false;
-                l.checked = Some(Instant::now());
-                l.state = Some(r);
-                ctx.request_repaint();
-            });
+        let computers = self.get().computers.clone();
+        for c in &computers {
+            self.fleet.keep_checking(&c.target());
+            if let Some(Ok(status)) = self.fleet.get(&c.fingerprint).state {
+                learn(&mut self.get(), &c.fingerprint, &status, &self.path);
+            }
         }
         self.ctx.request_repaint_after(Duration::from_secs(1));
-    }
-
-    /// Check again now.
-    pub fn refresh(&self) {
-        for l in self.get().live.values_mut() {
-            l.checked = None;
-        }
-    }
-
-    pub fn command(&self, c: &Computer, cmd: HostCommand, done: &'static str) {
-        let (id, address, fp) = (self.id.clone(), c.address.clone(), c.fingerprint.clone());
-        self.act(c, done, async move {
-            let mut r = Remote::open(&id, &address, &fp).await?;
-            r.command(cmd).await?;
-            r.close();
-            Ok(())
-        });
-    }
-
-    pub fn wake(&self, c: &Computer) {
-        let addresses = c.wake.clone();
-        self.act(c, "Wake signal sent. It can take a minute.", async move { om_remote::wake(&addresses).await });
-    }
-
-    fn act(&self, c: &Computer, done: &'static str, job: impl std::future::Future<Output = Result<(), Error>> + Send + 'static) {
-        {
-            let mut s = self.get();
-            let l = s.live.entry(c.fingerprint.clone()).or_default();
-            if l.busy {
-                return;
-            }
-            l.busy = true;
-            l.said = None;
-        }
-        let (shared, fp, ctx) = (self.shared.clone(), c.fingerprint.clone(), self.ctx.clone());
-        self.rt.spawn(async move {
-            let r = job.await;
-            let mut s = shared.lock().unwrap();
-            let l = s.live.entry(fp).or_default();
-            l.busy = false;
-            // See how it's doing in a few seconds.
-            l.checked = Instant::now().checked_sub(CHECK_EVERY - Duration::from_secs(3));
-            if r == Err(Error::NotTrusted) {
-                // The state says it all.
-                l.state = Some(Err(Error::NotTrusted));
-                ctx.request_repaint();
-                return;
-            }
-            l.said = Some(r.map(|()| done.to_string()).map_err(|e| e.to_string()));
-            ctx.request_repaint();
-        });
     }
 
     pub fn pair(&self, address: String) {
@@ -230,7 +146,7 @@ impl Model {
             s.pairing = Some(Pairing::Connecting);
             (s.attempt, s.device_name.clone())
         };
-        let (shared, id, path, ctx) = (self.shared.clone(), self.id.clone(), self.path.clone(), self.ctx.clone());
+        let (shared, id, path, ctx, fleet) = (self.shared.clone(), self.id.clone(), self.path.clone(), self.ctx.clone(), self.fleet.clone());
         let task = self.rt.spawn(async move {
             let set = |p: Pairing| {
                 let mut s = shared.lock().unwrap();
@@ -239,11 +155,11 @@ impl Model {
                     ctx.request_repaint();
                 }
             };
-            match om_remote::pair(&id, &address, &name, |code| set(Pairing::Waiting(code))).await {
+            match om_remote::pair(&id, &address, None, &name, |code| set(Pairing::Waiting(code))).await {
                 Ok(p) => {
                     {
                         let mut s = shared.lock().unwrap();
-                        s.live.remove(&p.fingerprint);
+                        fleet.forget(&p.fingerprint);
                         s.computers.retain(|c| c.fingerprint != p.fingerprint);
                         s.computers.push(Computer {
                             name: p.host_name.clone(),
@@ -282,7 +198,7 @@ impl Model {
     pub fn forget(&self, fingerprint: &str) {
         let mut s = self.get();
         s.computers.retain(|c| c.fingerprint != fingerprint);
-        s.live.remove(fingerprint);
+        self.fleet.forget(fingerprint);
         save(&s, &self.path);
     }
 }
