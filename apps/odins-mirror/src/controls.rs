@@ -1,6 +1,6 @@
-//! Controls for a computer that trusts this one, without opening its screen:
-//! sleep, lock, turn off, restart, displays and waking it. They unfold under
-//! the computer's row in the Computers tab. (The Android app has the same.)
+//! Controlling computers that trust this one, without opening their screens:
+//! how they're doing (for the list), and the Power and Displays menus. Also
+//! asking a computer to trust this one. (The Android app has the same.)
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -8,12 +8,13 @@ use std::time::Duration;
 use anyhow::Result;
 use egui::{RichText, Ui};
 use om_net::Identity;
-use om_proto::{DisplayMode, HostStatus};
-use om_remote::fleet::{describe, Action, Ask, Fleet, Live, Target};
+use om_proto::DisplayMode;
+use om_remote::fleet::{Action, Ask, Fleet, Live, Target};
 use om_remote::{Error, Paired};
 
-use crate::launcher::ClientConfig;
-use crate::ui_theme::{self as t, pill, BAD, GOOD, MUTED, WARN};
+use crate::launcher::{ClientConfig, RecentHost};
+use crate::ui_theme::menu::{Item, Menu};
+use crate::ui_theme::{self as t, BAD, MUTED, WARN};
 
 /// Asking a computer to trust this one.
 enum Pairing {
@@ -30,37 +31,17 @@ pub struct Controls {
     /// This device's key, and the lines to computers. Made when first needed.
     link: Option<(Arc<Identity>, Fleet)>,
     problem: Option<String>,
-    /// The computer whose controls show, by address.
-    open: Option<String>,
-    ask: Option<Ask>,
+    /// The computer being asked to trust this one, by address.
+    asking: Option<String>,
     pairing: Arc<Mutex<Option<Pairing>>>,
     task: Option<tokio::task::JoinHandle<()>>,
+    /// Force programs to close (while the Turn off or Restart menu is open).
+    force: bool,
 }
 
 impl Controls {
     pub fn new(rt: tokio::runtime::Handle, ctx: egui::Context) -> Self {
-        Self { rt, ctx, link: None, problem: None, open: None, ask: None, pairing: Default::default(), task: None }
-    }
-
-    pub fn is_open(&self, address: &str) -> bool {
-        self.open.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(address))
-    }
-
-    pub fn toggle(&mut self, address: &str) {
-        let open = !self.is_open(address);
-        self.close();
-        if open {
-            self.open = Some(address.into());
-            if let Some((_, f)) = self.fleet() {
-                f.refresh();
-            }
-        }
-    }
-
-    pub fn close(&mut self) {
-        self.stop_pairing();
-        self.open = None;
-        self.ask = None;
+        Self { rt, ctx, link: None, problem: None, asking: None, pairing: Default::default(), task: None, force: false }
     }
 
     fn fleet(&mut self) -> Option<&(Arc<Identity>, Fleet)> {
@@ -78,11 +59,37 @@ impl Controls {
         self.link.as_ref()
     }
 
+    /// How a computer is doing. Call while it's on screen: it's checked now
+    /// and then. None if it was never reached (so there's no telling it from
+    /// another that answers).
+    pub fn live(&mut self, r: &RecentHost) -> Option<Live> {
+        let c = target(r)?;
+        let (_, fleet) = self.fleet()?;
+        fleet.keep_checking(&c);
+        Some(fleet.get(&c.fingerprint))
+    }
+
+    pub fn send(&mut self, c: &Target, ask: Ask) {
+        if let Some((_, f)) = self.fleet() {
+            f.send(c, ask);
+        }
+    }
+
+    // ------------------------------------------------------------ trust
+
+    pub fn is_asking(&self, address: &str) -> bool {
+        self.asking.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(address))
+    }
+
+    pub fn asking(&self) -> Option<&str> {
+        self.asking.as_deref()
+    }
+
     /// Ask the computer at `address` to trust this one. If it's known, only
     /// that very computer is asked.
     pub fn pair(&mut self, address: &str, client: &ClientConfig) {
-        self.close();
-        self.open = Some(address.into());
+        self.stop_pairing();
+        self.asking = Some(address.into());
         let Some((id, _)) = self.fleet() else { return };
         let id = id.clone();
         let (address, name) = (address.to_string(), client.name.clone());
@@ -101,16 +108,16 @@ impl Controls {
     }
 
     /// Stop asking. The request disappears at the computer too.
-    fn stop_pairing(&mut self) {
+    pub fn stop_pairing(&mut self) {
         if let Some(t) = self.task.take() {
             t.abort();
         }
         self.pairing = Default::default();
+        self.asking = None;
     }
 
     /// Learn from what came in; true if `client` changed.
     pub fn poll(&mut self, client: &mut ClientConfig) -> bool {
-        let Some(address) = self.open.clone() else { return false };
         let before = client.recent.clone();
         let done = {
             let mut p = self.pairing.lock().unwrap();
@@ -123,157 +130,154 @@ impl Controls {
                 _ => None,
             }
         };
-        if let Some(d) = done {
-            client.remember(&address, &d.host_name, &d.fingerprint);
+        if let (Some(d), Some(address)) = (done, &self.asking) {
+            client.remember(address, &d.host_name, &d.fingerprint);
             if let Some((_, f)) = &self.link {
                 f.forget(&d.fingerprint);
             }
+            self.stop_pairing();
         }
-        if let Some(r) = client.recent.iter_mut().find(|r| r.address.eq_ignore_ascii_case(&address)) {
-            let state = r.fingerprint.as_ref().zip(self.link.as_ref()).and_then(|(fp, (_, f))| f.get(fp).state);
-            if let Some(Ok(s)) = state {
-                // For waking it when it's asleep.
-                if !s.wake.is_empty() {
-                    r.wake = s.wake;
+        if let Some((_, f)) = &self.link {
+            for r in &mut client.recent {
+                if let Some(Ok(s)) = r.fingerprint.as_ref().and_then(|fp| f.get(fp).state) {
+                    // For waking it when it's asleep.
+                    if !s.wake.is_empty() && s.wake != r.wake {
+                        r.wake = s.wake;
+                    }
                 }
             }
         }
         client.recent != before
     }
 
-    /// The controls of the open computer.
+    /// How asking is going. The code is for people to compare: always in view.
     pub fn show(&mut self, ui: &mut Ui, client: &ClientConfig) {
-        let Some(address) = self.open.clone() else { return };
-        ui.indent("controls", |ui| self.contents(ui, client, &address));
-        ui.add_space(4.0);
-    }
-
-    fn contents(&mut self, ui: &mut Ui, client: &ClientConfig, address: &str) {
-        self.fleet();
-        if let Some(p) = &self.problem {
-            note(ui, p, BAD);
-            return;
-        }
-        let pairing = self.pairing.clone();
-        let now = pairing.lock().unwrap();
-        if let Some(p) = &*now {
-            match p {
-                Pairing::Connecting | Pairing::Done(_) => note(ui, "Connecting...", MUTED),
-                Pairing::Waiting(code) => {
+        let Some(address) = self.asking.clone() else { return };
+        ui.indent("asking", |ui| {
+            if let Some(p) = &self.problem {
+                note(ui, p, BAD);
+            }
+            let pairing = self.pairing.clone();
+            let failed = match &*pairing.lock().unwrap() {
+                None | Some(Pairing::Connecting | Pairing::Done(_)) => {
+                    note(ui, &format!("Asking {address} to trust this PC..."), MUTED);
+                    false
+                }
+                Some(Pairing::Waiting(code)) => {
                     note(ui, "On that computer, choose Always trust and check that it shows this code:", t::TEXT);
                     ui.label(RichText::new(code).size(t::LARGE).color(t::TEXT));
                     note(ui, "If it shows a different one, someone is intercepting the connection: choose Deny there.", WARN);
+                    false
                 }
-                Pairing::Failed(e) => note(ui, e, BAD),
-            }
-            let failed = matches!(p, Pairing::Failed(_));
-            drop(now);
+                Some(Pairing::Failed(e)) => {
+                    note(ui, e, BAD);
+                    true
+                }
+            };
             ui.horizontal(|ui| {
                 if failed && t::small_button(ui, "Try again").clicked() {
-                    self.pair(address, client);
+                    self.pair(&address, client);
                 } else if t::small_button(ui, if failed { "Close" } else { "Stop asking" }).clicked() {
-                    self.close();
+                    self.stop_pairing();
                 }
             });
-            return;
-        }
-        drop(now);
+        });
+        ui.add_space(4.0);
+    }
 
-        let Some(r) = client.find(address) else { return };
-        let Some((fingerprint, (_, fleet))) = r.fingerprint.clone().zip(self.link.clone()) else { return };
-        let c = Target { address: address.into(), fingerprint };
-        fleet.keep_checking(&c);
-        ui.ctx().request_repaint_after(Duration::from_secs(1));
-        let l = fleet.get(&c.fingerprint);
-        let name = if r.host_name.is_empty() { address } else { &r.host_name };
+    // ------------------------------------------------------------ menus
 
-        ui.horizontal(|ui| {
-            pill(ui, l.label(), color(&l));
-            match (&l.state, &l.said) {
-                _ if l.busy => note(ui, "Sending...", MUTED),
-                (_, Some(Ok(done))) => note(ui, done, GOOD),
-                (_, Some(Err(e))) => note(ui, e, BAD),
-                (Some(Ok(s)), _) => note(ui, &describe(s), MUTED),
-                (Some(Err(e)), _) => note(ui, &e.to_string(), MUTED),
-                (None, _) => {}
+    /// The Power and Displays menus of a computer. Returns what was picked:
+    /// ask whether that's really meant, then `send` it.
+    pub fn menus(&mut self, m: &mut Menu, r: &RecentHost, l: Option<&Live>) -> Option<(Target, Ask)> {
+        let status = l.and_then(|l| l.state.as_ref());
+        let on = status.and_then(|s| s.as_ref().ok()).filter(|_| l.is_some_and(|l| !l.busy));
+        let asleep = matches!(status, Some(Err(Error::Unreachable)));
+        let name = r.title();
+        let mut picked = None;
+        m.submenu(Item::new("Power").enabled(on.is_some() || asleep), |m| {
+            for a in [Action::Sleep, Action::Lock, Action::Restart, Action::TurnOff] {
+                let can = on.is_some_and(|s| a != Action::Sleep || s.can_sleep);
+                picked = picked.or(self.pick(m, name, a, can, false));
+            }
+            m.separator();
+            if m.item(Item::new("Wake up").enabled(asleep && !r.wake.is_empty())) {
+                if let (Some(c), Some((_, f))) = (target(r), self.fleet()) {
+                    f.wake(&c, r.wake.clone());
+                }
+            }
+            if asleep {
+                let why = if r.wake.is_empty() {
+                    "It can be woken from here once it has trusted this PC."
+                } else {
+                    "Works on the same network, if Wake-on-LAN is on in that computer's settings."
+                };
+                m.note(why, MUTED);
             }
         });
-        if self.ask.is_some() {
-            return self.confirm(ui, name, &c, &fleet);
-        }
-        match &l.state {
-            Some(Ok(s)) => {
-                ui.add_enabled_ui(!l.busy, |ui| self.buttons(ui, s));
-            }
-            Some(Err(Error::NotTrusted)) => {
-                note(ui, "It has to trust this PC first. Someone there is asked, once.", MUTED);
-                if t::small_button(ui, "Ask to be trusted").clicked() {
-                    self.pair(address, client);
+        m.submenu(Item::new("Displays").enabled(on.is_some()), |m| {
+            let now = on.and_then(|s| s.display);
+            if now.is_some() {
+                for d in [DisplayMode::PcOnly, DisplayMode::SecondOnly, DisplayMode::Extend, DisplayMode::Duplicate] {
+                    picked = picked.or(self.pick(m, name, Action::Display(d), true, now == Some(d)));
                 }
+                m.separator();
             }
-            Some(Err(Error::Unreachable)) => {
-                if !r.wake.is_empty() && ui.add_enabled_ui(!l.busy, |ui| t::small_button(ui, "Wake up")).inner.clicked() {
-                    fleet.wake(&c, r.wake.clone());
-                }
-                note(ui, "Waking works on the same network, if Wake-on-LAN is on in the computer's settings.", MUTED);
-            }
+            picked = picked.or(self.pick(m, name, Action::ScreensOff, true, false));
+        });
+        match status {
+            Some(Err(Error::NotTrusted)) => m.note("Power and displays need it to trust this PC first.", MUTED),
+            Some(Err(e @ (Error::WrongHost | Error::Other(_)))) => m.note(&e.to_string(), WARN),
+            _ if r.fingerprint.is_none() => m.note("Power and displays work once you've connected or it trusts this PC.", MUTED),
             _ => {}
         }
+        picked.and_then(|a| Some((target(r)?, a)))
     }
 
-    fn buttons(&mut self, ui: &mut Ui, s: &HostStatus) {
-        let mut row = |ui: &mut Ui, name: &str, actions: &[Action]| {
-            ui.horizontal(|ui| {
-                t::setting_label(ui, name);
-                for a in actions {
-                    let on = matches!(a, Action::Display(m) if s.display == Some(*m));
-                    if t::small_toggle(ui, on, a.label()).clicked() {
-                        self.ask = Some(Ask::new(*a));
-                    }
+    /// One action, with its question in a menu of its own.
+    fn pick(&mut self, m: &mut Menu, name: &str, a: Action, enabled: bool, current: bool) -> Option<Ask> {
+        let item = Item::new(a.label()).enabled(enabled).current(current);
+        let (item, color) = match a {
+            Action::TurnOff => (item.bad(), Some(BAD)),
+            Action::Restart => (item.warn(), Some(WARN)),
+            _ => (item, None),
+        };
+        let mut picked = None;
+        m.submenu(item, |m| {
+            if m.age() == 0.0 {
+                self.force = false;
+            }
+            let yes = if matches!(a, Action::Display(_)) { "Switch" } else { a.label() };
+            let pressed = m.ask(&a.question(name), a.warning(), yes, color, |ui| {
+                if a.can_force() {
+                    t::checkbox(ui, &mut self.force, "Force programs to close");
                 }
             });
-        };
-        let power = [Action::Sleep, Action::Lock, Action::TurnOff, Action::Restart];
-        row(ui, "Power", if s.can_sleep { &power } else { &power[1..] });
-        let displays = [
-            Action::ScreensOff,
-            Action::Display(DisplayMode::PcOnly),
-            Action::Display(DisplayMode::SecondOnly),
-            Action::Display(DisplayMode::Extend),
-            Action::Display(DisplayMode::Duplicate),
-        ];
-        row(ui, "Displays", if s.display.is_some() { &displays } else { &displays[..1] });
-    }
-
-    /// Nothing happens to a computer without a second click.
-    fn confirm(&mut self, ui: &mut Ui, name: &str, c: &Target, fleet: &Fleet) {
-        let Some(ask) = &mut self.ask else { return };
-        note(ui, &ask.action.question(name), t::TEXT);
-        note(ui, ask.action.warning(), MUTED);
-        if ask.action.can_force() {
-            t::checkbox(ui, &mut ask.force, "Force programs to close");
-        }
-        let ask = *ask;
-        ui.horizontal(|ui| {
-            if t::small_button(ui, &format!("Yes, {}", ask.action.label().to_lowercase())).clicked() && ask.ready() {
-                fleet.send(c, ask);
-                self.ask = None;
-            } else if t::small_button(ui, "Cancel").clicked() {
-                self.ask = None;
+            if pressed {
+                let mut ask = Ask::new(a);
+                ask.force = a.can_force() && self.force;
+                picked = Some(ask);
             }
         });
+        picked
     }
+}
+
+fn target(r: &RecentHost) -> Option<Target> {
+    Some(Target { address: r.address.clone(), fingerprint: r.fingerprint.clone()? })
+}
+
+/// The box over the window that has the last word.
+pub fn question(name: &str, ask: &Ask) -> t::modal::Question {
+    let detail = if ask.force { "Its programs are closed at once, and unsaved work is lost." } else { ask.action.warning() };
+    t::modal::Question::new(ask.action.question(name), detail)
+}
+
+/// While computers are on screen, their state should keep up.
+pub fn keep_fresh(ctx: &egui::Context) {
+    ctx.request_repaint_after(Duration::from_secs(1));
 }
 
 fn note(ui: &mut Ui, text: &str, color: egui::Color32) {
     ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
-}
-
-fn color(l: &Live) -> egui::Color32 {
-    match &l.state {
-        Some(Ok(_)) => GOOD,
-        None | Some(Err(Error::Unreachable)) => MUTED,
-        Some(Err(Error::NotTrusted | Error::WrongHost)) => BAD,
-        Some(Err(Error::Other(_))) => WARN,
-    }
 }

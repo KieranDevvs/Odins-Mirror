@@ -66,9 +66,40 @@ pub struct RecentHost {
     pub fingerprint: Option<String>,
     /// Its network adapters, to wake it with (known once it trusts this PC).
     pub wake: Vec<[u8; 6]>,
+    /// What you call it (empty: what it calls itself).
+    pub label: String,
+    /// The friend's shared computer that turned out to be this same one.
+    pub via: Option<Via>,
 }
 
+/// A friend's computer by name: the identity server's number for it changes
+/// every time it reconnects.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Via {
+    pub friend: String,
+    pub name: String,
+}
+
+impl RecentHost {
+    pub fn title(&self) -> &str {
+        [&self.label, &self.host_name].into_iter().find(|s| !s.trim().is_empty()).unwrap_or(&self.address)
+    }
+}
+
+/// More than anyone's list needs, few enough to check on.
+const MAX_SAVED: usize = 50;
+
 impl ClientConfig {
+    /// A friend's computer was reached and proved to have this fingerprint:
+    /// if one saved by address has the same, they're one. True if that's new.
+    pub fn same_computer(&mut self, fingerprint: &str, via: Via) -> bool {
+        let Some(r) = self.recent.iter_mut().find(|r| r.fingerprint.as_deref() == Some(fingerprint)) else { return false };
+        let new = r.via.as_ref() != Some(&via);
+        r.via = Some(via);
+        new
+    }
+
     pub fn load(path: &Path) -> Self {
         let mut c: Self = std::fs::read_to_string(path).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default();
         if c.name.trim().is_empty() {
@@ -98,7 +129,7 @@ impl ClientConfig {
             entry.fingerprint = Some(fingerprint.to_string());
         }
         self.recent.insert(0, entry);
-        self.recent.truncate(12);
+        self.recent.truncate(MAX_SAVED);
     }
 
     pub fn forget(&mut self, address: &str) {
@@ -226,6 +257,14 @@ impl ViewerSession {
         matches!(self.target, Target::Friend { .. })
     }
 
+    /// Bring its window to the front.
+    pub fn show(&self) {
+        #[cfg(windows)]
+        if let Some(c) = self.child.lock().unwrap().as_ref() {
+            crate::window_shape::bring_to_front(c.id());
+        }
+    }
+
     pub fn status(&self) -> SessionStatus {
         self.status.lock().unwrap().clone()
     }
@@ -320,6 +359,21 @@ mod tests {
         assert_eq!(parse_status("@status closed the host declined"), Some(SessionStatus::Closed("the host declined".into())));
         assert_eq!(parse_status("random log line"), None);
         assert_eq!(parse_status("@status waiting ABCD-2345"), Some(SessionStatus::Waiting("ABCD-2345".into())));
+    }
+
+    #[test]
+    fn names_and_the_same_computer_twice() {
+        let mut c = ClientConfig::default();
+        c.remember("a:1", "A", "FP1");
+        assert_eq!(c.recent[0].title(), "A");
+        c.recent[0].label = "Desk".into();
+        let via = Via { friend: "alex".into(), name: "ALEX-PC".into() };
+        assert!(!c.same_computer("FP2", via.clone()), "a different one");
+        assert!(c.same_computer("FP1", via.clone()) && !c.same_computer("FP1", via.clone()));
+        // Both survive connecting again, and being saved.
+        c.remember("a:1", "A2", "FP1");
+        let c: ClientConfig = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert_eq!((c.recent[0].title(), c.recent[0].via.as_ref()), ("Desk", Some(&via)));
     }
 
     #[test]

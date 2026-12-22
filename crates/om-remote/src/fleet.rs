@@ -13,6 +13,8 @@ use crate::{Error, Remote};
 
 /// How often a computer on screen is checked.
 const CHECK_EVERY: Duration = Duration::from_secs(15);
+/// How long it's worth saying how a command went.
+const NEWS: Duration = Duration::from_secs(20);
 /// A question can't be answered faster than this, so the second half of a
 /// double tap isn't a yes.
 const THINK: Duration = Duration::from_millis(500);
@@ -129,9 +131,15 @@ pub struct Live {
     pub busy: bool,
     /// How the last command went.
     pub said: Option<Result<String, String>>,
+    said_at: Option<Instant>,
 }
 
 impl Live {
+    /// How the last command went, while that's news.
+    pub fn news(&self) -> Option<&Result<String, String>> {
+        self.said.as_ref().filter(|_| self.said_at.is_some_and(|t| t.elapsed() < NEWS))
+    }
+
     /// Its state in a word or two.
     pub fn label(&self) -> &'static str {
         match &self.state {
@@ -255,6 +263,7 @@ impl Fleet {
                     // The state says it all.
                     l.state = Some(Err(Error::NotTrusted));
                 } else {
+                    l.said_at = Some(Instant::now());
                     l.said = Some(r.map(|()| done.to_string()).map_err(|e| e.to_string()));
                 }
             });

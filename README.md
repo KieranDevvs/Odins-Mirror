@@ -43,11 +43,13 @@
   connecting to its screen. The desktop app can do the same to computers that trust it.
 - **Per-app audio.** Choose which apps are streamed, so voice chat stays private and callers don't hear
   themselves.
-- **Friends without IP addresses** (optional). Sign in to an identity server, add friends, connect with a click;
+- **Friends without IP addresses** (optional). Sign in to an identity server, add friends, and open their computers;
   computers find each other through UDP hole punching and video never passes through the server.
 - **Full control when you allow it.** System shortcuts, admin windows, UAC prompts, the lock screen and
   Ctrl+Alt+Del, each of which the host can turn off. Each viewer's keyboard and mouse can be switched off on
-  their own, at any time, from the This PC tab.
+  their own, at any time, from the viewer's menu.
+- **One list of computers.** Yours, your friends' and this one, each with everything it can do in its right-click
+  menu. Anything dangerous or permanent asks "Are you sure?" first.
 - **Know when you're being watched** (optional). A coloured border around each screen someone is watching,
   that viewers don't see.
 - **Runs in the tray.** Close the window and the computer stays shared; right-click the tray icon to quit.
@@ -62,12 +64,12 @@ their own capture, input and audio backends, but haven't been run on real machin
 
 <table>
   <tr>
-    <td align="center" width="50%"><img src="docs/screenshots/computers.png" alt="Computers tab: connect by address, friends' computers and recent computers"><br><sub><b>Computers</b>: connect by address, to a friend's computer or a recent one</sub></td>
-    <td align="center" width="50%"><img src="docs/screenshots/thispc.png" alt="This PC tab: sharing status, addresses and who's watching"><br><sub><b>This PC</b>: addresses to share, and who's watching, with their keyboard and mouse</sub></td>
+    <td align="center" width="50%"><img src="docs/screenshots/computers.png" alt="The Computers tab: this PC, computers added by address, and a friend's computer, each with its state"><br><sub><b>Computers</b>: this PC, your computers and your friends', in one list</sub></td>
+    <td align="center" width="50%"><img src="docs/screenshots/thispc.png" alt="This PC with someone watching, and their menu: keyboard, mouse and disconnect"><br><sub><b>Who's watching</b>: turn off their keyboard or mouse, or disconnect them</sub></td>
   </tr>
   <tr>
-    <td align="center"><img src="docs/screenshots/stream.png" alt="Stream settings: frame rate, bitrate, codec and encoder"><br><sub><b>Settings › Stream</b>: changes apply while people watch</sub></td>
-    <td align="center"><img src="docs/screenshots/audio.png" alt="Audio settings: each app streamed or private"><br><sub><b>Settings › Audio</b>: each app streamed or kept private</sub></td>
+    <td align="center"><img src="docs/screenshots/stream.png" alt="Stream settings: frame rate, bitrate, codec and encoder"><br><sub><b>Settings › Sharing</b>: changes apply while people watch</sub></td>
+    <td align="center"><img src="docs/screenshots/audio.png" alt="Audio settings: a tick for each app that's streamed"><br><sub><b>Audio</b>: choose which apps are streamed</sub></td>
   </tr>
   <tr>
     <td align="center"><img src="docs/screenshots/access.png" alt="Access settings, trusted devices, the system helper and the clipboard"><br><sub><b>Settings › Access</b>: what viewers can reach, trusted devices, and the shared clipboard</sub></td>
@@ -75,10 +77,10 @@ their own capture, input and audio backends, but haven't been run on real machin
   </tr>
   <tr>
     <td align="center" valign="middle"><img src="docs/screenshots/request.png" alt="A connection request notification with Allow and Deny"><br><sub><b>Connection request</b>: appears in the corner of the screen, above games</sub></td>
-    <td align="center" valign="middle"><img src="docs/screenshots/tray.png" alt="The setting that keeps the app running in the notification area"><br><sub><b>Settings › About</b>: keep sharing from the tray when the window is closed</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/tray.png" alt="The setting that keeps the app running in the notification area"><br><sub><b>Settings › This app</b>: keep sharing from the tray when the window is closed</sub></td>
   </tr>
   <tr>
-    <td align="center" valign="middle"><img src="docs/screenshots/input.png" alt="Input settings: when the host's mouse takes over, and smoothing viewers' mouse movement"><br><sub><b>Settings › Input</b>: your mouse wins, and viewers' movement can be smoothed</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/input.png" alt="Input settings: when the host's mouse takes over, and smoothing viewers' mouse movement"><br><sub><b>Mouse and keyboard</b>: your mouse wins, and viewers' movement can be smoothed</sub></td>
     <td align="center" valign="middle"><img src="docs/screenshots/files.png" alt="A card offering files a viewer copied, with Save to Downloads"><br><sub><b>Files from a viewer</b>: save what the other computer copied, with progress</sub></td>
   </tr>
   <tr>
@@ -90,11 +92,12 @@ their own capture, input and audio backends, but haven't been run on real machin
     <td align="center" valign="middle"><img src="docs/screenshots/phone-typing.png" width="300" alt="Typing on a computer with the phone's keyboard, under its screen"><br><sub><b>Android app</b>: typing with the phone's own keyboard</sub></td>
   </tr>
   <tr>
-    <td align="center" valign="middle"><img src="docs/screenshots/controls.png" alt="The desktop app's controls for a computer: sleep, lock, turn off, restart and displays, under its row"><br><sub><b>Controls</b>: power and displays of a computer that trusts this one</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/controls.png" alt="A computer's right-click menu with Power open, and turning it off"><br><sub><b>A computer's menu</b>: power and displays of one that trusts this PC</sub></td>
     <td align="center" valign="middle"><img src="docs/screenshots/phone-confirm.png" width="300" alt="The Android app asking whether to turn off a computer"><br><sub><b>Android app</b>: every action asks first</sub></td>
   </tr>
   <tr>
-    <td align="center" colspan="2"><img src="docs/screenshots/phone.png" width="360" alt="The Android app's controls for a computer: view and control, sleep, lock, turn off, restart, and display modes"><br><sub><b>Android app</b>: power and displays, without connecting to the screen</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/confirm.png" alt="Are you sure? Turn off Office laptop, with Yes and No"><br><sub><b>Are you sure?</b>: dangerous and permanent actions ask first</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone.png" width="300" alt="The Android app's controls for a computer: view and control, sleep, lock, turn off, restart, and display modes"><br><sub><b>Android app</b>: power and displays, without connecting to the screen</sub></td>
   </tr>
 </table>
 
@@ -141,14 +144,14 @@ chmod +x odins-mirror-linux-x86_64 && ./odins-mirror-linux-x86_64 install
 On Linux this installs to `~/.local/share/odins-mirror`, links `~/.local/bin/odins-mirror` and adds a menu
 entry; on macOS it creates `~/Applications/Odin's Mirror.app`.
 
-**Updates.** The installed app checks for a new release when it starts and every few hours (Settings > About
+**Updates.** The installed app checks for a new release when it starts and every few hours (Settings > This app
 turns this off, or checks now). When there's one, a card offers **Update and restart**: it downloads the new
 version, checks it against the SHA-256 published with the release, replaces itself and restarts. Anyone
 watching has to reconnect. Copies that aren't installed (for example a build of your own) never update
 themselves. After an update, the app offers to update the system helper too, since it only works with the
 same version.
 
-**Uninstall** from Windows' Settings > Apps > Installed apps, or Settings > About > Uninstall in the app. It
+**Uninstall** from Windows' Settings > Apps > Installed apps, or Settings > This app > Uninstall in the app. It
 removes the program, shortcuts and the system helper, and can delete your settings too. From a terminal:
 `odins-mirror uninstall`.
 
@@ -161,17 +164,23 @@ gets in unless you let them.
 Closing the window leaves the app running in the notification area (tray), still shared, with viewers still
 connected and connection requests still popping up in the corner. Click the tray icon to open the window again,
 or right-click it and choose **Quit** to stop. Starting the app again also opens the running one. To have closing
-the window quit instead, untick Settings › About › **Keep running in the notification area**.
+the window quit instead, untick Settings › This app › **Keep running in the notification area**.
 
 | Tab | What it's for |
 |---|---|
-| **Computers** | Connect to another computer: type an address, or pick a friend's shared computer or a recent one. **Pair** asks a computer to trust this one, and **Controls** puts one that does to sleep, turns it off and more ([Power and displays](#power-and-displays)). Each row shows its viewer window's state (connecting, waiting to be let in, connected) with the right button. |
-| **This PC** | Whether this computer is shared, its addresses (with Copy buttons and **Copy invite** to send to someone), and who's watching, each with **Keyboard** and **Mouse** switches and **Disconnect**. |
-| **Friends** | Sign in, accept friend requests, add or remove friends. |
-| **Settings** | **Stream** (frame rate, bitrate, codec, encoder), **Audio**, **Input** (when your mouse takes over, smoothing viewers' mouse), **Access** (what viewers can reach, trusted devices, the clipboard, the sharing border), **Viewer** (your name, tearing, smooth video, shortcuts), **Network** (port, router forwarding) and **About** (updates, the tray). |
+| **Computers** | Every computer in one list: this PC with who's watching it, the ones you've added, and each friend's. Double-click one to open it, and right-click it for everything else. |
+| **Settings** | **Sharing** (frame rate, bitrate, codec, encoder, audio, when your mouse takes over, smoothing viewers' mouse, the sharing border), **Access** (what viewers can reach, trusted devices, the system helper, the clipboard, port and router forwarding), **This app** (your name, tearing, smooth video, shortcuts, the tray, updates) and **Account** (signing in to an identity server). |
 
-- **Keyboard and mouse per viewer.** In This PC › Watching now, each viewer has a **Keyboard** and a **Mouse**
-  switch, both on when they connect. Click one to take that away from them (lit means allowed); anything they
+- **Adding a computer.** Type its address, or a friend's username, and choose from **Add**: connect to it, ask it to
+  [trust this PC](#trusted-devices), or send a friend request. Computers you've connected to stay in the list.
+- **Menus.** Right-click a row for its menu (Shift+F10 works too, and the arrow keys, Enter and Esc inside it). This
+  PC's has its addresses, **Copy invite** to send to someone, and its trusted devices. A computer's opens or closes
+  its viewer, controls its [power and displays](#power-and-displays), renames or forgets it. A friend's is on the
+  heading with their name. Turning off, restarting, forgetting, revoking and the like ask **Yes** or **No** first.
+- **The same computer twice.** A friend's computer you've also added by address becomes one row, once both ways in
+  have shown the same fingerprint.
+- **Keyboard and mouse per viewer.** People watching are listed under this PC. Each one's menu has **Keyboard** and
+  **Mouse**, both ticked when they connect, and **Disconnect**. Untick one to take that away from them; anything they
   were holding down is let go, and their overlay says what you've turned off. Ctrl+Alt+Del goes with the
   keyboard. Mouse movement made while it's off is ignored, so the pointer doesn't jump when you give it back.
 - **Connection requests** appear at the top of the app and, when it isn't in front, as a notification in the
@@ -200,10 +209,10 @@ Each connection opens its own window and process, so one crashing never affects 
 | **Ctrl+Alt+G** | Game mode: captures the cursor and sends relative mouse movement, for first-person games. It switches on by itself when a game on the host takes the mouse, and off when the game shows its pointer again; Ctrl+Alt+G turns it off (or on) yourself. |
 | **Ctrl+Alt+End** | Ctrl+Alt+Del on the host (if allowed). |
 
-**Allow tearing** (Settings › Viewer, or the overlay) shows each frame the moment it arrives instead of at the
+**Allow tearing** (Settings › This app, or the overlay) shows each frame the moment it arrives instead of at the
 next screen refresh: the lowest latency, at the cost of a visible seam in fast motion.
 
-**Smooth video** (Settings › Viewer, or the overlay) does the opposite trade: frames are shown evenly spaced, at
+**Smooth video** (Settings › This app, or the overlay) does the opposite trade: frames are shown evenly spaced, at
 the stream's frame rate, instead of the moment each arrives, so an uneven internet connection doesn't make
 motion judder. It holds at most a frame or two (older ones are skipped if more pile up), for about one frame of
 extra delay.
@@ -242,7 +251,7 @@ sticky or jumpy, and the picture stutter. Odin's Mirror is built for that.
 - **The host doesn't slow its own mouse down to watch it.** On Windows it tells its user's mouse apart from
   viewers' with Raw Input rather than a low-level hook, which every mouse event on the host would otherwise
   pass through. With the system helper, the agent no longer looks up the active desktop for every event.
-- **Smoothing, if you want it** (Settings › Input, off by default). The network delivers updates in bunches when
+- **Smoothing, if you want it** (Settings › Sharing, off by default). The network delivers updates in bunches when
   it's uneven, so a game sees the aim jump and pause. With **Smooth viewers' mouse movement** the host replays
   each update at the time it was sent plus a small, fixed delay (the quickest delivery lately, plus about twice
   the jitter, between 1 and 12 ms), so movement comes out as evenly as you made it. Clicks still go at once, after
@@ -285,7 +294,7 @@ data, to compare.
 
 ## Audio
 
-Settings › Audio picks what's streamed: **New apps are Streamed** (everything except the apps you make private,
+Settings › Sharing picks what audio is streamed: **New apps are Streamed** (everything except the apps you make private,
 for example voice chat) or **New apps are Private** (only the apps you choose). Each app making sound is listed
 with a Streamed / Private switch; apps that aren't running can be added by name. Odin's Mirror never captures
 itself, including a viewer on the same PC, so the stream can't echo.
@@ -306,7 +315,7 @@ default; untick it to choose:
 
 - **System shortcuts**: the Windows key, Alt+Tab, Alt+Esc, Ctrl+Esc, Ctrl+Shift+Esc, Alt+F4 and Windows-key
   combinations pressed in a viewer go to the host. The viewer takes them with a keyboard hook while it's in
-  front; the host drops them when this is off. Viewers can keep them local in Settings › Viewer.
+  front; the host drops them when this is off. Viewers can keep them local in Settings › This app.
 - **Programs running as administrator** (Task Manager, installers).
 - **UAC prompts and the lock screen.**
 - **Ctrl+Alt+Del**, which no program can catch, so viewers press Ctrl+Alt+End or use the overlay button.
@@ -327,10 +336,11 @@ A trusted device connects without anyone being asked, with full access, and can 
 or switch its displays at any time. It's meant for your own devices, and for friends' computers whose owners
 trust you with them.
 
-**To trust one**, pair from the [Android app](#android-app), or from another computer with **Pair** in its Computers
-tab (or just connect from it as usual). The
+**To trust one**, pair from the [Android app](#android-app), or from another computer with **Ask it to trust this PC** in
+its **Add** menu (or just connect from it as usual). The
 request in the app window has **Always trust...**, which shows a code. Check that the device shows the same one,
-then choose **Codes match, trust it**. **To stop**, use **Revoke** in Settings › Access › Trusted devices: it
+then choose **Codes match, trust it**. **To stop**, use **Revoke** in Settings › Access › Trusted devices, or in
+this PC's menu: it
 takes effect at once, and cuts the device off if it's connected.
 
 How it's kept safe:
@@ -356,7 +366,7 @@ editing its files. Trust devices you control, and revoke the ones you lose.
 ### Power and displays
 
 A device you've [trusted](#trusted-devices) can do these to the computer without opening its screen, so it's quick and
-nobody there sees a viewer. In the desktop app they're under **Controls**, on the computer's row in the Computers tab;
+nobody there sees a viewer. In the desktop app they're in the computer's right-click menu, under **Power** and **Displays**;
 in the Android app, on the computer's page:
 
 - **Sleep**, **Lock**, **Turn off** and **Restart**. The last two can force programs with unsaved work to close.
@@ -364,7 +374,7 @@ in the Android app, on the computer's page:
 - **Wake up** when it doesn't answer, by Wake-on-LAN. That works on the same network, if it's turned on in the
   computer's firmware and network adapter settings.
 
-Everything but waking asks you to confirm first, and a double click or tap doesn't count as a yes. In the desktop app
+Everything but waking asks you to confirm first, and a double click or tap doesn't count as a yes. On the desktop
 these work for computers you reach by address, not yet for friends' computers through the identity server.
 
 ### Android app
@@ -399,7 +409,7 @@ signs like £ don't arrive.
 The computer's page also has its [power and displays](#power-and-displays), without connecting to the screen.
 
 Build it with `scripts/build-android.sh` ([Building](#building)) and install `dist/Odins-Mirror-Android.apk`. In
-its **Pair** tab, type the address from the computer's This PC tab, then compare the codes as
+its **Pair** tab, type the address shown under This PC on the computer's Computers tab, then compare the codes as
 [above](#trusted-devices). Both need this version or later. From outside your home network, use the computer's
 public address with its port forwarded, or a VPN. It doesn't use the identity server yet.
 
@@ -435,7 +445,7 @@ but haven't been tried on real machines yet.
 
 ### Sharing border
 
-Turn on **Show a border around screens people are watching** (Settings › Access, off by default) to get a
+Turn on **Show a border around screens people are watching** (Settings › Sharing, off by default) to get a
 coloured frame around each monitor someone is watching, as a reminder that it can be seen. It appears when the
 first person starts watching that screen and goes when the last one leaves; with nobody watching there's none.
 Pick the colour (or type `#rrggbb`), thickness and opacity; changes show at once. The frame ignores clicks, never
@@ -447,7 +457,7 @@ flip-model fullscreen, where it does.
 
 Connecting by address always works on its own. Signing in to an identity server adds friends: add people by
 username, and once they accept, each of you sees which of the other's computers are shared and can connect
-with one click. You still approve every request; the prompt marks them as a verified friend.
+from the Computers tab. Sign in on Settings › Account. You still approve every request; the prompt marks them as a verified friend.
 
 The server only introduces computers to each other:
 
@@ -516,8 +526,9 @@ by default, since anything that can control the window can also let people in.
 
 ```sh
 odins-mirror ui list                           # every widget: window, kind, label, value, position
-odins-mirror ui click "This PC"
-odins-mirror ui click Connect --kind button --nth 2
+odins-mirror ui click "Office laptop" --right   # its menu; --double opens it
+odins-mirror ui hover Power                    # opens a submenu
+odins-mirror ui click Settings --kind tab
 odins-mirror ui wait-for Allow --in popup      # the connection-request notification
 odins-mirror ui click Allow --in popup
 odins-mirror ui type 192.168.1.20
@@ -529,7 +540,8 @@ odins-mirror ui help
 Commands become ordinary egui input for the window (never the real mouse or keyboard), so this works with the
 window in the background, though not while it's minimised. In PowerShell, use `scripts\ui.ps1 <command>`, since
 PowerShell doesn't wait for GUI programs. Set `ODINS_MIRROR_CONFIG_DIR` to run a separate test copy with its own
-settings; the scripts use the same variable to find it.
+settings; the scripts use the same variable to find it. `ODINS_MIRROR_TEST_ADDRESS` shows another address in place of
+the PC's own, for screenshots.
 
 ## How it works
 
@@ -560,7 +572,7 @@ checks this against every GPU encoder present.
 
 **Look.** Both windows use a custom skinned control library, drawing
 code on egui's painter (`crates/om-ui`, shared with the Android app): near-black surfaces, glossy controls with black
-outlines, and a title bar with angled corner tabs, cut to shape with a window region on Windows. Text uses the
+outlines, nested context menus, and a title bar with angled corner tabs, cut to shape with a window region on Windows. Text uses the
 pixel font *EXE Pixel Perfect* by Gazbriel at 16 px, where each font pixel is exactly one screen pixel, so it
 stays sharp.
 
@@ -678,6 +690,9 @@ switching screens, rotating, going to the background, and being revoked while wa
 emulator with a test picture and logged input; its sound was received but not listened to. Its video also
 works on a real Snapdragon phone; the floating button and the better pinch were only tried on the emulator. The macOS
 and Linux versions of the commands still need trying.
+
+The single list of computers, the menus and the Yes/No box are new on the desktop. They were tested with scripted
+clicks in test copies, with friends through a local identity server; the phone still has its own layout.
 
 Next:
 1. HDR and 10-bit (P010) end to end.

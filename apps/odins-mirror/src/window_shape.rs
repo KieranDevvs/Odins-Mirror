@@ -132,3 +132,28 @@ impl WindowShape {
         self.applied = Some(key);
     }
 }
+
+/// Bring the main window of process `pid` (a viewer) to the front.
+pub fn bring_to_front(pid: u32) {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+    unsafe extern "system" fn each(hwnd: HWND, pid: LPARAM) -> BOOL {
+        let mut owner = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut owner));
+        if owner as isize != pid.0 || !IsWindowVisible(hwnd).as_bool() {
+            return true.into();
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+        false.into()
+    }
+    unsafe {
+        // "Fails" when it's found: that stops the search.
+        let _ = EnumWindows(Some(each), LPARAM(pid as isize));
+    }
+}

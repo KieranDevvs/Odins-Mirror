@@ -7,7 +7,7 @@
 //! desktop mode carry the pointer they happened at and are ordered: updates
 //! sent after one wait here until it arrives.
 //!
-//! With smoothing on (Settings › Input), updates are replayed spaced as the
+//! With smoothing on (Settings › Sharing), updates are replayed spaced as the
 //! viewer sent them, a few milliseconds late (see [`Playout`]), so a game sees
 //! steady motion rather than the bunches the network delivers.
 //!

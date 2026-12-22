@@ -55,6 +55,8 @@ enum Step {
     Input(ViewportId, Vec<Event>),
     /// Wait until a widget matching the query is (or isn't) on screen.
     WaitFor { query: Query, gone: bool, deadline: Instant },
+    /// Let time pass (a finger being held).
+    Pause { secs: f32, until: Option<Instant> },
     /// A screenshot was requested; the reply comes from its callback.
     Shot,
 }
@@ -135,6 +137,12 @@ impl Automation {
                 }
                 ctx.request_repaint_after(Duration::from_millis(50));
             }
+            Some(Step::Pause { secs, until }) => {
+                let end = *until.get_or_insert_with(|| Instant::now() + Duration::from_secs_f32(*secs));
+                if Instant::now() >= end {
+                    run.steps.pop_front();
+                }
+            }
             Some(Step::Shot) => {
                 // The screenshot callback replies; nothing more to do here.
                 self.running = None;
@@ -210,7 +218,9 @@ struct Query {
 pub const HELP: &str = "\
 commands (labels match exactly, else as a substring; case doesn't matter):
   list [text] [--kind K] [--in WINDOW]  widgets on screen: window, kind, label, value, rect
-  click LABEL [--kind K] [--nth N] [--in WINDOW] [--right]
+  click LABEL [--kind K] [--nth N] [--in WINDOW] [--right | --double]
+  hover LABEL [--kind K] [--nth N] [--in WINDOW]  rest the mouse there (opens submenus)
+  hold LABEL [--kind K] [--nth N] [--in WINDOW]   as a finger, long enough for a menu
   click-at X Y [--in WINDOW] [--right]   (points, from the window's top-left)
   type TEXT                              into the focused text box
   key KEY                                e.g. Enter, Escape, Tab, Backspace, ctrl+A
@@ -219,6 +229,7 @@ commands (labels match exactly, else as a substring; case doesn't matter):
   screenshot FILE.png [--in WINDOW]
   windows                                 window names for --in
 kinds: button tab checkbox radio slider dropdown option text number row status card window-button scroll
+       menuitem menucheck submenu (what's in an open menu)
 windows: main, popup (the connection-request notification)";
 
 fn plan(ctx: &egui::Context, line: &str, reply: &mpsc::Sender<String>) -> Result<Plan> {
@@ -243,7 +254,7 @@ fn plan(ctx: &egui::Context, line: &str, reply: &mpsc::Sender<String>) -> Result
                 .collect();
             Ok(Plan::Reply(if lines.is_empty() { "(nothing)".into() } else { lines.join("\n") }))
         }
-        "click" => {
+        "click" | "hover" | "hold" => {
             let q = opts.query()?;
             let r = find(ctx, &q)?;
             if !r.visible {
@@ -252,8 +263,18 @@ fn plan(ctx: &egui::Context, line: &str, reply: &mpsc::Sender<String>) -> Result
             if !r.enabled {
                 bail!("'{}' is disabled", r.label);
             }
-            let done = format!("clicked {}", describe(&r));
-            Ok(Plan::Steps(click_steps(r.viewport, r.rect.center(), opts.right), done))
+            let (vp, at) = (r.viewport, r.rect.center());
+            let (steps, did) = match cmd.as_str() {
+                "hover" => (vec![Step::Input(vp, vec![Event::PointerMoved(at)]), Step::Pause { secs: 0.4, until: None }, Step::Input(vp, vec![])], "over"),
+                "hold" => (hold_steps(vp, at), "held"),
+                _ if opts.double => {
+                    let mut steps = click_steps(vp, at, false);
+                    steps.extend(click_steps(vp, at, false));
+                    (steps, "double-clicked")
+                }
+                _ => (click_steps(vp, at, opts.right), "clicked"),
+            };
+            Ok(Plan::Steps(steps, format!("{did} {}", describe(&r))))
         }
         "click-at" => {
             let [x, y] = [opts.positional.first(), opts.positional.get(1)].map(|v| v.and_then(|s| s.parse::<f32>().ok()));
@@ -331,6 +352,17 @@ fn click_steps(vp: ViewportId, at: Pos2, right: bool) -> Vec<Step> {
     ]
 }
 
+fn hold_steps(vp: ViewportId, at: Pos2) -> Vec<Step> {
+    let touch = |phase| Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(1), phase, pos: at, force: None };
+    let press = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    vec![
+        Step::Input(vp, vec![touch(egui::TouchPhase::Start), Event::PointerMoved(at), press(true)]),
+        Step::Pause { secs: 1.0, until: None },
+        Step::Input(vp, vec![touch(egui::TouchPhase::End), press(false), Event::PointerGone]),
+        Step::Input(vp, vec![]),
+    ]
+}
+
 /// Typing goes to the window with a focused text box, else the main window.
 fn focused_viewport(ctx: &egui::Context) -> ViewportId {
     snapshot(ctx).iter().find(|r| r.kind == "text" && r.value.ends_with("[focused]")).map_or(ViewportId::ROOT, |r| r.viewport)
@@ -377,6 +409,7 @@ struct Opts {
     nth: Option<usize>,
     viewport: Option<ViewportId>,
     right: bool,
+    double: bool,
     gone: bool,
     timeout: Option<f32>,
     at: Option<String>,
@@ -384,7 +417,7 @@ struct Opts {
 
 impl Opts {
     fn parse(args: &[String]) -> Result<Self> {
-        let mut o = Opts { positional: vec![], kind: None, nth: None, viewport: None, right: false, gone: false, timeout: None, at: None };
+        let mut o = Opts { positional: vec![], kind: None, nth: None, viewport: None, right: false, double: false, gone: false, timeout: None, at: None };
         let mut it = args.iter();
         while let Some(a) = it.next() {
             let mut val = |name: &str| it.next().cloned().with_context(|| format!("{name} needs a value"));
@@ -396,6 +429,7 @@ impl Opts {
                     o.viewport = Some(viewport_by_name(&n).with_context(|| format!("no window called '{n}' (see: windows)"))?);
                 }
                 "--right" => o.right = true,
+                "--double" => o.double = true,
                 "--gone" => o.gone = true,
                 "--timeout" => o.timeout = Some(val("--timeout")?.parse().context("--timeout takes seconds")?),
                 "--at" => o.at = Some(val("--at")?),

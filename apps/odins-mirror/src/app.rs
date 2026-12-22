@@ -1,14 +1,14 @@
 //! The app window: what opens when you double-click the exe.
 //!
-//! - **Share this PC**: start/stop hosting, connection details, viewers,
-//!   video, audio and input settings.
-//! - **Connect**: open viewers to other computers (each runs as a child
-//!   process, see `launcher`), with recent hosts and remembered identities.
+//! - **Computers** (`computers`): this PC and who's watching it, the
+//!   computers you connect to, and your friends' (after signing in to an
+//!   identity server, which is optional). Viewers run as child processes, see
+//!   `launcher`.
+//! - **Settings**.
 //!
-//! - **Friends** (optional): sign in to an identity server to see friends
-//!   and connect to their computers without knowing their address.
-//!
-//! All of them work at the same time.
+//! This PC is shared whenever the app runs.
+
+mod computers;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -24,9 +24,8 @@ use tokio::sync::watch;
 
 use crate::account::{Account, Cmd as AccountCmd, Phase};
 use crate::host::config::NetworkConfig;
-use crate::host::upnp::UpnpStatus;
 use crate::host::{HostConfig, HostService, Overrides, Sharing};
-use crate::launcher::{self, ClientConfig, SessionStatus, Target, ViewerSession};
+use crate::launcher::{ClientConfig, SessionStatus, Target, ViewerSession};
 use crate::ui_theme::{self as t, card, pill, ACCENT, BAD, GOOD, MUTED, WARN};
 
 #[derive(Default)]
@@ -39,20 +38,18 @@ pub struct Options {
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Computers,
-    ThisPc,
-    Friends,
     Settings,
 }
 
 #[derive(PartialEq, Clone, Copy)]
 enum SettingsPage {
-    Stream,
-    Audio,
-    Input,
+    /// What viewers get: picture, sound, mouse, the border.
+    Sharing,
+    /// Who and what gets in: permissions, trusted devices, clipboard, network.
     Access,
-    Viewer,
-    Network,
-    About,
+    /// Viewer windows, the tray, updates.
+    ThisApp,
+    Account,
 }
 
 pub fn run(opts: Options) -> Result<()> {
@@ -108,8 +105,9 @@ pub fn run(opts: Options) -> Result<()> {
                 client_saver: saver(move |c: &ClientConfig| c.save(&client_save_path)),
                 lan_ip: lan_ip_watcher(),
                 tab: Tab::Computers,
-                settings_page: SettingsPage::Stream,
-                show_details: false,
+                settings_page: SettingsPage::Sharing,
+                show_offline: false,
+                asking: None,
                 helper: (std::time::Instant::now() - Duration::from_secs(60), crate::helper::HelperStatus::NotInstalled),
                 helper_job: None,
                 helper_error: None,
@@ -121,8 +119,6 @@ pub fn run(opts: Options) -> Result<()> {
                 id_server: client.account.as_ref().map(|a| a.server.clone()).unwrap_or_default(),
                 id_username: String::new(),
                 id_password: String::new(),
-                add_friend: String::new(),
-                confirm_remove: None,
                 account,
                 client,
                 address: String::new(),
@@ -139,9 +135,6 @@ pub fn run(opts: Options) -> Result<()> {
                 in_tray: false,
                 quitting: false,
             };
-            if let Some(r) = app.client.recent.first() {
-                app.address = r.address.clone();
-            }
             // Always shared: nobody gets in without being approved in this window.
             app.start_sharing(&cc.egui_ctx);
             Ok(Box::new(app))
@@ -169,8 +162,10 @@ struct App {
     lan_ip: Arc<Mutex<Option<IpAddr>>>,
     tab: Tab,
     settings_page: SettingsPage,
-    /// This PC: show the fingerprint too.
-    show_details: bool,
+    /// Computers: list the friends who are offline.
+    show_offline: bool,
+    /// "Are you sure?", and what a yes does.
+    asking: Option<(t::modal::Question, computers::Sure)>,
     /// System helper status (checked every few seconds) and an install or
     /// removal in progress.
     helper: (std::time::Instant, crate::helper::HelperStatus),
@@ -191,9 +186,6 @@ struct App {
     id_server: String,
     id_username: String,
     id_password: String,
-    add_friend: String,
-    /// Friend whose Remove button was clicked once (click again to confirm).
-    confirm_remove: Option<String>,
 
     client: ClientConfig,
     address: String,
@@ -277,13 +269,12 @@ impl eframe::App for App {
                 self.transfers_cards(ui);
                 self.update_card(ui);
                 t::scroll_area(ui, "main", |ui| match self.tab {
-                    Tab::Computers => self.computers_tab(ui),
-                    Tab::ThisPc => self.this_pc_tab(ui, &cfg),
-                    Tab::Friends => self.friends_tab(ui),
+                    Tab::Computers => self.computers_tab(ui, &cfg),
                     Tab::Settings => self.settings_tab(ui, &mut cfg),
                 });
             });
         });
+        self.ask_if_sure(ui.ctx());
         if cfg != before {
             if self.service.is_none() {
                 // With a running service, `apply_config_changes` saves instead.
@@ -475,8 +466,8 @@ impl App {
     fn header(&mut self, ui: &mut egui::Ui) {
         let mut tab = self.tab;
         let requests = self.account.state().friends.incoming.len();
-        let friends = if requests > 0 { format!("Friends ({requests})") } else { "Friends".to_string() };
-        let items = [(Tab::Computers, "Computers"), (Tab::ThisPc, "This PC"), (Tab::Friends, friends.as_str()), (Tab::Settings, "Settings")];
+        let computers = if requests > 0 { format!("Computers ({requests})") } else { "Computers".to_string() };
+        let items = [(Tab::Computers, computers.as_str()), (Tab::Settings, "Settings")];
         let watching = self.service.as_ref().map_or(0, |s| s.state.clients.lock().unwrap().len());
         let sharing = self.sharing();
         let open_pc = t::tab_bar(ui, &mut tab, &items, |ui| match sharing {
@@ -489,199 +480,7 @@ impl App {
             Sharing::Failed(_) => t::pill_link(ui, "Sharing failed", BAD).clicked(),
             Sharing::Stopped => t::pill_link(ui, "Starting...", MUTED).clicked(),
         });
-        self.tab = if open_pc { Tab::ThisPc } else { tab };
-    }
-
-    // ------------------------------------------------------------ computers tab
-
-    /// Everything you can connect to: a friend's shared computer, an address
-    /// you've used before, or a new address. Each row shows its viewer
-    /// window's state, if one is open.
-    fn computers_tab(&mut self, ui: &mut egui::Ui) {
-        let (mut go, mut pair) = (false, false);
-        card(ui, "Connect by address", |ui| {
-            ui.horizontal(|ui| {
-                let w = (ui.available_width() - 160.0).max(150.0);
-                let a = t::text_field(ui, &mut self.address, "e.g. 192.168.1.20 or my-pc.local", w);
-                go |= a.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let ready = !self.address.trim().is_empty();
-                go |= ui.add_enabled_ui(ready, |ui| t::button(ui, "Connect")).inner.clicked();
-                pair |= ui
-                    .add_enabled_ui(ready, |ui| t::button(ui, "Pair").on_hover_text("Ask that computer to trust this one, without opening its screen."))
-                    .inner
-                    .clicked();
-            });
-            let remembered = self.client.find(&launcher::with_default_port(&self.address)).is_some_and(|r| r.fingerprint.is_some());
-            let hint = if remembered {
-                "Known computer: if a different one answers at this address, it's refused."
-            } else {
-                "The person at that computer is asked to let you in."
-            };
-            ui.label(RichText::new(hint).small().color(if remembered { GOOD } else { MUTED }));
-            if let Some(e) = &self.connect_error {
-                ui.colored_label(BAD, e);
-            }
-            // Pairing with a computer that isn't in the list below yet.
-            if !self.client.recent.iter().any(|r| self.controls.is_open(&r.address)) {
-                self.controls.show(ui, &self.client);
-            }
-        });
-        if pair {
-            self.controls.pair(&launcher::with_default_port(&self.address), &self.client);
-        }
-        if go && !self.address.trim().is_empty() {
-            let addr = launcher::with_default_port(&self.address);
-            self.launch(&addr);
-        }
-        ui.add_space(8.0);
-
-        let st = self.account.state();
-        let mut act: Option<(RowAct, RowTarget)> = None;
-        card(ui, "Computers", |ui| {
-            // Viewer windows that don't belong to a row below (a new address,
-            // or a friend's computer that has since gone).
-            let friend_rows: Vec<(String, u64)> = st
-                .friends
-                .friends
-                .iter()
-                .filter(|f| f.online)
-                .flat_map(|f| f.machines.iter().map(|m| (f.username.clone(), m.id)))
-                .collect();
-            let others: Vec<&ViewerSession> = self
-                .sessions
-                .iter()
-                .filter(|s| match &s.target {
-                    Target::Direct { address, .. } => !self.client.recent.iter().any(|r| r.address == *address),
-                    Target::Friend { friend, machine, .. } => {
-                        self.client.account.is_none() || !friend_rows.iter().any(|(f, m)| f == friend && m == machine)
-                    }
-                })
-                .collect();
-            if !others.is_empty() {
-                t::subheading(ui, "Viewer windows");
-                for s in others {
-                    if let Some(a) = computer_row(ui, &s.address, "", Some(s), false, true, None) {
-                        act = Some((a, RowTarget::Session(s.id)));
-                    }
-                }
-                ui.add_space(6.0);
-            }
-
-            t::subheading(ui, "Friends' computers");
-            if self.client.account.is_none() {
-                ui.label(RichText::new("Sign in on the Friends tab to see your friends' computers here.").color(MUTED));
-            } else {
-                let mut any = false;
-                for f in st.friends.friends.iter().filter(|f| f.online) {
-                    for m in &f.machines {
-                        any = true;
-                        let sess = self.sessions.iter().rev().find(
-                            |s| matches!(&s.target, Target::Friend { friend, machine, .. } if *friend == f.username && *machine == m.id),
-                        );
-                        if let Some(a) = computer_row(ui, &f.username, &m.name, sess, false, false, None) {
-                            act = Some((a, RowTarget::Friend(f.username.clone(), m.id, m.name.clone())));
-                        }
-                    }
-                }
-                if !any {
-                    let offline = st.friends.friends.iter().filter(|f| !f.online).count();
-                    let text = match (st.friends.friends.len(), offline) {
-                        (0, _) => "Add friends on the Friends tab to connect to their computers.".to_string(),
-                        _ => "None of your friends are sharing right now.".to_string(),
-                    };
-                    ui.label(RichText::new(text).color(MUTED));
-                }
-            }
-
-            ui.add_space(6.0);
-            t::subheading(ui, "Recent");
-            if self.client.recent.is_empty() {
-                ui.label(RichText::new("Computers you connect to by address appear here.").color(MUTED));
-            }
-            for r in &self.client.recent {
-                let controls = r.fingerprint.is_some().then(|| self.controls.is_open(&r.address));
-                let sess = self.sessions.iter().rev().find(|s| !s.is_friend() && s.address == r.address);
-                let (title, detail) = if r.host_name.is_empty() { (r.address.as_str(), "") } else { (r.host_name.as_str(), r.address.as_str()) };
-                if let Some(a) = computer_row(ui, title, detail, sess, true, false, controls) {
-                    act = Some((a, RowTarget::Direct(r.address.clone())));
-                }
-                if self.controls.is_open(&r.address) {
-                    self.controls.show(ui, &self.client);
-                }
-            }
-        });
-
-        if let Some((a, target)) = act {
-            self.row_action(a, target);
-        }
-    }
-
-    fn row_action(&mut self, a: RowAct, target: RowTarget) {
-        let session_of = |sessions: &[ViewerSession], target: &RowTarget| -> Option<u64> {
-            match target {
-                RowTarget::Session(id) => Some(*id),
-                RowTarget::Direct(addr) => sessions.iter().rev().find(|s| !s.is_friend() && s.address == *addr).map(|s| s.id),
-                RowTarget::Friend(f, m, _) => sessions
-                    .iter()
-                    .rev()
-                    .find(|s| matches!(&s.target, Target::Friend { friend, machine, .. } if friend == f && machine == m))
-                    .map(|s| s.id),
-            }
-        };
-        let relaunch = |app: &mut Self, target: &RowTarget| match target {
-            RowTarget::Direct(addr) => {
-                app.address = addr.clone();
-                app.launch(addr);
-            }
-            RowTarget::Friend(f, m, name) => app.launch_friend(f, *m, name),
-            RowTarget::Session(id) => {
-                if let Some(t) = app.sessions.iter().find(|s| s.id == *id).map(|s| s.target.clone()) {
-                    match t {
-                        Target::Direct { address, .. } => app.launch(&address),
-                        // Fresh sign-in token, in case it changed since.
-                        Target::Friend { friend, machine, machine_name, .. } => app.launch_friend(&friend, machine, &machine_name),
-                    }
-                }
-            }
-        };
-        match a {
-            RowAct::Connect => relaunch(self, &target),
-            RowAct::Close => {
-                if let Some(id) = session_of(&self.sessions, &target) {
-                    if let Some(s) = self.sessions.iter().find(|s| s.id == id) {
-                        s.close();
-                    }
-                }
-            }
-            RowAct::Remove => {
-                if let Some(id) = session_of(&self.sessions, &target) {
-                    self.sessions.retain(|s| s.id != id);
-                }
-            }
-            RowAct::TrustNew => {
-                if let Some(addr) =
-                    session_of(&self.sessions, &target).and_then(|id| self.sessions.iter().find(|s| s.id == id)).map(|s| s.address.clone())
-                {
-                    self.client.forget_fingerprint(&addr);
-                    self.save_client();
-                }
-                relaunch(self, &target);
-            }
-            RowAct::Controls => {
-                if let RowTarget::Direct(addr) = &target {
-                    self.controls.toggle(addr);
-                }
-            }
-            RowAct::Forget => {
-                if let RowTarget::Direct(addr) = &target {
-                    if self.controls.is_open(addr) {
-                        self.controls.close();
-                    }
-                    self.client.forget(addr);
-                    self.save_client();
-                }
-            }
-        }
+        self.tab = if open_pc { Tab::Computers } else { tab };
     }
 
     fn launch(&mut self, address: &str) {
@@ -706,7 +505,7 @@ impl App {
                 }
             }
         }
-        if changed {
+        if self.learn_same_computers() || changed {
             self.save_client();
         }
     }
@@ -732,206 +531,13 @@ impl App {
         self.sessions.push(s);
     }
 
-    // ------------------------------------------------------------ this pc tab
-
-    /// Hosting at a glance: is it shared, how people reach it, who's watching.
-    fn this_pc_tab(&mut self, ui: &mut egui::Ui, cfg: &HostConfig) {
-        let sharing = self.sharing();
-        let listening = matches!(sharing, Sharing::Listening(_));
-        let settings_waiting = self.applied.as_ref().is_some_and(|a| *a != SharingKey::of(cfg));
-        let port = match &sharing {
-            Sharing::Listening(a) => a.port(),
-            _ => cfg.network.port,
-        };
-        let fingerprint = self.service.as_ref().map(|s| s.state.fingerprint.clone());
-        let upnp = self.service.as_ref().map(|s| s.upnp_status.lock().unwrap().clone()).unwrap_or(UpnpStatus::Off);
-        let public = match &upnp {
-            UpnpStatus::Forwarded { public, .. } if listening => Some(*public),
-            _ => None,
-        };
-        let ip = self.lan_ip.lock().unwrap().map(|ip| ip.to_string());
-
-        card(ui, "Sharing", |ui| {
-            let ctx = ui.ctx().clone();
-            let error = self.service_error.clone().or(match &sharing {
-                Sharing::Failed(e) => Some(e.clone()),
-                _ => None,
-            });
-            ui.horizontal(|ui| match (&self.busy, &sharing, &error) {
-                (Some(p), _, _) => {
-                    ui.add(egui::Spinner::new().size(16.0).color(MUTED));
-                    ui.label(RichText::new(p.label).color(MUTED));
-                }
-                (None, _, Some(_)) => {
-                    ui.label(RichText::new("This PC can't be shared right now.").color(BAD));
-                    if t::small_button(ui, "Try again").clicked() {
-                        self.start_sharing(&ctx);
-                    }
-                }
-                (None, Sharing::Listening(_), None) => {
-                    ui.label(RichText::new("Shared. You'll be asked before anyone can connect.").color(GOOD));
-                }
-                (None, _, None) => {
-                    ui.add(egui::Spinner::new().size(16.0).color(MUTED));
-                    ui.label(RichText::new("Starting...").color(MUTED));
-                }
-            });
-            if let Some(e) = error {
-                ui.colored_label(BAD, e);
-            }
-            if settings_waiting {
-                ui.label(RichText::new("The new port applies as soon as nobody is watching.").small().color(WARN));
-            }
-            if listening && self.service.as_ref().is_some_and(|s| !s.state.host_monitor_ok) {
-                ui.colored_label(BAD, "Your mouse can't take priority (the input monitor failed to start).");
-            }
-            ui.add_space(4.0);
-
-            t::settings_grid(ui, "addresses", |ui| {
-                t::setting_label(ui, "Same network").on_hover_text("Reachable from computers on the same network as this one.");
-                ui.horizontal(|ui| {
-                    let a = format!("{}:{port}", ip.as_deref().unwrap_or("unknown"));
-                    ui.monospace(&a);
-                    if ip.is_some() && t::small_button(ui, "Copy").clicked() {
-                        ui.ctx().copy_text(a);
-                    }
-                });
-                ui.end_row();
-                if listening {
-                    t::setting_label(ui, "Internet");
-                    ui.horizontal(|ui| match &upnp {
-                        UpnpStatus::Forwarded { public, carrier_nat } => {
-                            ui.monospace(public.to_string());
-                            if t::small_button(ui, "Copy").clicked() {
-                                ui.ctx().copy_text(public.to_string());
-                            }
-                            if *carrier_nat {
-                                ui.label(RichText::new("behind another NAT").small().color(WARN)).on_hover_text(
-                                    "Your router's own address is private (often carrier-grade NAT from your ISP), so viewers on the internet probably still can't reach this PC. Friends can still connect.",
-                                );
-                            }
-                        }
-                        UpnpStatus::Searching => {
-                            ui.add(egui::Spinner::new().size(12.0).color(MUTED));
-                            ui.label(RichText::new("asking the router...").color(MUTED));
-                        }
-                        UpnpStatus::Unavailable(why) => {
-                            ui.label(RichText::new("not forwarded by your router").color(MUTED)).on_hover_text(why);
-                        }
-                        UpnpStatus::Off => {
-                            ui.label(RichText::new("router forwarding is off (Settings > Network)").color(MUTED));
-                        }
-                    });
-                    ui.end_row();
-                }
-                if self.show_details {
-                    if let Some(fp) = &fingerprint {
-                        t::setting_label(ui, "Fingerprint").on_hover_text("Proves to viewers that they reached this PC.");
-                        ui.horizontal(|ui| {
-                            ui.monospace(format!("{}...{}", &fp[..11], &fp[fp.len() - 11..])).on_hover_text(fp);
-                            if t::small_button(ui, "Copy").clicked() {
-                                ui.ctx().copy_text(fp.clone());
-                            }
-                        });
-                        ui.end_row();
-                    }
-                }
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let invite = ui
-                    .add_enabled_ui(listening, |ui| t::button(ui, "Copy invite"))
-                    .inner
-                    .on_hover_text("This PC's addresses and fingerprint, to send to someone who wants to connect.");
-                if invite.clicked() {
-                    let lan = ip.clone().unwrap_or_else(|| "<this-pc-address>".into());
-                    // The LAN address only works on the same network; say so, and give the internet address when known.
-                    let internet = match public {
-                        Some(p) => format!("internet:      {p}"),
-                        None => format!("internet:      <your public IP>:{port}  (forward UDP {port} on your router to {lan}; your public IP is on the router's status page)"),
-                    };
-                    ui.ctx().copy_text(format!(
-                        "Odin's Mirror\nsame network:  {lan}:{port}\n{internet}\nfingerprint:   {}",
-                        fingerprint.clone().unwrap_or_default()
-                    ));
-                }
-                if t::small_button(ui, if self.show_details { "Hide details" } else { "Details" }).clicked() {
-                    self.show_details = !self.show_details;
-                }
-            });
-        });
-        ui.add_space(8.0);
-
-        let Some(s) = self.service.clone() else { return };
-        card(ui, "Watching now", |ui| {
-            let clients: Vec<(u64, String, std::net::SocketAddr, usize, std::time::Instant, crate::host::Allowed)> = s
-                .state
-                .clients
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|c| (c.id, c.name.clone(), c.addr, c.monitor, c.since, c.allowed()))
-                .collect();
-            if clients.is_empty() {
-                ui.label(RichText::new("Nobody is watching.").color(MUTED));
-            } else if *s.state.lock.borrow() {
-                // Always one line here: it changes as soon as you touch your
-                // mouse, and must not move the buttons below while you click.
-                ui.label(RichText::new("You're using your mouse, so viewers' mouse input is paused.").color(WARN));
-            } else {
-                ui.label(RichText::new("Viewers can use the mouse and keyboard. Touch yours to take over.").color(MUTED));
-            }
-            let streams = s.state.streams.lock().unwrap().clone();
-            for (id, name, addr, monitor, since, allowed) in clients {
-                let detail = format!("monitor {} - {} - {}", monitor + 1, how_long(since.elapsed()), addr.ip());
-                // Lit while the viewer may use it; click to take it away or give it back.
-                let switch = |ui: &mut egui::Ui, on: bool, what: &str| {
-                    t::small_toggle(ui, on, what)
-                        .on_hover_text(if on {
-                            format!("{name} can use the {}. Click to turn it off.", what.to_lowercase())
-                        } else {
-                            format!("{name} can't use the {}. Click to give it back.", what.to_lowercase())
-                        })
-                        .clicked()
-                };
-                let (row, (kick, mouse, keyboard)) = t::list_row(ui, Some(GOOD), &name, &detail, MUTED, |ui| {
-                    // Right to left.
-                    let kick = t::small_button(ui, "Disconnect").clicked();
-                    let mouse = switch(ui, allowed.mouse, "Mouse");
-                    let keyboard = switch(ui, allowed.keyboard, "Keyboard");
-                    (kick, mouse, keyboard)
-                });
-                if mouse || keyboard {
-                    s.state.allow(
-                        id,
-                        crate::host::Allowed {
-                            keyboard: allowed.keyboard != keyboard,
-                            mouse: allowed.mouse != mouse,
-                        },
-                    );
-                }
-                if let Some(st) = streams.iter().find(|st| st.monitor == monitor) {
-                    row.on_hover_text(format!(
-                        "{} {}x{} - {} - {} - {} watching this screen",
-                        st.name, st.width, st.height, st.encoder, st.capture, st.viewers
-                    ));
-                }
-                if kick {
-                    s.state.disconnect(id);
-                }
-            }
-        });
-    }
-
-    // ------------------------------------------------------------ friends tab
-
-    fn friends_tab(&mut self, ui: &mut egui::Ui) {
+    /// Who you're signed in as, or signing in.
+    fn account_settings(&mut self, ui: &mut egui::Ui) {
         let st = self.account.state();
         let Some(acc) = self.client.account.clone().filter(|_| st.phase != Phase::SigningIn) else {
             self.sign_in_card(ui, &st);
             return;
         };
-
         card(ui, "Account", |ui| {
             t::list_row(ui, None, &acc.username, &format!("on {}", acc.server), MUTED, |ui| {
                 if t::small_button(ui, "Sign out").clicked() {
@@ -946,77 +552,8 @@ impl App {
                     _ => pill(ui, "Signing in", MUTED),
                 }
             });
+            ui.label(RichText::new("Your friends and their computers are on the Computers tab. Add someone there by their username.").color(MUTED));
         });
-        ui.add_space(8.0);
-
-        let list = st.friends.clone();
-        let mut remove = None;
-        if !list.incoming.is_empty() || !list.outgoing.is_empty() {
-            card(ui, "Friend requests", |ui| {
-                for u in &list.incoming {
-                    t::list_row(ui, Some(WARN), u, "wants to be friends", MUTED, |ui| {
-                        if t::small_button(ui, "Accept").clicked() {
-                            self.account.send(AccountCmd::AddFriend(u.clone()));
-                        }
-                        if t::small_button(ui, "Decline").clicked() {
-                            remove = Some(u.clone());
-                        }
-                    });
-                }
-                for u in &list.outgoing {
-                    t::list_row(ui, None, u, "hasn't accepted yet", MUTED, |ui| {
-                        if t::small_button(ui, "Cancel").clicked() {
-                            remove = Some(u.clone());
-                        }
-                    });
-                }
-            });
-            ui.add_space(8.0);
-        }
-
-        card(ui, "Friends", |ui| {
-            if list.friends.is_empty() {
-                ui.label(RichText::new("No friends yet. Add someone by their username below.").color(MUTED));
-            }
-            // Online first, then by name.
-            let mut friends: Vec<_> = list.friends.iter().collect();
-            friends.sort_by_key(|f| (!f.online, f.username.clone()));
-            for f in friends {
-                let status = match (f.online, f.machines.as_slice()) {
-                    (false, _) => "offline".to_string(),
-                    (true, []) => "online, not sharing".to_string(),
-                    (true, ms) => format!("sharing {}", ms.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", ")),
-                };
-                let dot = if f.online { GOOD } else { egui::Color32::from_gray(90) };
-                t::list_row(ui, Some(dot), &f.username, &status, MUTED, |ui| {
-                    let confirming = self.confirm_remove.as_deref() == Some(f.username.as_str());
-                    if t::small_button(ui, if confirming { "Really remove?" } else { "Remove" }).clicked() {
-                        if confirming {
-                            remove = Some(f.username.clone());
-                        } else {
-                            self.confirm_remove = Some(f.username.clone());
-                        }
-                    }
-                });
-            }
-            ui.add_space(4.0);
-            t::subheading(ui, "Add a friend");
-            ui.horizontal(|ui| {
-                let edit = t::text_field(ui, &mut self.add_friend, "their username", 220.0);
-                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (t::button(ui, "Send request").clicked() || enter) && !self.add_friend.trim().is_empty() {
-                    self.account.send(AccountCmd::AddFriend(self.add_friend.trim().to_string()));
-                    self.add_friend.clear();
-                }
-            });
-            if let Some(n) = &st.notice {
-                ui.colored_label(WARN, n);
-            }
-        });
-        if let Some(u) = remove {
-            self.confirm_remove = None;
-            self.account.send(AccountCmd::RemoveFriend(u));
-        }
     }
 
     // ------------------------------------------------------------ settings tab
@@ -1027,80 +564,83 @@ impl App {
             ui,
             &mut page,
             &[
-                (SettingsPage::Stream, "Stream"),
-                (SettingsPage::Audio, "Audio"),
-                (SettingsPage::Input, "Input"),
+                (SettingsPage::Sharing, "Sharing"),
                 (SettingsPage::Access, "Access"),
-                (SettingsPage::Viewer, "Viewer"),
-                (SettingsPage::Network, "Network"),
-                (SettingsPage::About, "About"),
+                (SettingsPage::ThisApp, "This app"),
+                (SettingsPage::Account, "Account"),
             ],
         );
         self.settings_page = page;
         ui.add_space(8.0);
         match page {
-            SettingsPage::Stream => self.stream_settings(ui, cfg),
-            SettingsPage::Audio => self.audio_settings(ui, cfg),
-            SettingsPage::Input => card(ui, "Mouse & keyboard", |ui| {
-                ui.label(RichText::new("When you use your own mouse, viewers' mouse input is paused until you stop.").small().color(MUTED));
-                ui.add_space(2.0);
-                t::settings_grid(ui, "input", |ui| {
-                    t::setting_label(ui, "Hand back after");
-                    t::slider(ui, &mut cfg.input.cooldown_ms, 100..=3000, 50.0, 200.0, |v| format!("{v} ms"));
-                    ui.end_row();
-                });
-                t::checkbox(ui, &mut cfg.input.block_keyboard, "Also pause viewers' keyboard while I'm using my computer");
-                t::checkbox(ui, &mut cfg.input.smooth_mouse, "Smooth viewers' mouse movement (adds a few ms)").on_hover_text(
-                    "Replays viewers' mouse movement as evenly as they made it, instead of in the bunches an uneven internet connection delivers. Steadier aim in games, for 1 to 12 ms of extra delay (it adapts to the connection).",
-                );
-            }),
-            SettingsPage::Viewer => card(ui, "Viewer windows", |ui| {
-                ui.label(RichText::new("How viewer windows you open behave.").small().color(MUTED));
-                ui.add_space(2.0);
-                t::settings_grid(ui, "viewer", |ui| {
-                    t::setting_label(ui, "Your name");
-                    let mut name = self.client.name.clone();
-                    if t::text_field(ui, &mut name, "shown to the host", 220.0).changed() {
-                        self.client.name = name;
-                        self.save_client();
-                    }
-                    ui.end_row();
-                });
-                let mut send_keys = !self.client.keep_system_keys;
-                if t::checkbox(ui, &mut send_keys, "Send system shortcuts (Windows key, Alt+Tab...) to the computer I'm viewing")
-                    .on_hover_text("When the host allows it. Ctrl+Alt+Del can't be caught: use Ctrl+Alt+End or the button in the Ctrl+Alt+O overlay.")
-                    .changed()
-                {
-                    self.client.keep_system_keys = !send_keys;
-                    self.save_client();
-                }
-                let mut tearing = self.client.allow_tearing;
-                if t::checkbox(ui, &mut tearing, "Allow tearing (lowest latency)")
-                    .on_hover_text("Show each frame the moment it arrives instead of at your screen's next refresh. Fast motion can show a seam. Also in the viewer's Ctrl+Alt+O overlay.")
-                    .changed()
-                {
-                    self.client.allow_tearing = tearing;
-                    self.save_client();
-                }
-                let mut smooth = self.client.smooth_video;
-                if t::checkbox(ui, &mut smooth, "Smooth video (evenly spaced frames)")
-                    .on_hover_text("Show frames evenly spaced instead of the moment each arrives, so an uneven internet connection doesn't make motion judder. Adds about one frame of delay. Also in the viewer's Ctrl+Alt+O overlay.")
-                    .changed()
-                {
-                    self.client.smooth_video = smooth;
-                    self.save_client();
-                }
-            }),
-            SettingsPage::Access => self.access_settings(ui, cfg),
-            SettingsPage::Network => self.network_settings(ui, cfg),
-            SettingsPage::About => self.about_settings(ui),
+            SettingsPage::Sharing => {
+                self.stream_settings(ui, cfg);
+                ui.add_space(8.0);
+                self.audio_settings(ui, cfg);
+                ui.add_space(8.0);
+                input_card(ui, cfg);
+                ui.add_space(8.0);
+                self.border_card(ui, cfg);
+            }
+            SettingsPage::Access => {
+                self.access_settings(ui, cfg);
+                ui.add_space(8.0);
+                self.network_settings(ui, cfg);
+            }
+            SettingsPage::ThisApp => {
+                self.viewer_card(ui);
+                ui.add_space(8.0);
+                self.about_settings(ui);
+            }
+            SettingsPage::Account => self.account_settings(ui),
         }
+    }
+
+    fn viewer_card(&mut self, ui: &mut egui::Ui) {
+        card(ui, "Viewer windows", |ui| {
+            ui.label(RichText::new("How viewer windows you open behave.").small().color(MUTED));
+            ui.add_space(2.0);
+            t::settings_grid(ui, "viewer", |ui| {
+                t::setting_label(ui, "Your name");
+                let mut name = self.client.name.clone();
+                if t::text_field(ui, &mut name, "shown to the host", 220.0).changed() {
+                    self.client.name = name;
+                    self.save_client();
+                }
+                ui.end_row();
+            });
+            let mut send_keys = !self.client.keep_system_keys;
+            if t::checkbox(ui, &mut send_keys, "Send system shortcuts (Windows key, Alt+Tab...) to the computer I'm viewing")
+                .on_hover_text("When the host allows it. Ctrl+Alt+Del can't be caught: use Ctrl+Alt+End or the button in the Ctrl+Alt+O overlay.")
+                .changed()
+            {
+                self.client.keep_system_keys = !send_keys;
+                self.save_client();
+            }
+            let mut tearing = self.client.allow_tearing;
+            if t::checkbox(ui, &mut tearing, "Allow tearing (lowest latency)")
+                .on_hover_text("Show each frame the moment it arrives instead of at your screen's next refresh. Fast motion can show a seam. Also in the viewer's Ctrl+Alt+O overlay.")
+                .changed()
+            {
+                self.client.allow_tearing = tearing;
+                self.save_client();
+            }
+            let mut smooth = self.client.smooth_video;
+            if t::checkbox(ui, &mut smooth, "Smooth video (evenly spaced frames)")
+                .on_hover_text("Show frames evenly spaced instead of the moment each arrives, so an uneven internet connection doesn't make motion judder. Adds about one frame of delay. Also in the viewer's Ctrl+Alt+O overlay.")
+                .changed()
+            {
+                self.client.smooth_video = smooth;
+                self.save_client();
+            }
+        });
     }
 
     /// Devices let in without asking, each with Revoke.
     fn trusted_card(&mut self, ui: &mut egui::Ui) {
         let Some(s) = self.service.clone() else { return };
         let trust = &s.state.trust;
+        let mut asked = None;
         card(ui, "Trusted devices", |ui| {
             ui.label(
                 RichText::new("These connect, control this PC and turn it off without asking. Revoking works at once, even while they're connected.")
@@ -1115,27 +655,19 @@ impl App {
             if list.is_empty() {
                 ui.label(RichText::new("None. When a device asks to connect or pair, choose Always trust.").color(MUTED));
             }
-            let ago = |t: u64| {
-                let secs = crate::host::trust::now().saturating_sub(t);
-                match secs / 86_400 {
-                    0 if secs < 60 => "just now".to_string(),
-                    0 => format!("{} ago", how_long(Duration::from_secs(secs))),
-                    1 => "yesterday".to_string(),
-                    d => format!("{d} days ago"),
-                }
-            };
+            let mut revoke = None;
             for d in list {
-                let detail = match d.last_seen {
-                    Some(seen) => format!("last here {}", ago(seen)),
-                    None => format!("trusted {}, not used yet", ago(d.added)),
-                };
-                let (row, revoke) = t::list_row(ui, None, &d.name, &detail, MUTED, |ui| t::small_button(ui, "Revoke").clicked());
+                let (row, clicked) = t::list_row(ui, None, &d.name, &trusted_since(&d), MUTED, |ui| t::small_button(ui, "Revoke").clicked());
                 row.on_hover_text(format!("Trusted {}\nKey {}", ago(d.added), d.fingerprint));
-                if revoke {
-                    trust.revoke(&d.fingerprint);
+                if clicked {
+                    revoke = Some(d);
                 }
             }
+            asked = revoke;
         });
+        if let Some(d) = asked {
+            self.ask_revoke(&d);
+        }
     }
 
     /// What viewers may reach beyond ordinary windows, and the system helper
@@ -1165,8 +697,6 @@ impl App {
         self.helper_card(ui, &cfg.access.effective());
         ui.add_space(8.0);
         self.clipboard_card(ui, cfg);
-        ui.add_space(8.0);
-        self.border_card(ui, cfg);
     }
 
     /// Copy and paste between this PC and viewers (files included).
@@ -1369,7 +899,7 @@ impl App {
         });
     }
 
-    /// One list of apps, each streamed or private, plus what new apps get.
+    /// One list of apps, each streamed or not, plus what new apps get.
     fn audio_settings(&mut self, ui: &mut egui::Ui, cfg: &mut HostConfig) {
         let service = self.service.clone();
         card(ui, "Audio", |ui| {
@@ -1396,8 +926,8 @@ impl App {
                 });
                 ui.label(
                     RichText::new(match f.mode {
-                        FilterMode::Exclude => "Apps are streamed unless you make them private below (e.g. voice chat, so callers don't hear themselves).",
-                        FilterMode::Include => "Apps stay private unless you choose to stream them below.",
+                        FilterMode::Exclude => "Apps are streamed unless you untick them below (e.g. voice chat, so callers don't hear themselves).",
+                        FilterMode::Include => "Apps stay private unless you tick them below.",
                     })
                     .small()
                     .color(MUTED),
@@ -1427,18 +957,9 @@ impl App {
                     let listed = f.contains(&name);
                     let streamed = default_streamed != listed;
                     let color = if detail == "playing" { ACCENT } else { MUTED };
-                    let (_, want) = t::list_row(ui, None, &name, detail, color, |ui| {
-                        let private = t::small_toggle(ui, !streamed, "Private").clicked();
-                        let stream = t::small_toggle(ui, streamed, "Streamed").clicked();
-                        if private {
-                            Some(false)
-                        } else if stream {
-                            Some(true)
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(want) = want.filter(|w| *w != streamed) {
+                    let mut want = streamed;
+                    t::list_row(ui, None, &name, detail, color, |ui| t::checkbox(ui, &mut want, "Streamed"));
+                    if want != streamed {
                         if default_streamed != want {
                             f.add(&name);
                         } else {
@@ -1697,112 +1218,41 @@ impl App {
     }
 }
 
-/// What a click on a computer row asks for.
-#[derive(Clone, Copy)]
-enum RowAct {
-    Connect,
-    /// Cancel a connection attempt, or disconnect.
-    Close,
-    /// Drop a finished viewer window from the list.
-    Remove,
-    TrustNew,
-    /// Show or hide its controls.
-    Controls,
-    /// Forget a recent address.
-    Forget,
-}
-
-/// Which computer a row is about.
-enum RowTarget {
-    Session(u64),
-    Direct(String),
-    Friend(String, u64, String),
-}
-
-/// A computer in the Computers list, with its viewer window's state (if one
-/// is open) and the buttons that fit it. `controls`: whether they show, if it
-/// has any.
-fn computer_row(
-    ui: &mut egui::Ui,
-    title: &str,
-    detail: &str,
-    sess: Option<&ViewerSession>,
-    forget: bool,
-    removable: bool,
-    controls: Option<bool>,
-) -> Option<RowAct> {
-    let status = sess.map(|s| s.status());
-    let mismatch = matches!(&status, Some(SessionStatus::Closed(r)) if launcher::is_fingerprint_mismatch(r));
-    let (dot, state, color): (Option<egui::Color32>, String, egui::Color32) = match &status {
-        None => (None, String::new(), MUTED),
-        Some(SessionStatus::Connecting) => (Some(WARN), "connecting...".into(), MUTED),
-        Some(SessionStatus::Waiting(code)) => (Some(WARN), format!("waiting for them to let you in, code {code}"), WARN),
-        Some(SessionStatus::Connected { .. }) => (Some(GOOD), "connected".into(), GOOD),
-        Some(SessionStatus::Closed(_)) if mismatch => (Some(BAD), "identity changed".into(), BAD),
-        Some(SessionStatus::Closed(reason)) => {
-            let reason = reason.trim_start_matches("host closed: ").trim_start_matches("host refused: ");
-            let short: String = reason.chars().take(30).collect();
-            let short = if short.len() < reason.len() { format!("{}...", short.trim_end()) } else { short };
-            (Some(egui::Color32::from_gray(90)), short, MUTED)
-        }
-    };
-    let text = match (detail.is_empty(), state.is_empty()) {
-        (_, true) => detail.to_string(),
-        (true, false) => state,
-        (false, false) => format!("{detail} - {state}"),
-    };
-    let (row, act) = t::list_row(ui, dot, title, &text, color, |ui| {
-        let mut act = None;
-        match &status {
-            None => {
-                if t::small_button(ui, "Connect").on_hover_text("They'll be asked to let you in.").clicked() {
-                    act = Some(RowAct::Connect);
-                }
-            }
-            Some(SessionStatus::Connecting | SessionStatus::Waiting(_)) => {
-                if t::small_button(ui, "Cancel").clicked() {
-                    act = Some(RowAct::Close);
-                }
-            }
-            Some(SessionStatus::Connected { .. }) => {
-                if t::small_button(ui, "Disconnect").clicked() {
-                    act = Some(RowAct::Close);
-                }
-            }
-            Some(SessionStatus::Closed(_)) => {
-                if mismatch {
-                    if t::small_button(ui, "Trust new identity")
-                        .on_hover_text("Only if you know this computer was reinstalled or its keys were reset.")
-                        .clicked()
-                    {
-                        act = Some(RowAct::TrustNew);
-                    }
-                } else if t::small_button(ui, "Connect").clicked() {
-                    act = Some(RowAct::Connect);
-                }
-                if removable && t::small_button(ui, "Remove").clicked() {
-                    act = Some(RowAct::Remove);
-                }
-            }
-        }
-        let open = status.as_ref().is_some_and(|s| s.is_open());
-        if forget && !open && t::small_button(ui, "Forget").clicked() {
-            act = Some(RowAct::Forget);
-        }
-        if let Some(on) = controls {
-            if t::small_toggle(ui, on, "Controls").on_hover_text("Sleep, turn off, displays and more, without opening its screen.").clicked() {
-                act = Some(RowAct::Controls);
-            }
-        }
-        act
-    });
-    if let Some(SessionStatus::Closed(reason)) = &status {
-        row.on_hover_text(reason);
-    }
-    act
-}
-
 /// "just now", "12 min", "2 h 5 min".
+fn input_card(ui: &mut egui::Ui, cfg: &mut HostConfig) {
+    card(ui, "Mouse & keyboard", |ui| {
+        ui.label(RichText::new("When you use your own mouse, viewers' mouse input is paused until you stop.").small().color(MUTED));
+        ui.add_space(2.0);
+        t::settings_grid(ui, "input", |ui| {
+            t::setting_label(ui, "Hand back after");
+            t::slider(ui, &mut cfg.input.cooldown_ms, 100..=3000, 50.0, 200.0, |v| format!("{v} ms"));
+            ui.end_row();
+        });
+        t::checkbox(ui, &mut cfg.input.block_keyboard, "Also pause viewers' keyboard while I'm using my computer");
+        t::checkbox(ui, &mut cfg.input.smooth_mouse, "Smooth viewers' mouse movement (adds a few ms)").on_hover_text(
+            "Replays viewers' mouse movement as evenly as they made it, instead of in the bunches an uneven internet connection delivers. Steadier aim in games, for 1 to 12 ms of extra delay (it adapts to the connection).",
+        );
+    });
+}
+
+/// A time in Unix seconds, as "3 days ago".
+fn ago(t: u64) -> String {
+    let secs = crate::host::trust::now().saturating_sub(t);
+    match secs / 86_400 {
+        0 if secs < 60 => "just now".to_string(),
+        0 => format!("{} ago", how_long(Duration::from_secs(secs))),
+        1 => "yesterday".to_string(),
+        d => format!("{d} days ago"),
+    }
+}
+
+fn trusted_since(d: &crate::host::trust::TrustedDevice) -> String {
+    match d.last_seen {
+        Some(seen) => format!("Last here {}.", ago(seen)),
+        None => format!("Trusted {}, not used yet.", ago(d.added)),
+    }
+}
+
 fn how_long(d: Duration) -> String {
     let m = d.as_secs() / 60;
     match m {
@@ -1868,6 +1318,10 @@ fn saver<T: Send + 'static>(save: impl Fn(&T) -> Result<()> + Send + 'static) ->
 
 /// Keep this PC's LAN address up to date without touching the network in a frame.
 fn lan_ip_watcher() -> Arc<Mutex<Option<IpAddr>>> {
+    // For screenshots: an address to show instead of the real one.
+    if let Some(fake) = std::env::var("ODINS_MIRROR_TEST_ADDRESS").ok().and_then(|s| s.parse().ok()) {
+        return Arc::new(Mutex::new(Some(fake)));
+    }
     let ip = Arc::new(Mutex::new(crate::host::local_ip()));
     let w = ip.clone();
     std::thread::Builder::new()

@@ -1497,6 +1497,6 @@ async fn take_ticket(state: &HostState, ticket: &str) -> Option<String> {
     None
 }
 
-fn hostname() -> String {
+pub fn hostname() -> String {
     std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "host".into())
 }

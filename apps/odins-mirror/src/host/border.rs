@@ -1,5 +1,5 @@
 //! A coloured frame around each screen someone is watching, so the person at
-//! this PC is reminded it's being seen (Settings > Access > Sharing border).
+//! this PC is reminded it's being seen (Settings > Sharing > Sharing border).
 //!
 //! Windows: one small always-on-top window per watched monitor, cut to a
 //! frame with a window region. Clicks pass straight through it, it never

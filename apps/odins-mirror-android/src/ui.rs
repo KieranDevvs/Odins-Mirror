@@ -309,7 +309,7 @@ impl App {
                 card(ui, "Pair with a computer", |ui| {
                     note(ui, "Computer's address", MUTED);
                     field(ui, &mut self.address, "e.g. 192.168.1.20");
-                    note(ui, "It's on the computer, in the This PC tab.", MUTED);
+                    note(ui, "It's on the computer, under This PC on its Computers tab.", MUTED);
                     ui.add_space(6.0);
                     note(ui, "This phone's name", MUTED);
                     if field(ui, &mut name, "shown to the computer") {
