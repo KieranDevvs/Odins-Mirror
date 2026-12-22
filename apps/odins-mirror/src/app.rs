@@ -96,6 +96,7 @@ pub fn run(opts: Options) -> Result<()> {
             let account = Account::start(&handle, client.account.clone(), move || repaint.request_repaint());
             let auto_update = !client.no_update_check;
             let mut app = App {
+                controls: crate::controls::Controls::new(handle.clone(), cc.egui_ctx.clone()),
                 rt: handle,
                 config,
                 config_path,
@@ -199,6 +200,8 @@ struct App {
     sessions: Vec<ViewerSession>,
     next_session: u64,
     connect_error: Option<String>,
+    /// Sleep, turn off and such for computers that trust this one.
+    controls: crate::controls::Controls,
 
     logo: Option<egui::TextureHandle>,
     #[cfg(windows)]
@@ -239,6 +242,9 @@ impl eframe::App for App {
         ctx.request_repaint_after(Duration::from_millis(500));
         self.poll_busy();
         self.poll_sessions();
+        if self.controls.poll(&mut self.client) {
+            self.save_client();
+        }
         self.poll_account();
         self.poll_approvals(ctx);
         self.apply_settings_when_idle(ctx);
@@ -492,14 +498,18 @@ impl App {
     /// you've used before, or a new address. Each row shows its viewer
     /// window's state, if one is open.
     fn computers_tab(&mut self, ui: &mut egui::Ui) {
-        let mut go = false;
+        let (mut go, mut pair) = (false, false);
         card(ui, "Connect by address", |ui| {
             ui.horizontal(|ui| {
-                let w = (ui.available_width() - 110.0).max(150.0);
+                let w = (ui.available_width() - 160.0).max(150.0);
                 let a = t::text_field(ui, &mut self.address, "e.g. 192.168.1.20 or my-pc.local", w);
                 go |= a.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let ready = !self.address.trim().is_empty();
                 go |= ui.add_enabled_ui(ready, |ui| t::button(ui, "Connect")).inner.clicked();
+                pair |= ui
+                    .add_enabled_ui(ready, |ui| t::button(ui, "Pair").on_hover_text("Ask that computer to trust this one, without opening its screen."))
+                    .inner
+                    .clicked();
             });
             let remembered = self.client.find(&launcher::with_default_port(&self.address)).is_some_and(|r| r.fingerprint.is_some());
             let hint = if remembered {
@@ -511,7 +521,14 @@ impl App {
             if let Some(e) = &self.connect_error {
                 ui.colored_label(BAD, e);
             }
+            // Pairing with a computer that isn't in the list below yet.
+            if !self.client.recent.iter().any(|r| self.controls.is_open(&r.address)) {
+                self.controls.show(ui, &self.client);
+            }
         });
+        if pair {
+            self.controls.pair(&launcher::with_default_port(&self.address), &self.client);
+        }
         if go && !self.address.trim().is_empty() {
             let addr = launcher::with_default_port(&self.address);
             self.launch(&addr);
@@ -543,7 +560,7 @@ impl App {
             if !others.is_empty() {
                 t::subheading(ui, "Viewer windows");
                 for s in others {
-                    if let Some(a) = computer_row(ui, &s.address, "", Some(s), false, true) {
+                    if let Some(a) = computer_row(ui, &s.address, "", Some(s), false, true, None) {
                         act = Some((a, RowTarget::Session(s.id)));
                     }
                 }
@@ -561,7 +578,7 @@ impl App {
                         let sess = self.sessions.iter().rev().find(
                             |s| matches!(&s.target, Target::Friend { friend, machine, .. } if *friend == f.username && *machine == m.id),
                         );
-                        if let Some(a) = computer_row(ui, &f.username, &m.name, sess, false, false) {
+                        if let Some(a) = computer_row(ui, &f.username, &m.name, sess, false, false, None) {
                             act = Some((a, RowTarget::Friend(f.username.clone(), m.id, m.name.clone())));
                         }
                     }
@@ -582,10 +599,14 @@ impl App {
                 ui.label(RichText::new("Computers you connect to by address appear here.").color(MUTED));
             }
             for r in &self.client.recent {
+                let controls = r.fingerprint.is_some().then(|| self.controls.is_open(&r.address));
                 let sess = self.sessions.iter().rev().find(|s| !s.is_friend() && s.address == r.address);
                 let (title, detail) = if r.host_name.is_empty() { (r.address.as_str(), "") } else { (r.host_name.as_str(), r.address.as_str()) };
-                if let Some(a) = computer_row(ui, title, detail, sess, true, false) {
+                if let Some(a) = computer_row(ui, title, detail, sess, true, false, controls) {
                     act = Some((a, RowTarget::Direct(r.address.clone())));
+                }
+                if self.controls.is_open(&r.address) {
+                    self.controls.show(ui, &self.client);
                 }
             }
         });
@@ -646,8 +667,16 @@ impl App {
                 }
                 relaunch(self, &target);
             }
+            RowAct::Controls => {
+                if let RowTarget::Direct(addr) = &target {
+                    self.controls.toggle(addr);
+                }
+            }
             RowAct::Forget => {
                 if let RowTarget::Direct(addr) = &target {
+                    if self.controls.is_open(addr) {
+                        self.controls.close();
+                    }
                     self.client.forget(addr);
                     self.save_client();
                 }
@@ -1677,6 +1706,8 @@ enum RowAct {
     /// Drop a finished viewer window from the list.
     Remove,
     TrustNew,
+    /// Show or hide its controls.
+    Controls,
     /// Forget a recent address.
     Forget,
 }
@@ -1689,8 +1720,17 @@ enum RowTarget {
 }
 
 /// A computer in the Computers list, with its viewer window's state (if one
-/// is open) and the buttons that fit it.
-fn computer_row(ui: &mut egui::Ui, title: &str, detail: &str, sess: Option<&ViewerSession>, forget: bool, removable: bool) -> Option<RowAct> {
+/// is open) and the buttons that fit it. `controls`: whether they show, if it
+/// has any.
+fn computer_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    detail: &str,
+    sess: Option<&ViewerSession>,
+    forget: bool,
+    removable: bool,
+    controls: Option<bool>,
+) -> Option<RowAct> {
     let status = sess.map(|s| s.status());
     let mismatch = matches!(&status, Some(SessionStatus::Closed(r)) if launcher::is_fingerprint_mismatch(r));
     let (dot, state, color): (Option<egui::Color32>, String, egui::Color32) = match &status {
@@ -1748,6 +1788,11 @@ fn computer_row(ui: &mut egui::Ui, title: &str, detail: &str, sess: Option<&View
         let open = status.as_ref().is_some_and(|s| s.is_open());
         if forget && !open && t::small_button(ui, "Forget").clicked() {
             act = Some(RowAct::Forget);
+        }
+        if let Some(on) = controls {
+            if t::small_toggle(ui, on, "Controls").on_hover_text("Sleep, turn off, displays and more, without opening its screen.").clicked() {
+                act = Some(RowAct::Controls);
+            }
         }
         act
     });

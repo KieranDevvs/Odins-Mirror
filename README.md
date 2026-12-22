@@ -40,7 +40,7 @@
   Only the host decides, and a device is known by a key it has to prove it holds, not by a name or address.
 - **An Android app.** See and control a computer from your phone: the screen is a trackpad you can pinch to zoom,
   with a floating button for the keyboard, sound and every monitor. Or just put it to sleep, turn it off, wake it or switch its displays, without
-  connecting to its screen.
+  connecting to its screen. The desktop app can do the same to computers that trust it.
 - **Per-app audio.** Choose which apps are streamed, so voice chat stays private and callers don't hear
   themselves.
 - **Friends without IP addresses** (optional). Sign in to an identity server, add friends, connect with a click;
@@ -90,7 +90,8 @@ their own capture, input and audio backends, but haven't been run on real machin
     <td align="center" valign="middle"><img src="docs/screenshots/phone-typing.png" width="300" alt="Typing on a computer with the phone's keyboard, under its screen"><br><sub><b>Android app</b>: typing with the phone's own keyboard</sub></td>
   </tr>
   <tr>
-    <td align="center" colspan="2"><img src="docs/screenshots/phone-confirm.png" width="300" alt="The Android app asking whether to turn off a computer"><br><sub><b>Android app</b>: every action asks first</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/controls.png" alt="The desktop app's controls for a computer: sleep, lock, turn off, restart and displays, under its row"><br><sub><b>Controls</b>: power and displays of a computer that trusts this one</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-confirm.png" width="300" alt="The Android app asking whether to turn off a computer"><br><sub><b>Android app</b>: every action asks first</sub></td>
   </tr>
   <tr>
     <td align="center" colspan="2"><img src="docs/screenshots/phone.png" width="360" alt="The Android app's controls for a computer: view and control, sleep, lock, turn off, restart, and display modes"><br><sub><b>Android app</b>: power and displays, without connecting to the screen</sub></td>
@@ -107,6 +108,7 @@ their own capture, input and audio backends, but haven't been run on real machin
 - [Audio](#audio)
 - [Access: shortcuts, admin windows, UAC prompts, lock screen](#access-shortcuts-admin-windows-uac-prompts-lock-screen)
 - [Trusted devices](#trusted-devices)
+- [Power and displays](#power-and-displays)
 - [Android app](#android-app)
 - [Clipboard](#clipboard)
 - [Friends and the identity server](#friends-and-the-identity-server)
@@ -163,7 +165,7 @@ the window quit instead, untick Settings › About › **Keep running in the not
 
 | Tab | What it's for |
 |---|---|
-| **Computers** | Connect to another computer: type an address, or pick a friend's shared computer or a recent one. Each row shows its viewer window's state (connecting, waiting to be let in, connected) with the right button. |
+| **Computers** | Connect to another computer: type an address, or pick a friend's shared computer or a recent one. **Pair** asks a computer to trust this one, and **Controls** puts one that does to sleep, turns it off and more ([Power and displays](#power-and-displays)). Each row shows its viewer window's state (connecting, waiting to be let in, connected) with the right button. |
 | **This PC** | Whether this computer is shared, its addresses (with Copy buttons and **Copy invite** to send to someone), and who's watching, each with **Keyboard** and **Mouse** switches and **Disconnect**. |
 | **Friends** | Sign in, accept friend requests, add or remove friends. |
 | **Settings** | **Stream** (frame rate, bitrate, codec, encoder), **Audio**, **Input** (when your mouse takes over, smoothing viewers' mouse), **Access** (what viewers can reach, trusted devices, the clipboard, the sharing border), **Viewer** (your name, tearing, smooth video, shortcuts), **Network** (port, router forwarding) and **About** (updates, the tray). |
@@ -325,7 +327,8 @@ A trusted device connects without anyone being asked, with full access, and can 
 or switch its displays at any time. It's meant for your own devices, and for friends' computers whose owners
 trust you with them.
 
-**To trust one**, pair from the [Android app](#android-app), or connect from another computer as usual. The
+**To trust one**, pair from the [Android app](#android-app), or from another computer with **Pair** in its Computers
+tab (or just connect from it as usual). The
 request in the app window has **Always trust...**, which shows a code. Check that the device shows the same one,
 then choose **Codes match, trust it**. **To stop**, use **Revoke** in Settings › Access › Trusted devices: it
 takes effect at once, and cuts the device off if it's connected.
@@ -349,6 +352,20 @@ How it's kept safe:
 What it can't protect against: someone using your unlocked phone, or who has copied its key off it, is you until
 you revoke it. And anyone you give full keyboard and mouse control can do whatever you can on the PC, including
 editing its files. Trust devices you control, and revoke the ones you lose.
+
+### Power and displays
+
+A device you've [trusted](#trusted-devices) can do these to the computer without opening its screen, so it's quick and
+nobody there sees a viewer. In the desktop app they're under **Controls**, on the computer's row in the Computers tab;
+in the Android app, on the computer's page:
+
+- **Sleep**, **Lock**, **Turn off** and **Restart**. The last two can force programs with unsaved work to close.
+- **Displays**: first only, second only, extend or duplicate (as Win+P does), or **Screens off**.
+- **Wake up** when it doesn't answer, by Wake-on-LAN. That works on the same network, if it's turned on in the
+  computer's firmware and network adapter settings.
+
+Everything but waking asks you to confirm first, and a double click or tap doesn't count as a yes. In the desktop app
+these work for computers you reach by address, not yet for friends' computers through the identity server.
 
 ### Android app
 
@@ -379,14 +396,7 @@ decoder gives no picture, the app tries another way of decoding by itself. The v
 background, and comes back with it. The on-screen keyboard can only type what's on a US keyboard: letters like é and
 signs like £ don't arrive.
 
-The rest needs no connection to the screen, so it's quick and nobody at the computer sees a viewer:
-
-- **Sleep**, **Lock**, **Turn off** and **Restart**. The last two can force programs with unsaved work to close.
-- **Displays**: first only, second only, extend or duplicate (as Win+P does), or **Screens off**.
-- **Wake up** when it doesn't answer, by Wake-on-LAN. That works on the same network, if it's turned on in the
-  computer's firmware and network adapter settings.
-
-Everything but waking asks you to confirm first, and a double tap doesn't count as a yes.
+The computer's page also has its [power and displays](#power-and-displays), without connecting to the screen.
 
 Build it with `scripts/build-android.sh` ([Building](#building)) and install `dist/Odins-Mirror-Android.apk`. In
 its **Pair** tab, type the address from the computer's This PC tab, then compare the codes as
@@ -660,9 +670,9 @@ it still needs trying over a real internet connection, as do the viewer-drawn po
 with real games. Video repair data and the loss-tolerant congestion control were measured over the same
 throttled link (figures above).
 
-Trusted devices and the Android app are new. Pairing, refusing untrusted and impostor devices, revoking (also while
+Trusted devices, power and display controls and the Android app are new. Pairing, refusing untrusted and impostor devices, revoking (also while
 connected), and the sleep, turn off, display and screens off commands were tested against a real host over loopback
-and from an Android 15 emulator, but with the commands logged rather than carried out: really sleeping, turning
+from an Android 15 emulator and from a second copy of the desktop app, but with the commands logged rather than carried out: really sleeping, turning
 off, restarting, locking, switching displays and waking still need trying. The phone's viewer (video, touch, typing,
 switching screens, rotating, going to the background, and being revoked while watching) was tested from the same
 emulator with a test picture and logged input; its sound was received but not listened to. Its video also

@@ -45,7 +45,7 @@ $last = git describe --tags --abbrev=0 2>$null
 if ($last -and -not $SkipDocsCheck) {
     $changed = git diff --name-only $last HEAD
     $code = $changed | Where-Object { $_ -match '^(apps|crates)/' }
-    $ui = $changed | Where-Object { $_ -match '^(apps/odins-mirror/src/(app|approval_popup|setup|tray)\.rs|apps/odins-mirror-android/src/(ui|watch)\.rs|crates/om-ui/src/lib\.rs)$' }
+    $ui = $changed | Where-Object { $_ -match '^(apps/odins-mirror/src/(app|approval_popup|setup|tray)\.rs|apps/odins-mirror-android/src/(ui|watch|controls)\.rs|crates/om-ui/src/lib\.rs)$' }
     if ($code -and -not ($changed -contains "README.md")) {
         throw "Code changed since $last but README.md didn't. Document the new features first (or -SkipDocsCheck)."
     }

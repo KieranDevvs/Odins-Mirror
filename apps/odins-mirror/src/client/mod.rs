@@ -322,7 +322,7 @@ struct Net {
 }
 
 /// This device's own key, which hosts know it by.
-fn our_identity() -> Result<om_net::Identity> {
+pub fn our_identity() -> Result<om_net::Identity> {
     om_net::Identity::load_or_generate(&crate::config_dir(), om_net::Identity::CLIENT).context("this device's key")
 }
 

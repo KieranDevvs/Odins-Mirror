@@ -64,6 +64,8 @@ pub struct RecentHost {
     /// Remembered after the first successful connection and required from
     /// then on, so a different machine can't impersonate this host.
     pub fingerprint: Option<String>,
+    /// Its network adapters, to wake it with (known once it trusts this PC).
+    pub wake: Vec<[u8; 6]>,
 }
 
 impl ClientConfig {

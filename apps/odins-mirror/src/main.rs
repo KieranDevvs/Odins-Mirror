@@ -15,6 +15,7 @@ mod update;
 mod branding;
 mod client;
 mod clipboard;
+mod controls;
 mod host;
 mod keys;
 mod launcher;
