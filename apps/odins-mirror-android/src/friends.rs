@@ -1,23 +1,16 @@
 //! The account: signing in, friends with what they share, and requests. The
 //! same things, in the same words, as in the desktop app.
 
-use egui::{RichText, Ui};
+use egui::Ui;
 use om_friends::account::{Cmd, Phase};
 use om_proto::identity::{FriendList, Machine};
 use om_ui::menu::{self, Item, Menu};
 use om_ui::modal::Question;
 use om_ui::{self as t, card, card_head, list_item, pill, ListItem, BAD, GOOD, MUTED, WARN};
 
+use crate::clip;
 use crate::model::{At, Computer, Place};
 use crate::ui::{note, wide, Act, App, Page, Sure};
-
-/// What's typed in the sign-in form.
-#[derive(Default)]
-pub struct SignIn {
-    server: String,
-    username: String,
-    password: String,
-}
 
 /// Can't be a username (letters, digits, dots, dashes, underscores).
 pub fn only_an_address(s: &str) -> bool {
@@ -161,8 +154,12 @@ impl App {
     pub(crate) fn account(&mut self, ui: &mut Ui) {
         let st = self.model.account.state();
         let account = self.model.get().signed_in.clone().filter(|_| st.phase != Phase::SigningIn);
-        let Some(acc) = account else { return self.sign_in_form(ui) };
-        self.sign_in.password.clear();
+        let Some(acc) = account else {
+            if let Some(c) = self.account_form.signed_out(ui, &st) {
+                self.model.account.send(c);
+            }
+            return;
+        };
         card(ui, "Account", |ui| {
             let (state, color) = match &st.phase {
                 Phase::Online => ("Online", GOOD),
@@ -180,50 +177,12 @@ impl App {
                 self.model.account.send(Cmd::SignOut);
             }
         });
-    }
-
-    fn sign_in_form(&mut self, ui: &mut Ui) {
-        let st = self.model.account.state();
-        let busy = st.phase == Phase::SigningIn;
-        let mut register = None;
-        let f = &mut self.sign_in;
-        card(ui, "Sign in", |ui| {
-            note(ui, "Optional. Sign in to see your friends and connect to their computers and phones without addresses.", MUTED);
-            ui.add_space(4.0);
-            let w = ui.available_width() - 16.0;
-            note(ui, "Server", MUTED);
-            t::text_field(ui, &mut f.server, "e.g. id.example.com", w);
-            note(ui, "Username", MUTED);
-            t::text_field(ui, &mut f.username, "letters, digits, . - _", w);
-            note(ui, "Password", MUTED);
-            let p = t::password_field(ui, &mut f.password, "at least 8 characters", w);
-            if p.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                register = Some(false);
-            }
-            ui.add_space(6.0);
-            let ready = !busy && ![&f.server, &f.username, &f.password].iter().any(|s| s.trim().is_empty());
-            ui.add_enabled_ui(ready, |ui| {
-                if wide(ui, "Sign in", Some(GOOD)) {
-                    register = Some(false);
-                }
-                if wide(ui, "Create account", None) {
-                    register = Some(true);
-                }
-            });
-            if busy {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(16.0).color(MUTED));
-                    ui.label(RichText::new("Contacting the server...").color(MUTED));
-                });
-            }
-            if let Some(n) = &st.notice {
-                note(ui, n.as_str(), BAD);
-            }
-            register = register.filter(|_| ready);
-        });
-        if let Some(register) = register {
-            let (server, username) = (f.server.trim().to_string(), f.username.trim().to_string());
-            self.model.account.send(Cmd::SignIn { server, username, password: f.password.clone(), register });
+        if self.account_form.server.is_empty() {
+            self.account_form.server = acc.server.clone(); // for signing in again
+        }
+        let saver = clip::can_save().then_some(&clip::DOWNLOADS);
+        if let Some(c) = self.account_form.signed_in(ui, &st, &acc.server, &acc.username, saver) {
+            self.model.account.send(c);
         }
     }
 }

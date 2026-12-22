@@ -116,9 +116,7 @@ pub fn run(opts: Options) -> Result<()> {
                 seen_approvals: HashSet::new(),
                 hwnd: Arc::new(AtomicIsize::new(0)),
                 new_app: String::new(),
-                id_server: client.account.as_ref().map(|a| a.server.clone()).unwrap_or_default(),
-                id_username: String::new(),
-                id_password: String::new(),
+                account_form: t::account::Form::new(client.account.as_ref().map(|a| a.server.clone()).unwrap_or_default()),
                 account,
                 client,
                 address: String::new(),
@@ -183,9 +181,7 @@ struct App {
 
     /// Identity server sign-in (optional).
     account: Account,
-    id_server: String,
-    id_username: String,
-    id_password: String,
+    account_form: t::account::Form,
 
     client: ClientConfig,
     address: String,
@@ -521,9 +517,6 @@ impl App {
     fn poll_account(&mut self) {
         if self.account.saved.has_changed().unwrap_or(false) {
             let saved = self.account.saved.borrow_and_update().clone();
-            if saved.is_some() {
-                self.id_password.clear();
-            }
             self.client.account = saved;
             self.save_client();
         }
@@ -542,7 +535,9 @@ impl App {
     fn account_settings(&mut self, ui: &mut egui::Ui) {
         let st = self.account.state();
         let Some(acc) = self.client.account.clone().filter(|_| st.phase != Phase::SigningIn) else {
-            self.sign_in_card(ui, &st);
+            if let Some(c) = self.account_form.signed_out(ui, &st) {
+                self.account.send(c);
+            }
             return;
         };
         card(ui, "Account", |ui| {
@@ -561,6 +556,9 @@ impl App {
             });
             ui.label(RichText::new("Your friends and their computers are on the Computers tab. Add someone there by their username.").color(MUTED));
         });
+        if let Some(c) = self.account_form.signed_in(ui, &st, &acc.server, &acc.username, Some(&om_clip::transfers::DOWNLOADS)) {
+            self.account.send(c);
+        }
     }
 
     // ------------------------------------------------------------ settings tab
@@ -1174,58 +1172,6 @@ impl App {
                 ui.label(RichText::new("The new port applies as soon as nobody is watching.").small().color(WARN));
             }
         });
-    }
-
-    fn sign_in_card(&mut self, ui: &mut egui::Ui, st: &om_friends::account::AccountState) {
-        let busy = st.phase == Phase::SigningIn;
-        let mut action = None;
-        card(ui, "Sign in", |ui| {
-            ui.label(
-                RichText::new("Optional. Sign in to see your friends and connect to their computers without addresses.")
-                    .small()
-                    .color(MUTED),
-            );
-            ui.add_space(4.0);
-            t::settings_grid(ui, "signin", |ui| {
-                t::setting_label(ui, "Server");
-                t::text_field(ui, &mut self.id_server, "e.g. id.example.com", 260.0);
-                ui.end_row();
-                t::setting_label(ui, "Username");
-                t::text_field(ui, &mut self.id_username, "letters, digits, . - _", 260.0);
-                ui.end_row();
-                t::setting_label(ui, "Password");
-                let p = t::password_field(ui, &mut self.id_password, "at least 8 characters", 260.0);
-                if p.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    action = Some(false);
-                }
-                ui.end_row();
-            });
-            ui.add_space(4.0);
-            let ready = !busy && !self.id_server.trim().is_empty() && !self.id_username.trim().is_empty() && !self.id_password.is_empty();
-            ui.horizontal(|ui| {
-                if ui.add_enabled_ui(ready, |ui| t::button(ui, "Sign in")).inner.clicked() {
-                    action = Some(false);
-                }
-                if ui.add_enabled_ui(ready, |ui| t::button(ui, "Create account")).inner.clicked() {
-                    action = Some(true);
-                }
-                if busy {
-                    ui.add(egui::Spinner::new().size(16.0).color(MUTED));
-                    ui.label(RichText::new("Contacting the server...").color(MUTED));
-                }
-            });
-            if let Some(n) = &st.notice {
-                ui.colored_label(BAD, n);
-            }
-        });
-        if let Some(register) = action.filter(|_| !busy && !self.id_password.is_empty()) {
-            self.account.send(AccountCmd::SignIn {
-                server: self.id_server.trim().to_string(),
-                username: self.id_username.trim().to_string(),
-                password: self.id_password.clone(),
-                register,
-            });
-        }
     }
 
     fn save_client(&self) {

@@ -48,6 +48,8 @@ struct Inner {
     per_ip: HashMap<IpAddr, usize>,
     connections: usize,
     limits: HashMap<IpAddr, Limit>,
+    /// Recovery codes shown to someone who hasn't said they kept it yet.
+    unconfirmed: HashMap<String, TokenHash>,
 }
 
 struct Session {
@@ -84,6 +86,7 @@ impl Hub {
                 per_ip: HashMap::new(),
                 connections: 0,
                 limits: HashMap::new(),
+                unconfirmed: HashMap::new(),
             }),
             dirty: Notify::new(),
             hash_gate: Semaphore::new(1),
@@ -188,6 +191,7 @@ impl Hub {
             i.sessions.insert(sid, Session { user: user.clone(), token, tx: tx.clone(), hosting: None });
             i.by_user.entry(user.clone()).or_default().push(sid);
             let _ = tx.send(IdEvent::Friends(i.friend_list(&user)));
+            let _ = tx.send(i.account_info(&user));
             if first_session {
                 i.notify_friends_of(&user);
             }
@@ -224,7 +228,13 @@ impl Hub {
         let result = async {
             loop {
                 // Silence for three pings: the client (or the path to it) is gone.
-                let msg = match tokio::time::timeout(PING_EVERY * 3, stream.next()).await {
+                let next = tokio::select! {
+                    biased;
+                    // Signed out from elsewhere.
+                    _ = tx.closed() => break,
+                    m = tokio::time::timeout(PING_EVERY * 3, stream.next()) => m,
+                };
+                let msg = match next {
                     Err(_) => bail!("{user}: no response"),
                     Ok(None) | Ok(Some(Ok(Message::Close(_)))) => break,
                     Ok(Some(Err(e))) => return Err(e.into()),
@@ -232,6 +242,15 @@ impl Hub {
                 };
                 let Message::Binary(b) = msg else { continue };
                 let req: IdRequest = om_proto::decode(&b)?;
+                if !self.inner.lock().unwrap().db.is_signed_in(&user, &token) {
+                    break;
+                }
+                if let IdRequest::ChangePassword { .. } | IdRequest::NewRecoveryCode { .. } | IdRequest::ConfirmRecoveryCode { .. } = req {
+                    if let Err(reason) = self.account(ip, &user, &token, req, &tx).await {
+                        let _ = tx.send(IdEvent::AccountRefused { reason });
+                    }
+                    continue;
+                }
                 if !self.handle(sid, &user, req, &tx) {
                     break;
                 }
@@ -309,19 +328,137 @@ impl Hub {
                     }
                     i.db.users.get(&name).map(|u| u.hash.clone())
                 };
-                let ok = self.verify(password, stored).await;
+                let ok = self.verify(password, stored.clone()).await;
                 if !ok {
                     self.inner.lock().unwrap().limit(ip).login_fails += 1;
                     tokio::time::sleep(Duration::from_millis(800)).await;
                     return Err("Wrong username or password.".into());
                 }
                 let mut i = self.inner.lock().unwrap();
+                if i.db.users.get(&name).map(|u| &u.hash) != stored.as_ref() {
+                    return Err("Wrong username or password.".into()); // changed meanwhile
+                }
                 let token = i.db.issue_token(&name);
                 drop(i);
                 self.mark_dirty();
                 Ok((name, db::hash_token(&token), Some(token)))
             }
+            IdRequest::Recover { username, code, password } => self.recover(ip, &username, &code, password).await,
             _ => Err("Sign in first.".into()),
+        }
+    }
+
+    /// A new password for someone with a code, their own or one from whoever
+    /// runs the server.
+    async fn recover(&self, ip: IpAddr, username: &str, code: &str, password: String) -> Result<(String, TokenHash, Option<String>), String> {
+        let name = normalise_username(username);
+        check_password(&password)?;
+        if self.inner.lock().unwrap().limit(ip).login_fails >= LOGIN_FAILS_PER_WINDOW {
+            return Err("Too many wrong codes. Try again in a few minutes.".into());
+        }
+        let code = db::hash_token(&normalise_code(code));
+        let dir = self.db_path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
+        // `name` becomes part of a file's name: only ever a real account's.
+        let (known, own) = {
+            let i = self.inner.lock().unwrap();
+            let u = i.db.users.get(&name);
+            (u.is_some(), u.is_some_and(|u| u.recovery == Some(code)))
+        };
+        let reset = known && db::reset_matches(&dir, &name, &code);
+        if !own && !reset {
+            self.inner.lock().unwrap().limit(ip).login_fails += 1;
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            // Doesn't say whether there's such an account.
+            return Err("Wrong username or code. A code works once, and one from whoever runs the server for an hour.".into());
+        }
+        let hash = self.hash(password).await?;
+        let token = {
+            let mut i = self.inner.lock().unwrap();
+            // Again: someone may have used it while we were busy.
+            let used = if own { i.db.users.get(&name).is_some_and(|u| u.recovery == Some(code)) } else { db::reset_matches(&dir, &name, &code) && db::use_up_reset(&dir, &name) };
+            let Some(u) = i.db.users.get_mut(&name).filter(|_| used) else { return Err("That code was used already.".into()) };
+            (u.hash, u.recovery) = (hash, None);
+            i.unconfirmed.remove(&name);
+            let token = i.db.issue_token(&name);
+            i.sign_out_others(&name, &db::hash_token(&token), "This account's password was reset, so you were signed out here.");
+            token
+        };
+        self.save_or_retry().await;
+        tracing::info!("'{name}' set a new password with a {} code", if own { "recovery" } else { "reset" });
+        Ok((name, db::hash_token(&token), Some(token)))
+    }
+
+    /// Whoever holds a signed-in phone still has to know the password.
+    async fn check_current(&self, ip: IpAddr, user: &str, password: String) -> Result<(), String> {
+        let stored = {
+            let mut i = self.inner.lock().unwrap();
+            if i.limit(ip).login_fails >= LOGIN_FAILS_PER_WINDOW {
+                return Err("Too many wrong passwords. Try again in a few minutes.".into());
+            }
+            i.db.users.get(user).map(|u| u.hash.clone())
+        };
+        if !self.verify(password, stored).await {
+            self.inner.lock().unwrap().limit(ip).login_fails += 1;
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            return Err("That isn't your current password.".into());
+        }
+        Ok(())
+    }
+
+    async fn account(&self, ip: IpAddr, user: &str, token: &TokenHash, req: IdRequest, tx: &mpsc::UnboundedSender<IdEvent>) -> Result<(), String> {
+        let gone = || "You've been signed out.".to_string();
+        match req {
+            IdRequest::ChangePassword { old, new } => {
+                check_password(&new)?;
+                self.check_current(ip, user, old).await?;
+                let hash = self.hash(new).await?;
+                {
+                    let mut i = self.inner.lock().unwrap();
+                    if !i.db.is_signed_in(user, token) {
+                        return Err(gone());
+                    }
+                    i.db.users.get_mut(user).ok_or_else(gone)?.hash = hash;
+                    i.sign_out_others(user, token, "This account's password was changed, so you were signed out here.");
+                }
+                self.save_or_retry().await;
+                let _ = tx.send(IdEvent::PasswordChanged);
+            }
+            IdRequest::NewRecoveryCode { password } => {
+                self.check_current(ip, user, password).await?;
+                let code = db::new_code();
+                self.inner.lock().unwrap().unconfirmed.insert(user.into(), db::hash_token(&code));
+                let _ = tx.send(IdEvent::RecoveryCode { code });
+            }
+            IdRequest::ConfirmRecoveryCode { code } => {
+                {
+                    let mut i = self.inner.lock().unwrap();
+                    let hash = db::hash_token(&normalise_code(&code));
+                    if !i.db.is_signed_in(user, token) || i.unconfirmed.get(user) != Some(&hash) {
+                        return Err("That code can't be used any more. Make a new one.".into());
+                    }
+                    i.unconfirmed.remove(user);
+                    i.db.users.get_mut(user).ok_or_else(gone)?.recovery = Some(hash);
+                }
+                self.save_or_retry().await;
+                let i = self.inner.lock().unwrap();
+                for s in i.sessions.values().filter(|s| s.user == user) {
+                    let _ = s.tx.send(i.account_info(user));
+                    // Nobody should be able to make one unnoticed.
+                    if s.token != *token {
+                        let _ = s.tx.send(IdEvent::Notice { message: "A new recovery code was made for this account on another device. If that wasn't you, change your password and make a new code.".into() });
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Before saying a password or code counts from now on.
+    async fn save_or_retry(&self) {
+        if let Err(e) = self.save_now().await {
+            tracing::error!("save database: {e:#}");
+            self.mark_dirty();
         }
     }
 
@@ -365,7 +502,7 @@ impl Hub {
         };
         let mut i = self.inner.lock().unwrap();
         match req {
-            IdRequest::Register { .. } | IdRequest::Login { .. } | IdRequest::Resume { .. } => {
+            IdRequest::Register { .. } | IdRequest::Login { .. } | IdRequest::Resume { .. } | IdRequest::Recover { .. } => {
                 notice("You're already signed in.".into());
             }
             IdRequest::Logout => {
@@ -421,12 +558,27 @@ impl Hub {
                     Err(m) => notice(m),
                 }
             }
+            // `account` has these.
+            IdRequest::ChangePassword { .. } | IdRequest::NewRecoveryCode { .. } | IdRequest::ConfirmRecoveryCode { .. } => {}
         }
         true
     }
 }
 
 impl Inner {
+    fn account_info(&self, user: &str) -> IdEvent {
+        IdEvent::AccountInfo { has_recovery: self.db.users.get(user).is_some_and(|u| u.recovery.is_some()) }
+    }
+
+    /// Every device but the one signed in with `keep`.
+    fn sign_out_others(&mut self, user: &str, keep: &TokenHash, why: &str) {
+        self.db.revoke_others(user, keep);
+        for s in self.sessions.values().filter(|s| s.user == user && s.token != *keep) {
+            let _ = s.tx.send(IdEvent::Notice { message: why.into() });
+            let _ = s.tx.send(IdEvent::SignedOut);
+        }
+    }
+
     fn limit(&mut self, ip: IpAddr) -> &mut Limit {
         if self.limits.len() > 10_000 {
             self.limits.retain(|_, l| l.since.elapsed() < LIMIT_WINDOW);
@@ -530,5 +682,144 @@ where
             Some(Ok(_)) => {}
             Some(Err(e)) => return Err(e.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const IP: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    const OLD: &str = "the old password";
+    const NEW: &str = "the new password";
+
+    struct Test {
+        hub: Arc<Hub>,
+        dir: PathBuf,
+    }
+
+    impl Drop for Test {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    type In = (String, TokenHash, mpsc::UnboundedReceiver<IdEvent>, mpsc::UnboundedSender<IdEvent>);
+
+    impl Test {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("om-hub-test-{}", db::random_hex(4)));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self { hub: Hub::new(Db::default(), dir.join("identity.db"), true, 10, 10), dir }
+        }
+
+        async fn enter(&self, req: IdRequest) -> Result<In, String> {
+            let (user, token, _) = self.hub.authenticate(IP, req).await?;
+            let (tx, rx) = mpsc::unbounded_channel();
+            let id = self.hub.next_session.fetch_add(1, Ordering::Relaxed);
+            self.hub.inner.lock().unwrap().sessions.insert(id, Session { user: user.clone(), token, tx: tx.clone(), hosting: None });
+            Ok((user, token, rx, tx))
+        }
+
+        async fn login(&self, password: &str) -> Result<In, String> {
+            self.enter(IdRequest::Login { username: "odin".into(), password: password.into() }).await
+        }
+
+        async fn register(&self) -> In {
+            self.enter(IdRequest::Register { username: "odin".into(), password: OLD.into() }).await.unwrap()
+        }
+
+        async fn recover(&self, name: &str, code: &str) -> Result<In, String> {
+            self.enter(IdRequest::Recover { username: name.into(), code: code.into(), password: NEW.into() }).await
+        }
+
+        async fn ask(&self, who: &mut In, req: IdRequest) -> Result<Option<IdEvent>, String> {
+            self.hub.account(IP, &who.0, &who.1, req, &who.3).await?;
+            Ok(who.2.try_recv().ok())
+        }
+
+        async fn code(&self, who: &mut In) -> String {
+            match self.ask(who, IdRequest::NewRecoveryCode { password: OLD.into() }).await {
+                Ok(Some(IdEvent::RecoveryCode { code })) => code,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn signed_in(&self, who: &In) -> bool {
+            self.hub.inner.lock().unwrap().db.is_signed_in(&who.0, &who.1)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recovery_code_works_once_and_signs_everyone_out() {
+        let t = Test::new();
+        let mut odin = t.register().await;
+        let code = t.code(&mut odin).await;
+        // Not before it's confirmed, in case nobody saw it.
+        assert!(t.recover("odin", &code).await.is_err());
+        let got = t.ask(&mut odin, IdRequest::ConfirmRecoveryCode { code: show_code(&code) }).await;
+        assert_eq!(got, Ok(Some(IdEvent::AccountInfo { has_recovery: true })));
+        // On disk, only its hash.
+        let saved = std::fs::read(t.dir.join("identity.db")).unwrap();
+        assert!(!saved.windows(code.len()).any(|w| w == code.as_bytes()));
+
+        // Typed by hand.
+        let typed = show_code(&code).to_lowercase().replace('-', " ");
+        let back = t.recover(" Odin", &typed).await.unwrap();
+        assert!(t.signed_in(&back) && !t.signed_in(&odin));
+        assert!(matches!(odin.2.try_recv(), Ok(IdEvent::Notice { .. })));
+        assert_eq!(odin.2.try_recv(), Ok(IdEvent::SignedOut));
+        assert!(t.recover("odin", &code).await.is_err());
+        assert!(t.login(OLD).await.is_err());
+        assert!(t.login(NEW).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_reset_code_from_the_server_works_once() {
+        let t = Test::new();
+        let mut odin = t.register().await;
+        let own = t.code(&mut odin).await;
+        t.ask(&mut odin, IdRequest::ConfirmRecoveryCode { code: own.clone() }).await.unwrap();
+        let code = db::new_code();
+        db::write_reset(&t.dir, "odin", &code).unwrap();
+        assert!(t.recover("thor", &code).await.is_err());
+        assert!(t.recover("odin", &code).await.is_ok());
+        assert!(t.recover("odin", &code).await.is_err());
+        // The lost recovery code may be in someone else's hands.
+        assert!(t.recover("odin", &own).await.is_err());
+        assert!(t.login(NEW).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn changing_a_password_takes_the_old_one() {
+        let t = Test::new();
+        let mut here = t.register().await;
+        let mut there = t.login(OLD).await.unwrap();
+        let change = |old: &str, new: &str| IdRequest::ChangePassword { old: old.into(), new: new.into() };
+        assert!(t.ask(&mut here, change(NEW, NEW)).await.is_err());
+        assert!(t.ask(&mut here, change(OLD, "short")).await.is_err());
+        assert_eq!(t.ask(&mut here, change(OLD, NEW)).await, Ok(Some(IdEvent::PasswordChanged)));
+        assert!(t.signed_in(&here) && !t.signed_in(&there));
+        // Whoever was signed out can't go on meanwhile.
+        assert!(t.ask(&mut there, change(NEW, OLD)).await.is_err());
+        assert!(t.login(OLD).await.is_err());
+        assert!(t.login(NEW).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn guessing_is_stopped() {
+        tokio::time::pause();
+        let t = Test::new();
+        let mut odin = t.register().await;
+        let code = t.code(&mut odin).await;
+        t.ask(&mut odin, IdRequest::ConfirmRecoveryCode { code: code.clone() }).await.unwrap();
+        let mut said = HashSet::new();
+        for n in 0..LOGIN_FAILS_PER_WINDOW {
+            // The same words, whether or not there's such an account.
+            said.insert(t.recover(if n % 2 == 0 { "odin" } else { "../nobody" }, &db::new_code()).await.err().unwrap());
+        }
+        assert_eq!(said.len(), 1);
+        assert!(t.recover("odin", &code).await.err().unwrap().starts_with("Too many"));
+        assert!(t.login(OLD).await.is_err());
     }
 }

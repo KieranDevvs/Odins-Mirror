@@ -80,6 +80,9 @@ impl App {
         }
         ui.add_space(4.0);
 
+        if signed_in && self.account_form.reminder(ui, &st) {
+            (self.tab, self.settings_page) = (Tab::Settings, SettingsPage::Account);
+        }
         requests(ui, &list, &mut acts);
         self.this_pc(ui, cfg, &mut acts);
         ui.add_space(8.0);

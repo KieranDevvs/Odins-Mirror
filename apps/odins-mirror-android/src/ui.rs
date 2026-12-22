@@ -12,7 +12,7 @@ use om_ui::menu::{self, Item};
 use om_ui::modal::Question;
 use om_ui::{self as t, card, list_item, pill, ListItem, BACK, BAD, GOOD, MUTED, TEXT, WARN};
 
-use crate::friends::{self, only_an_address, shared_by, SignIn};
+use crate::friends::{self, only_an_address, shared_by};
 use crate::model::{At, Computer, Model, Pairing, Place};
 use crate::phone::{self, Do};
 use crate::share::{self, Share};
@@ -84,7 +84,7 @@ pub struct App {
     asking: Option<(Question, Sure)>,
     share: Share,
     page: Page,
-    pub(crate) sign_in: SignIn,
+    pub(crate) account_form: t::account::Form,
     pub(crate) show_offline: bool,
 }
 
@@ -179,19 +179,22 @@ fn state_of(l: &Live) -> (&'static str, Color32) {
 
 impl App {
     pub fn new(model: Model, system: System, icon: Option<egui::TextureHandle>) -> Self {
-        Self { model, system, watch: None, icon, tab: Tab::Computers, address: String::new(), force: false, asking: None, share: Share::default(), page: Page::Sharing, sign_in: SignIn::default(), show_offline: false }
+        Self { model, system, watch: None, icon, tab: Tab::Computers, address: String::new(), force: false, asking: None, share: Share::default(), page: Page::Sharing, account_form: Default::default(), show_offline: false }
     }
 
     fn list(&mut self, ui: &mut Ui) {
         let st = self.model.account.state();
         let signed_in = self.model.get().signed_in.is_some();
-        let friends = if signed_in { st.friends } else { FriendList::default() };
+        let friends = if signed_in { st.friends.clone() } else { FriendList::default() };
         let mut acts = Vec::new();
         self.add_box(ui, signed_in, &mut acts);
-        if let Some(n) = st.notice.filter(|_| signed_in) {
+        if let Some(n) = &st.notice {
             note(ui, n, WARN);
         }
         ui.add_space(6.0);
+        if signed_in && self.account_form.reminder(ui, &st) {
+            acts.push(Act::Settings(Page::Account));
+        }
         self.update_card(ui);
         self.pairing(ui);
         friends::requests(ui, &friends, &mut acts);
@@ -539,15 +542,15 @@ impl eframe::App for App {
         if asked && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack)) {
             self.share.back();
         }
-        if let Some(w) = &mut self.watch {
-            w.covered = asked;
-            if w.control_changed() {
         if !asked && self.watch.is_none() {
             if self.share.guide.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack)) {
                 self.share.guide = None;
             }
             self.share.show_guide(&ctx);
         }
+        if let Some(w) = &mut self.watch {
+            w.covered = asked;
+            if w.control_changed() {
                 self.model.fleet.refresh(); // Locking it goes along with it.
             }
             let back = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack));

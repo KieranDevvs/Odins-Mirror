@@ -13,6 +13,7 @@
 //! paint what the original `PaintHook`s did; global [`Visuals`] carry the
 //! palette for everything else (sliders, scrollbars, tooltips).
 
+pub mod account;
 pub mod auto;
 pub mod computer;
 pub mod icon;
@@ -1094,7 +1095,6 @@ fn tap_anywhere(ui: &Ui, whole: Rect, text: &Response) {
     }
 }
 
-fn text_field_ex(ui: &mut Ui, text: &mut String, hint: &str, width: f32, password: bool) -> Response {
 /// The box being typed in comes back into view when a phone's keyboard covers
 /// it, with its label above and what follows below. After that it can be
 /// scrolled away as ever.
@@ -1125,6 +1125,7 @@ fn keep_in_view(ui: &Ui, whole: Rect, text: &Response) {
     }
 }
 
+fn text_field_ex(ui: &mut Ui, text: &mut String, hint: &str, width: f32, password: bool) -> Response {
     let slot = ui.painter().add(Shape::Noop);
     let inner = egui::Frame::NONE.inner_margin(if touch() { egui::Margin::symmetric(8, 13) } else { egui::Margin::symmetric(6, 4) }).show(ui, |ui| {
         ui.add(
@@ -1139,8 +1140,8 @@ fn keep_in_view(ui: &Ui, whole: Rect, text: &Response) {
     });
     let r = inner.response.rect;
     tap_anywhere(ui, r, &inner.inner);
-    if auto::enabled() {
     keep_in_view(ui, r, &inner.inner);
+    if auto::enabled() {
         let mut value = if password { "*".repeat(text.chars().count()) } else { text.clone() };
         if inner.inner.has_focus() {
             value += " [focused]";

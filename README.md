@@ -48,6 +48,7 @@
   themselves.
 - **Friends without IP addresses** (optional). Sign in to an identity server, add friends, and open their computers
   and phones, from a computer or a phone; devices find each other through UDP hole punching and video never passes through the server.
+  A recovery code gets you back in if you forget your password, with no email address needed.
 - **Full control when you allow it.** System shortcuts, admin windows, UAC prompts, the lock screen and
   Ctrl+Alt+Del, each of which the host can turn off. Each viewer's keyboard and mouse can be switched off on
   their own, at any time, from the viewer's menu.
@@ -99,14 +100,14 @@ their own capture, input and audio backends, but haven't been run on real machin
     <td align="center" valign="middle"><img src="docs/screenshots/phone-friends.png" width="300" alt="The phone's list: this phone, a computer added by address, and two friends with a computer and a phone they share"><br><sub><b>Android app</b>: the same list, with what your friends share</sub></td>
   </tr>
   <tr>
-    <td align="center" valign="middle"><img src="docs/screenshots/phone-account.png" width="300" alt="The Account page: server, username, password, Sign in and Create account"><br><sub><b>Android app › Settings › Account</b>: signing in to an identity server</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-account.png" width="300" alt="The Account page: server, username, password, Sign in, Create account and Forgot password"><br><sub><b>Android app › Settings › Account</b>: signing in to an identity server</sub></td>
     <td align="center" valign="middle"><img src="docs/screenshots/phone-request.png" width="300" alt="A friend asking to connect to this phone, with Allow, Always trust and Deny"><br><sub><b>A friend asks</b>: the phone says who they are, and its user decides</sub></td>
   </tr>
-  <tr>
   <tr>
     <td align="center" valign="middle"><img src="docs/screenshots/account.png" alt="A new recovery code, with buttons to copy it, save it, or say it's been kept"><br><sub><b>Settings › Account</b>: a recovery code, shown once, for if you forget your password</sub></td>
     <td align="center" valign="middle"><img src="docs/screenshots/phone-control.png" width="300" alt="The steps to let viewers control the phone, and what to do when Android has it greyed out"><br><sub><b>Sharing a phone</b>: how to let viewers touch and type</sub></td>
   </tr>
+  <tr>
     <td align="center" valign="middle"><img src="docs/screenshots/phone-share.png" width="300" alt="This phone, shared, with its address, someone watching and a Stop sharing button"><br><sub><b>Sharing a phone</b>: its address, and who's watching</sub></td>
     <td align="center" valign="middle"><img src="docs/screenshots/phone-on-phone.png" width="300" alt="A phone's screen on another phone, with the menu open: Back, Home, Recent apps, Notifications, keyboard, sound and lock"><br><sub><b>A phone on a phone</b>: only what a phone can do is in the menu</sub></td>
   </tr>
@@ -200,7 +201,7 @@ the window quit instead, untick Settings › This app › **Keep running in the 
 | Tab | What it's for |
 |---|---|
 | **Computers** | Every computer in one list: this PC with who's watching it, the ones you've added, and each friend's. Double-click one to open it, and right-click it for everything else. |
-| **Settings** | **Sharing** (frame rate, bitrate, codec, encoder, audio, when your mouse takes over, smoothing viewers' mouse, the sharing border), **Access** (what viewers can reach, trusted devices, the system helper, the clipboard, port and router forwarding), **This app** (your name, tearing, smooth video, shortcuts, the tray, updates) and **Account** (signing in to an identity server). |
+| **Settings** | **Sharing** (frame rate, bitrate, codec, encoder, audio, when your mouse takes over, smoothing viewers' mouse, the sharing border), **Access** (what viewers can reach, trusted devices, the system helper, the clipboard, port and router forwarding), **This app** (your name, tearing, smooth video, shortcuts, the tray, updates) and **Account** (signing in to an identity server, your password and recovery code). |
 
 - **Adding a computer.** Type its address, or a friend's username, and choose from **Add**: connect to it, ask it to
   [trust this PC](#trusted-devices), or send a friend request. Computers you've connected to stay in the list.
@@ -431,7 +432,7 @@ you in. Hold a finger on it for its menu: its [power and displays](#power-and-di
 its screen), renaming, and forgetting it. Tapping one that's off opens the menu too, for **Wake up**.
 
 **Friends.** Sign in to an [identity server](#friends-and-the-identity-server) on Settings › Account, or create an
-account there. What your friends share is then in the list, under their names, and they can ask to connect to
+account there; **Forgot password?**, changing it and the [recovery code](#forgotten-passwords) are there too. What your friends share is then in the list, under their names, and they can ask to connect to
 your phone while you [share it](#sharing-a-phone). Type a username in the box on top and choose
 **Send a friend request** from **Add**; requests to you appear in the list. Hold a finger on a friend's name to
 remove them.
@@ -594,6 +595,24 @@ The server only introduces computers to each other:
 4. Both sides send packets at once, which opens both routers (UDP hole punching). This works through most home
    routers; if both are strict (symmetric NAT), router forwarding on either side fixes it.
 
+### Forgotten passwords
+
+There's no email involved, so nothing to sign up for or pay for. Instead there are two ways back in, both under
+**Forgot password?** on the sign-in page:
+
+- **Your recovery code.** You get one when you create an account: 20 letters and digits, shown once, to copy, save to
+  Downloads or write down. It works once, and you get a new one after using it. Accounts from before this can make
+  one on Settings › Account, and the Computers tab reminds you until you do.
+- **A reset code from whoever runs the server** (`odins-mirror-identity reset <username>`), for when the recovery
+  code is gone too. It works once, for an hour. They never see your password.
+
+Setting a new password either way signs out every other device and tells them why; your friends stay. **Change password**
+on Settings › Account asks for the current one and signs out the others as well. Getting into your account doesn't get
+anyone into your computers: those go by [trusted devices](#trusted-devices), and everyone else has to be let in.
+
+The server only keeps hashes of the codes, limits wrong tries per IP address, and doesn't say whether a username exists.
+Both the server and the app need a version with this: older apps still work with a newer server, without it.
+
 ### Running a server
 
 `apps/om-identity` (binary `odins-mirror-identity`) is built for a tiny VM: one thread, everything in memory, one
@@ -609,6 +628,16 @@ Install it with [deploy/odins-mirror-identity.service](deploy/odins-mirror-ident
 the top of that file). It listens on `127.0.0.1:47900`; publish it with a Cloudflare Tunnel (free) pointing a
 hostname at `http://localhost:47900`, and the VM needs no open inbound ports. Apps sign in with just the
 hostname.
+
+When someone has lost both their password and their recovery code, make sure it's really them, then run this on the
+server and give them the code. It works while the server runs:
+
+```sh
+sudo odins-mirror-identity reset <username>      # add --data <folder> if it isn't /var/lib/odins-mirror-identity
+```
+
+To update, replace the binary and restart the service. The first version with recovery codes changes the database's
+format, and keeps the old one beside it as `identity.v1.db` in case you want to go back.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -630,7 +659,7 @@ odins-mirror host --headless              # share without a window; asks in the 
 odins-mirror connect 192.168.1.20:47800 --fingerprint <fingerprint>
 odins-mirror connect --friend bob         # through the identity server
 odins-mirror monitors                     # list monitors
-odins-mirror account login <server> <user>   # also: register, logout, friends, add, remove
+odins-mirror account login <server> <user>   # also: register, recover, logout, friends, add, remove
 odins-mirror service install              # system helper (see Access); also uninstall, status, check
 ```
 
@@ -838,6 +867,11 @@ in both directions, and files from one emulator to another, all arriving intact.
 Accounts and friends on phones are new too: signing up, requests both ways, opening a friend's PC and phone, and sharing
 a phone with friends were tested between those emulators and a PC through a local identity server, on one network. Real
 mobile networks, where the direct connection may be blocked, still need trying.
+
+Recovery codes, reset codes and changing the password are new: tested on both apps through a local identity server,
+including older apps with the new server, the new app with an older server, and an older database. The steps for letting
+viewers control a phone were tried on an Android 15 emulator with the app installed as a downloaded one, which Android
+restricts; other makers' settings may name things differently.
 
 The single list of computers, the menus, the Yes/No box and remembering how each viewer was left are new. They were tested with scripted clicks in
 test copies, with friends through a local identity server, and on an Android 15 emulator.

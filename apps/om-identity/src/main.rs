@@ -22,19 +22,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 #[derive(Parser)]
 #[command(name = "odins-mirror-identity", version, about = "Odin's Mirror identity server")]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
     /// TCP address to listen on. Keep it on 127.0.0.1 behind a tunnel or
     /// reverse proxy on the same machine.
     #[arg(long, env = "OM_ID_BIND", default_value = "127.0.0.1:47900")]
     bind: SocketAddr,
     /// Where the database is kept.
-    #[arg(long, env = "OM_ID_DATA", default_value = "identity-data")]
+    #[arg(long, env = "OM_ID_DATA", default_value = "identity-data", global = true)]
     data: PathBuf,
     /// Take the client's IP from the proxy's CF-Connecting-IP / X-Forwarded-For
     /// header. Only safe when nothing but the proxy can reach --bind.
@@ -56,6 +58,39 @@ struct Args {
     min_cpu: u32,
 }
 
+#[derive(Subcommand)]
+enum Command {
+    /// Give someone who forgot their password a code to choose a new one with.
+    ///
+    /// Works while the server runs. The code works once, for an hour, under
+    /// "Forgot password?" in the app. Make sure it's really them who's asking.
+    Reset { username: String },
+}
+
+/// Where deploy/odins-mirror-identity.service keeps the database.
+const SERVICE_DATA: &str = "/var/lib/odins-mirror-identity";
+
+fn reset(mut data: PathBuf, username: &str) -> Result<()> {
+    use om_proto::identity::{normalise_username, show_code};
+    if !data.join("identity.db").exists() && std::path::Path::new(SERVICE_DATA).exists() {
+        data = SERVICE_DATA.into();
+    }
+    let path = data.join("identity.db");
+    if !path.try_exists().with_context(|| format!("look in {} (try with sudo)", data.display()))? {
+        anyhow::bail!("there's no database in {}: say where it is with --data", data.display());
+    }
+    let name = normalise_username(username);
+    // Only read: the running server has it in memory and writes it.
+    if !db::Db::load(&path)?.users.contains_key(&name) {
+        anyhow::bail!("there's no account '{name}'");
+    }
+    let code = db::new_code();
+    db::write_reset(&data, &name, &code).context("try with sudo")?;
+    println!("Reset code for {name}: {}", show_code(&code));
+    println!("It works once, within an hour, under \"Forgot password?\" in the app. It signs {name} out on every device.");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
@@ -63,6 +98,9 @@ fn main() -> Result<()> {
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .init();
     let args = Args::parse();
+    if let Some(Command::Reset { username }) = &args.command {
+        return reset(args.data, username);
+    }
     if args.min_cpu > 0 {
         keepbusy::start(args.min_cpu);
     }
@@ -85,6 +123,7 @@ fn ws_config() -> WebSocketConfig {
 async fn run(args: Args) -> Result<()> {
     std::fs::create_dir_all(&args.data).with_context(|| format!("create {}", args.data.display()))?;
     let db_path = args.data.join("identity.db");
+    db::keep_older_format(&db_path)?;
     let db = db::Db::load(&db_path)?;
     let hub = hub::Hub::new(db, db_path, !args.no_register, args.max_connections, args.max_per_ip);
     let listener = tokio::net::TcpListener::bind(args.bind).await.with_context(|| format!("listen on {}", args.bind))?;

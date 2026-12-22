@@ -5,6 +5,12 @@
 #   sudo cp odins-mirror-identity.service /etc/systemd/system/
 #   sudo systemctl enable --now odins-mirror-identity
 #
+# To update: install the new binary over the old one as above, then
+#   sudo systemctl restart odins-mirror-identity
+# For someone who forgot their password and has no recovery code (gives you a
+# code for them, good for an hour; the server keeps running):
+#   sudo odins-mirror-identity reset <username>
+#
 # It listens on 127.0.0.1 only. Publish it with a Cloudflare Tunnel
 # (cloudflared): public hostname -> service http://localhost:47900. The VM then
 # needs no open inbound ports, and its address stays hidden behind Cloudflare.

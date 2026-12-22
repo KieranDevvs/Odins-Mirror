@@ -29,5 +29,5 @@ futures-util = { version = "0.3.34", default-features = false, features = ["sink
 libc = "0.2"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt", "macros", "time", "net"] }
+tokio = { version = "1", features = ["rt", "macros", "time", "net", "test-util"] }
 

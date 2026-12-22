@@ -25,8 +25,10 @@ use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 
-/// Bump whenever identity messages change shape.
-pub const ID_PROTOCOL_VERSION: u32 = 2;
+/// Bump whenever identity messages change shape. 3 added recovering accounts
+/// and changing passwords, at the end of both lists: older apps skip what they
+/// don't know, so they still work with a newer server.
+pub const ID_PROTOCOL_VERSION: u32 = 3;
 pub const MIN_ID_PROTOCOL_VERSION: u32 = 2;
 /// WebSocket path on the server.
 pub const ID_PATH: &str = "/v1";
@@ -37,6 +39,10 @@ pub const USERNAME_MIN: usize = 3;
 pub const USERNAME_MAX: usize = 20;
 pub const PASSWORD_MIN: usize = 8;
 pub const PASSWORD_MAX: usize = 256;
+/// Letters and digits in a recovery code, without those that look alike: 100
+/// random bits.
+pub const CODE_LEN: usize = 20;
+pub const CODE_CHARS: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IdRequest {
@@ -55,6 +61,16 @@ pub enum IdRequest {
     /// Ask to be introduced to a friend's machine. `from` is this viewer's
     /// public UDP address (from STUN), passed to the host so it can open its router.
     Connect { username: String, machine: u64, from: Option<SocketAddr> },
+    /// Instead of signing in: set a new password with a recovery code, or a
+    /// reset code from whoever runs the server. Signs every device out.
+    Recover { username: String, code: String, password: String },
+    /// Signs the other devices out.
+    ChangePassword { old: String, new: String },
+    /// Answered with `RecoveryCode`. The one before keeps working until the new
+    /// one is confirmed, so one that's never seen or kept locks nobody out.
+    NewRecoveryCode { password: String },
+    /// The person has kept the code.
+    ConfirmRecoveryCode { code: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,8 +102,16 @@ pub enum IdEvent {
     Route { ticket: String, fingerprint: String, host_name: String, candidates: Vec<SocketAddr> },
     /// To a hosting connection: a friend is about to connect from `addr`.
     Incoming { ticket: String, from: String, addr: Option<SocketAddr> },
-    /// Answer to `Logout`.
+    /// Answer to `Logout`; or this device was signed out from elsewhere (a
+    /// `Notice` before it says why).
     SignedOut,
+    /// After signing in, and when it changes.
+    AccountInfo { has_recovery: bool },
+    /// Shown once; the server only keeps its hash.
+    RecoveryCode { code: String },
+    PasswordChanged,
+    /// Changing the password or making a code didn't work.
+    AccountRefused { reason: String },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +141,16 @@ pub struct Machine {
 /// Usernames are case-insensitive: compare and store `normalise_username`.
 pub fn normalise_username(s: &str) -> String {
     s.trim().to_ascii_lowercase()
+}
+
+/// A recovery or reset code as it's hashed, however it was typed.
+pub fn normalise_code(s: &str) -> String {
+    s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_uppercase()).collect()
+}
+
+/// In groups of four, to read and type.
+pub fn show_code(code: &str) -> String {
+    code.as_bytes().chunks(4).map(String::from_utf8_lossy).collect::<Vec<_>>().join("-")
 }
 
 /// `Err` is a reason fit to show the user.
@@ -162,6 +196,12 @@ pub fn our_id_version() -> crate::PeerVersion {
     crate::PeerVersion { protocol: ID_PROTOCOL_VERSION, app_version: crate::APP_VERSION.to_string() }
 }
 
+/// What apps say they speak: the oldest that will do, as servers refuse newer
+/// ones. The server's answer says what it can do.
+pub fn our_id_client_version() -> crate::PeerVersion {
+    crate::PeerVersion { protocol: MIN_ID_PROTOCOL_VERSION, app_version: crate::APP_VERSION.to_string() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +214,22 @@ mod tests {
         assert!(check_username("Odin").is_err()); // callers normalise first
         assert!(check_username("odin smith").is_err());
         assert_eq!(normalise_username("  Odin "), "odin");
+    }
+
+    #[test]
+    fn codes() {
+        let code = "ABCDEFGH23456789JKLM";
+        assert_eq!(show_code(code), "ABCD-EFGH-2345-6789-JKLM");
+        assert_eq!(normalise_code(" abcd efgh-2345 6789–jklm\n"), code);
+    }
+
+    /// Apps and servers of version 2 are still out there.
+    #[test]
+    fn what_was_there_before_stays_the_same() {
+        assert_eq!(crate::encode(&IdRequest::Logout).unwrap(), [3]);
+        assert_eq!(crate::encode(&IdRequest::Hosting(None)).unwrap(), [6, 0]);
+        assert_eq!(crate::encode(&IdEvent::SignedOut).unwrap(), [6]);
+        assert!(check_id_client_version(&crate::PeerVersion { protocol: 2, app_version: String::new() }).is_ok());
     }
 
     #[test]

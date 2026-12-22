@@ -3835,8 +3835,10 @@ dependencies = [
 name = "om-ui"
 version = "1.5.0"
 dependencies = [
+ "anyhow",
  "egui",
  "om-clip",
+ "om-friends",
  "om-proto",
  "om-remote",
 ]

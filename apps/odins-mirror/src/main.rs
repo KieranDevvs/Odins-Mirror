@@ -85,6 +85,10 @@ enum AccountCmd {
     Register { server: String, username: String },
     /// Sign in. Password from ODINS_MIRROR_ACCOUNT_PASSWORD, or typed in.
     Login { server: String, username: String },
+    /// Set a new password with your recovery code, or a reset code from whoever
+    /// runs the server. Both from ODINS_MIRROR_ACCOUNT_PASSWORD and
+    /// ODINS_MIRROR_ACCOUNT_CODE, or typed in.
+    Recover { server: String, username: String },
     /// Sign out (revokes this computer's sign-in).
     Logout,
     /// Show friends, requests and the machines they're sharing.
@@ -447,11 +451,24 @@ fn approve_from_terminal(service: std::sync::Arc<host::HostService>) {
 }
 
 fn read_account_password() -> anyhow::Result<String> {
-    if let Ok(p) = std::env::var("ODINS_MIRROR_ACCOUNT_PASSWORD") {
+    typed("ODINS_MIRROR_ACCOUNT_PASSWORD", "Password: ")
+}
+
+/// Typed twice, unless it's given.
+fn new_account_password() -> anyhow::Result<String> {
+    let password = typed("ODINS_MIRROR_ACCOUNT_PASSWORD", "New password: ")?;
+    if password != typed("ODINS_MIRROR_ACCOUNT_PASSWORD", "Repeat password: ")? {
+        anyhow::bail!("the passwords don't match");
+    }
+    Ok(password)
+}
+
+fn typed(var: &str, prompt: &str) -> anyhow::Result<String> {
+    if let Ok(p) = std::env::var(var) {
         return Ok(p);
     }
     use std::io::Write;
-    print!("Password: ");
+    print!("{prompt}");
     std::io::stdout().flush()?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
@@ -466,9 +483,9 @@ fn account_command(cmd: AccountCmd) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let request = match cmd {
         AccountCmd::Register { server, username } => {
-            let pw = read_account_password()?;
+            let pw = new_account_password()?;
             let acc = rt.block_on(om_friends::account::sign_in(&server, &username, &pw, true))?;
-            println!("Created '{}' on {} and signed in.", acc.username, acc.server);
+            println!("Created '{}' on {} and signed in. Make a recovery code in the app: Settings > Account.", acc.username, acc.server);
             client.account = Some(acc);
             return client.save(&path);
         }
@@ -476,6 +493,14 @@ fn account_command(cmd: AccountCmd) -> anyhow::Result<()> {
             let pw = read_account_password()?;
             let acc = rt.block_on(om_friends::account::sign_in(&server, &username, &pw, false))?;
             println!("Signed in as '{}' on {}.", acc.username, acc.server);
+            client.account = Some(acc);
+            return client.save(&path);
+        }
+        AccountCmd::Recover { server, username } => {
+            let code = typed("ODINS_MIRROR_ACCOUNT_CODE", "Recovery or reset code: ")?;
+            let pw = new_account_password()?;
+            let acc = rt.block_on(om_friends::account::recover(&server, &username, &code, &pw))?;
+            println!("New password set; signed in as '{}' on {}. Make a new recovery code in the app: Settings > Account.", acc.username, acc.server);
             client.account = Some(acc);
             return client.save(&path);
         }

@@ -7,11 +7,14 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
+use om_proto::identity::{CODE_CHARS, CODE_LEN};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const MAGIC: &[u8; 4] = b"OMID";
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
+/// How long a reset code from whoever runs the server works.
+const RESET_TTL_SECS: u64 = 3600;
 /// Sign-ins unused for this long expire.
 const TOKEN_TTL_SECS: u64 = 180 * 24 * 3600;
 /// Devices signed in per account.
@@ -40,6 +43,25 @@ pub struct User {
     /// Requests we sent.
     pub outgoing: BTreeSet<String>,
     pub tokens: Vec<Token>,
+    /// SHA-256 of the recovery code, if one was made and kept.
+    pub recovery: Option<TokenHash>,
+}
+
+/// Format 1, from before recovery codes.
+#[derive(Serialize, Deserialize)]
+struct UserV1 {
+    hash: String,
+    created: u64,
+    friends: BTreeSet<String>,
+    incoming: BTreeSet<String>,
+    outgoing: BTreeSet<String>,
+    tokens: Vec<Token>,
+}
+
+impl From<UserV1> for User {
+    fn from(u: UserV1) -> Self {
+        Self { hash: u.hash, created: u.created, friends: u.friends, incoming: u.incoming, outgoing: u.outgoing, tokens: u.tokens, recovery: None }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -74,10 +96,14 @@ impl Db {
             bail!("{} is not an identity database", path.display());
         }
         let format = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-        if format != FORMAT {
-            bail!("{} has format {format}; this server reads {FORMAT}", path.display());
-        }
-        let mut db: Db = postcard::from_bytes(&bytes[8..]).context("decode database")?;
+        let mut db: Db = match format {
+            FORMAT => postcard::from_bytes(&bytes[8..]).context("decode database")?,
+            1 => {
+                let users: BTreeMap<String, UserV1> = postcard::from_bytes(&bytes[8..]).context("decode database")?;
+                Db { users: users.into_iter().map(|(n, u)| (n, u.into())).collect(), tokens: HashMap::new() }
+            }
+            _ => bail!("{} has format {format}; this server reads up to {FORMAT}", path.display()),
+        };
         let cutoff = now().saturating_sub(TOKEN_TTL_SECS);
         for (name, u) in db.users.iter_mut() {
             u.tokens.retain(|t| t.last_used >= cutoff);
@@ -134,6 +160,23 @@ impl Db {
         if let Some(u) = self.users.get_mut(name) {
             u.tokens.retain(|t| &t.hash != hash);
         }
+    }
+
+    /// Sign `name` out everywhere but where `keep` is used.
+    pub fn revoke_others(&mut self, name: &str, keep: &TokenHash) {
+        let Some(u) = self.users.get_mut(name) else { return };
+        u.tokens.retain(|t| {
+            let stays = t.hash == *keep;
+            if !stays {
+                self.tokens.remove(&t.hash);
+            }
+            stays
+        });
+    }
+
+    /// Whether this sign-in is still `name`'s.
+    pub fn is_signed_in(&self, name: &str, token: &TokenHash) -> bool {
+        self.tokens.get(token).is_some_and(|n| n == name)
     }
 
     pub fn are_friends(&self, a: &str, b: &str) -> bool {
@@ -196,6 +239,64 @@ pub enum FriendOutcome {
     NowFriends,
 }
 
+/// A new recovery or reset code.
+pub fn new_code() -> String {
+    let mut b = [0u8; CODE_LEN];
+    getrandom::fill(&mut b).expect("OS random numbers");
+    b.iter().map(|x| CODE_CHARS[*x as usize % CODE_CHARS.len()] as char).collect()
+}
+
+/// Before a newer format replaces it, keep the database as it was: an older
+/// server can't read the new one.
+pub fn keep_older_format(path: &Path) -> Result<()> {
+    let Ok(bytes) = std::fs::read(path) else { return Ok(()) };
+    let format = bytes.get(4..8).map_or(FORMAT, |b| u32::from_le_bytes(b.try_into().unwrap()));
+    let old = path.with_extension(format!("v{format}.db"));
+    if format < FORMAT && !old.exists() {
+        std::fs::copy(path, &old).with_context(|| format!("copy {} to {}", path.display(), old.display()))?;
+        tracing::info!("the database gets a newer format; the old one is kept as {}", old.display());
+    }
+    Ok(())
+}
+
+/// Reset codes from `odins-mirror-identity reset`, which runs beside the server
+/// and leaves them in its folder: a file for each account, with the code's hash
+/// and when it expires. Whoever can write there owns the accounts anyway.
+fn reset_file(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("reset-{name}"))
+}
+
+pub fn write_reset(dir: &Path, name: &str, code: &str) -> Result<()> {
+    let hash: String = hash_token(code).iter().map(|b| format!("{b:02x}")).collect();
+    let (path, tmp) = (reset_file(dir, name), dir.join(format!("new-reset-{name}")));
+    std::fs::write(&tmp, format!("{hash} {}", now() + RESET_TTL_SECS)).with_context(|| format!("write in {}", dir.display()))?;
+    // Often written as root; the server runs as a user of its own.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
+    }
+    std::fs::rename(&tmp, &path).with_context(|| format!("write {}", path.display()))
+}
+
+/// Whether `code` is the one waiting for this account.
+pub fn reset_matches(dir: &Path, name: &str, code: &TokenHash) -> bool {
+    let Ok(text) = std::fs::read_to_string(reset_file(dir, name)) else { return false };
+    let hash: String = code.iter().map(|b| format!("{b:02x}")).collect();
+    let Some((want, until)) = text.trim().split_once(' ') else { return false };
+    let until = until.parse::<u64>().unwrap_or(0);
+    if until < now() {
+        let _ = std::fs::remove_file(reset_file(dir, name));
+        return false;
+    }
+    want == hash
+}
+
+/// A reset code works once: false if it's gone already, or can't be removed.
+pub fn use_up_reset(dir: &Path, name: &str) -> bool {
+    std::fs::remove_file(reset_file(dir, name)).inspect_err(|e| tracing::warn!("remove {name}'s reset code: {e}")).is_ok()
+}
+
 /// Write the encoded database atomically.
 pub fn write_atomic(path: &PathBuf, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
@@ -245,6 +346,61 @@ mod tests {
         d2.revoke("odin", &hash_token(&t));
         assert_eq!(d2.resume(&t), None);
         assert_eq!(d2.resume("not-a-token"), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn folder() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("om-id-test-{}", random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_database_from_before_recovery_codes_still_loads() {
+        let token = hash_token("t");
+        let odin = UserV1 {
+            hash: "argon".into(),
+            created: 5,
+            friends: ["thor".to_string()].into(),
+            incoming: ["loki".to_string()].into(),
+            outgoing: BTreeSet::new(),
+            tokens: vec![Token { hash: token, last_used: now() }],
+        };
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&postcard::to_allocvec(&BTreeMap::from([("odin".to_string(), odin)])).unwrap());
+        let dir = folder();
+        let path = dir.join("identity.db");
+        std::fs::write(&path, &bytes).unwrap();
+        keep_older_format(&path).unwrap();
+        let mut d = Db::load(&path).unwrap();
+        let u = &d.users["odin"];
+        assert_eq!((u.hash.as_str(), u.created, u.recovery), ("argon", 5, None));
+        assert!(u.friends.contains("thor") && u.incoming.contains("loki"));
+        assert_eq!(d.resume("t").as_deref(), Some("odin"));
+        // Saved in the new format, with the old one kept as it was.
+        d.users.get_mut("odin").unwrap().recovery = Some(token);
+        write_atomic(&path, &d.encode().unwrap()).unwrap();
+        keep_older_format(&path).unwrap();
+        assert_eq!(Db::load(&path).unwrap().users["odin"].recovery, Some(token));
+        assert_eq!(std::fs::read(dir.join("identity.v1.db")).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reset_codes_work_once_and_expire() {
+        let dir = folder();
+        let code = new_code();
+        assert_eq!(code.len(), CODE_LEN);
+        assert!(!reset_matches(&dir, "odin", &hash_token(&code)));
+        write_reset(&dir, "odin", &code).unwrap();
+        assert!(reset_matches(&dir, "odin", &hash_token(&code)));
+        assert!(!reset_matches(&dir, "odin", &hash_token(&new_code())));
+        assert!(!reset_matches(&dir, "thor", &hash_token(&code)));
+        assert!(use_up_reset(&dir, "odin") && !use_up_reset(&dir, "odin"));
+        let hash: String = hash_token(&code).iter().map(|b| format!("{b:02x}")).collect();
+        std::fs::write(reset_file(&dir, "odin"), format!("{hash} {}", now() - 1)).unwrap();
+        assert!(!reset_matches(&dir, "odin", &hash_token(&code)));
         let _ = std::fs::remove_dir_all(dir);
     }
 

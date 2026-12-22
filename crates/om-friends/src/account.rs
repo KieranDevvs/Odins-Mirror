@@ -55,6 +55,15 @@ pub struct AccountState {
     pub friends: FriendList,
     /// The last error or message from the server, shown until the next action.
     pub notice: Option<String>,
+    /// Whether the account has a recovery code (`None`: not known, or the
+    /// server is too old for them).
+    pub has_recovery: Option<bool>,
+    /// A new recovery code, to keep.
+    pub code: Option<String>,
+    /// Changing the password, or making or confirming a code.
+    pub busy: bool,
+    /// How that went.
+    pub done: Option<Result<&'static str, String>>,
 }
 
 pub enum Cmd {
@@ -62,6 +71,14 @@ pub enum Cmd {
     SignOut,
     AddFriend(String),
     RemoveFriend(String),
+    /// Set a new password with a recovery code, or one from whoever runs the server.
+    Recover { server: String, username: String, code: String, password: String },
+    ChangePassword { old: String, new: String },
+    NewCode { password: String },
+    /// The code on screen was kept: from now on it's the one that counts.
+    KeptCode,
+    /// Not now.
+    DropCode,
 }
 
 pub struct Account {
@@ -102,20 +119,35 @@ async fn run(
         repaint();
     };
     let mut backoff = Duration::from_secs(1);
+    // Just chosen: enough to ask for a recovery code once signed in.
+    let mut chosen = None::<String>;
     loop {
         let Some(acc) = saved.borrow().clone() else {
             set(&|s| {
                 s.phase = Phase::SignedOut;
                 s.friends = FriendList::default();
+                (s.has_recovery, s.code, s.busy, s.done) = (None, None, false, None);
             });
+            chosen = None;
             match cmds.recv().await {
                 None => return,
-                Some(Cmd::SignIn { server, username, password, register }) => {
+                Some(c @ (Cmd::SignIn { .. } | Cmd::Recover { .. })) => {
                     set(&|s| {
                         s.phase = Phase::SigningIn;
                         s.notice = None;
                     });
-                    match sign_in(&server, &username, &password, register).await {
+                    let r = match c {
+                        Cmd::SignIn { server, username, password, register } => {
+                            chosen = register.then(|| password.clone());
+                            sign_in(&server, &username, &password, register).await
+                        }
+                        Cmd::Recover { server, username, code, password } => {
+                            chosen = Some(password.clone());
+                            recover(&server, &username, &code, &password).await
+                        }
+                        _ => continue,
+                    };
+                    match r {
                         Ok(acc) => {
                             saved.send_replace(Some(acc));
                         }
@@ -144,10 +176,14 @@ async fn run(
             Ok(Ok(link)) => {
                 backoff = Duration::from_secs(1);
                 set(&|s| s.phase = Phase::Online);
-                match online(link, &state, &mut cmds, &repaint).await {
+                match online(link, chosen.take(), &state, &mut cmds, &repaint).await {
                     Ended::SignedOut => {
                         saved.send_replace(None);
                         set(&|s| s.notice = None);
+                    }
+                    // The notice says why.
+                    Ended::SignedOutElsewhere => {
+                        saved.send_replace(None);
                     }
                     Ended::Lost(why) => set(&|s| s.phase = Phase::Reconnecting(why.clone())),
                     Ended::Quit => return,
@@ -181,11 +217,21 @@ async fn run(
 
 enum Ended {
     SignedOut,
+    SignedOutElsewhere,
     Lost(String),
     Quit,
 }
 
-async fn online(mut link: IdLink, state: &Arc<Mutex<AccountState>>, cmds: &mut mpsc::UnboundedReceiver<Cmd>, repaint: &Repaint) -> Ended {
+async fn online(mut link: IdLink, chosen: Option<String>, state: &Arc<Mutex<AccountState>>, cmds: &mut mpsc::UnboundedReceiver<Cmd>, repaint: &Repaint) -> Ended {
+    let set = |f: &dyn Fn(&mut AccountState)| {
+        f(&mut state.lock().unwrap());
+        repaint();
+    };
+    // Whatever was under way when the connection was lost is lost too.
+    set(&|s| s.busy = false);
+    if let Some(password) = chosen.filter(|_| link.can_recover()) {
+        let _ = link.send(&IdRequest::NewRecoveryCode { password }).await;
+    }
     loop {
         tokio::select! {
             ev = link.recv() => match ev {
@@ -197,7 +243,16 @@ async fn online(mut link: IdLink, state: &Arc<Mutex<AccountState>>, cmds: &mut m
                     state.lock().unwrap().notice = Some(message);
                     repaint();
                 }
-                Some(IdEvent::SignedOut) => return Ended::SignedOut,
+                Some(IdEvent::SignedOut) => return Ended::SignedOutElsewhere,
+                Some(IdEvent::AccountInfo { has_recovery }) => set(&|s| {
+                    s.has_recovery = Some(has_recovery);
+                    if has_recovery && s.busy && s.code.take().is_some() {
+                        (s.busy, s.done) = (false, Some(Ok("Your recovery code is ready. Any older one no longer works.")));
+                    }
+                }),
+                Some(IdEvent::RecoveryCode { code }) => set(&|s| (s.code, s.busy, s.done) = (Some(code.clone()), false, None)),
+                Some(IdEvent::PasswordChanged) => set(&|s| (s.busy, s.done) = (false, Some(Ok("Your password is changed. Your other devices were signed out.")))),
+                Some(IdEvent::AccountRefused { reason }) => set(&|s| (s.busy, s.done) = (false, Some(Err(reason.clone())))),
                 Some(_) => {}
                 None => return Ended::Lost("connection lost".into()),
             },
@@ -210,10 +265,21 @@ async fn online(mut link: IdLink, state: &Arc<Mutex<AccountState>>, cmds: &mut m
                     Some(Cmd::SignOut) => IdRequest::Logout,
                     Some(Cmd::AddFriend(u)) => IdRequest::AddFriend { username: u },
                     Some(Cmd::RemoveFriend(u)) => IdRequest::RemoveFriend { username: u },
-                    Some(Cmd::SignIn { .. }) => continue,
+                    Some(Cmd::ChangePassword { old, new }) => IdRequest::ChangePassword { old, new },
+                    Some(Cmd::NewCode { password }) => IdRequest::NewRecoveryCode { password },
+                    Some(Cmd::KeptCode) => match state.lock().unwrap().code.clone() {
+                        Some(code) => IdRequest::ConfirmRecoveryCode { code },
+                        None => continue,
+                    },
+                    Some(Cmd::DropCode) => {
+                        set(&|s| s.code = None);
+                        continue;
+                    }
+                    Some(Cmd::SignIn { .. } | Cmd::Recover { .. }) => continue,
                 };
                 let logout = req == IdRequest::Logout;
-                state.lock().unwrap().notice = None;
+                let account = matches!(req, IdRequest::ChangePassword { .. } | IdRequest::NewRecoveryCode { .. } | IdRequest::ConfirmRecoveryCode { .. });
+                set(&|s| (s.notice, s.busy, s.done) = (None, account, None));
                 if link.send(&req).await.is_err() {
                     if logout {
                         return Ended::SignedOut;
@@ -236,13 +302,26 @@ async fn online(mut link: IdLink, state: &Arc<Mutex<AccountState>>, cmds: &mut m
 
 /// Create an account or sign in with a password; returns what to remember.
 pub async fn sign_in(server: &str, username: &str, password: &str, register: bool) -> Result<SavedAccount> {
-    let mut link = IdLink::open(server).await?;
     let username = om_proto::identity::normalise_username(username);
     let req = if register {
         IdRequest::Register { username: username.clone(), password: password.to_string() }
     } else {
         IdRequest::Login { username: username.clone(), password: password.to_string() }
     };
+    enter(server, IdLink::open(server).await?, req).await
+}
+
+/// Set a new password with a code; returns what to remember.
+pub async fn recover(server: &str, username: &str, code: &str, password: &str) -> Result<SavedAccount> {
+    let link = IdLink::open(server).await?;
+    if !link.can_recover() {
+        link.close().await;
+        bail!("This identity server is too old to recover accounts. Whoever runs it has to update it.");
+    }
+    enter(server, link, IdRequest::Recover { username: username.into(), code: code.into(), password: password.into() }).await
+}
+
+async fn enter(server: &str, mut link: IdLink, req: IdRequest) -> Result<SavedAccount> {
     let verdict = link.sign_in(req).await?;
     link.close().await;
     match verdict {
@@ -265,6 +344,8 @@ pub struct IdLink {
     sink: SplitSink<Ws, Message>,
     events: mpsc::UnboundedReceiver<IdEvent>,
     reader: tokio::task::JoinHandle<()>,
+    /// What the server speaks.
+    protocol: u32,
 }
 
 /// Where to connect: (use TLS, host, port, URL).
@@ -369,7 +450,7 @@ impl IdLink {
             Err(_) => bail!("No reply from the identity server at {server}."),
         };
         let (mut sink, mut stream) = ws.split();
-        sink.send(Message::Binary(om_proto::encode_hello_version(&om_proto::identity::our_id_version()).into())).await?;
+        sink.send(Message::Binary(om_proto::encode_hello_version(&om_proto::identity::our_id_client_version()).into())).await?;
         let reply = tokio::time::timeout(Duration::from_secs(10), next_binary(&mut stream))
             .await
             .context("the identity server didn't answer")??;
@@ -392,7 +473,13 @@ impl IdLink {
                 }
             }
         });
-        Ok(Self { sink, events, reader })
+        Ok(Self { sink, events, reader, protocol: reply.host.protocol })
+    }
+
+    /// Whether the server knows recovery codes and changing passwords. An older
+    /// one would hang up on them.
+    pub fn can_recover(&self) -> bool {
+        self.protocol >= 3
     }
 
     pub async fn send(&mut self, req: &IdRequest) -> Result<()> {
