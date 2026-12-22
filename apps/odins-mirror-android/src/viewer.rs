@@ -13,7 +13,7 @@ use om_remote::media::Frame;
 use om_remote::view::{self, Controls, Event};
 use om_remote::Error;
 
-use crate::decode::{Decoder, Format};
+use crate::decode::{Decoder, Format, Route};
 use crate::model::Computer;
 use crate::picture::Slot;
 
@@ -21,6 +21,12 @@ use crate::picture::Slot;
 const AWAY: Duration = Duration::from_secs(4);
 /// Undecoded frames that may wait before skipping to a fresh keyframe.
 const BACKLOG: usize = 12;
+/// A decoder that has given no picture for this long is swapped for the next
+/// kind, if it has had a few frames to work with.
+const NO_PICTURE: Duration = Duration::from_millis(1500);
+const FEW: u32 = 3;
+/// The kind of decoder that works on this phone (an index in `Route::ALL`).
+static ROUTE: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum Phase {
@@ -65,6 +71,7 @@ pub struct Viewer {
     state: Arc<Mutex<State>>,
     controls: Controls,
     pub slot: Arc<Slot>,
+    received: Arc<AtomicUsize>,
     audio: Arc<Mutex<Option<PlayerControls>>>,
     drawn: Arc<Mutex<Instant>>,
     task: tokio::task::JoinHandle<()>,
@@ -86,13 +93,15 @@ impl Viewer {
         let queued = Arc::new(AtomicUsize::new(0));
         let jobs = decoder_thread(controls.clone(), state.clone(), slot.clone(), queued.clone(), ctx.clone());
         let sound = om_audio::playback::spawn(audio.clone()).ok();
+        let received = Arc::new(AtomicUsize::new(0));
         let on = {
-            let (state, ctx) = (state.clone(), ctx.clone());
+            let (state, ctx, received) = (state.clone(), ctx.clone(), received.clone());
             move |e: Event| {
                 // The busy ones first, without waiting on the screen's lock.
                 let e = match e {
                     Event::Frame(f) => {
                         queued.fetch_add(1, Ordering::Relaxed);
+                        received.fetch_add(1, Ordering::Relaxed);
                         let _ = jobs.send(Job::Frame(f));
                         return;
                     }
@@ -154,7 +163,7 @@ impl Viewer {
                 ctx.request_repaint();
             })
         };
-        Self { computer, state, controls, slot, audio, drawn, task }
+        Self { computer, state, controls, slot, received, audio, drawn, task }
     }
 
     pub fn state(&self) -> MutexGuard<'_, State> {
@@ -186,6 +195,11 @@ impl Viewer {
 
     pub fn ctrl_alt_del(&self) {
         self.controls.send(ClientMsg::SecureAttention);
+    }
+
+    /// How the video is doing, for when there's no picture.
+    pub fn report(&self) -> String {
+        format!("{} frames received, {}", self.received.load(Ordering::Relaxed), self.slot.report())
     }
 
     pub fn round_trip_ms(&self) -> Option<u64> {
@@ -226,22 +240,47 @@ fn decoder_thread(
             let ctx = ctx.clone();
             Arc::new(move || ctx.request_repaint())
         };
+        // Pictures there were when this decoder began, when, and frames it's had.
+        let (mut had, mut began, mut fed) = (0, Instant::now(), 0);
         let open = |f: Format| {
-            Decoder::open(f, slot.clone(), shown.clone())
+            let route = Route::ALL[ROUTE.load(Ordering::Relaxed) % Route::ALL.len()];
+            Decoder::open(f, route, slot.clone(), shown.clone())
                 .map_err(|e| {
-                    tracing::warn!("{e:#}");
+                    slot.note(format!("{route:?}: {e:#}"));
                     state.lock().unwrap().problem = Some(e.to_string());
                     ctx.request_repaint();
                 })
                 .ok()
         };
-        while let Ok(job) = rx.recv() {
+        loop {
+            let job = match rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(j) => Some(j),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            // Nothing to see yet? A still screen sends nothing more by itself, so
+            // ask for more; then try another way of decoding.
+            if let Some((id, f, _)) = now.as_ref().filter(|_| slot.count() == had) {
+                if began.elapsed() > NO_PICTURE && fed >= FEW {
+                    let (id, f) = (*id, *f);
+                    drop(now.take());
+                    let next = ROUTE.fetch_add(1, Ordering::Relaxed) + 1;
+                    tracing::warn!("no picture; trying {:?}", Route::ALL[next % Route::ALL.len()]);
+                    now = open(f).map(|d| (id, f, d));
+                    (had, began, fed, need_key, asked) = (slot.count(), Instant::now(), 0, true, None);
+                }
+                if asked.is_none_or(|t| t.elapsed() > Duration::from_millis(400)) {
+                    asked = Some(Instant::now());
+                    controls.send(ClientMsg::RequestKeyframe);
+                }
+            }
+            let Some(job) = job else { continue };
             let frame = match job {
                 Job::Stream(id, f) => {
                     // The old one first: phones have few decoders.
                     drop(now.take());
                     now = open(f).map(|d| (id, f, d));
-                    (need_key, asked) = (true, None);
+                    (had, began, fed, need_key, asked) = (slot.count(), Instant::now(), 0, true, Some(Instant::now()));
                     continue;
                 }
                 Job::Frame(f) => f,
@@ -257,8 +296,9 @@ fn decoder_thread(
                 }
                 continue;
             }
+            fed += 1;
             if let Err(e) = dec.decode(&frame.data, frame.capture_us) {
-                tracing::warn!("decoding: {e:#}; starting over");
+                slot.note(format!("decoding: {e:#}"));
                 let (id, f) = (*id, *format);
                 drop(now.take());
                 now = open(f).map(|d| (id, f, d));

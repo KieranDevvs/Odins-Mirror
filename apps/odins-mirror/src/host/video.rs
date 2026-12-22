@@ -103,6 +103,9 @@ fn same_layout(a: &[MonitorInfo], b: &[MonitorInfo]) -> bool {
         })
 }
 
+/// How many more times a screen's last picture is sent once it goes still.
+const SETTLE_FRAMES: u32 = 8;
+
 impl Pipelines {
     pub fn new(capture: CaptureKind, settings: EncoderSettings) -> Result<Arc<Self>> {
         let monitors = om_video::list_monitors()?;
@@ -324,6 +327,7 @@ fn video_loop(
     let mut next = Instant::now();
     let mut idle_since: Option<Instant> = None;
     let mut seq = 0u64;
+    let mut settle = 0u32;
     let mut enc_dims = (0u32, 0u32);
     let mut stats = Stats::new(stream_id);
     // UAC prompts and the lock screen: frames come from the system helper.
@@ -419,12 +423,15 @@ fn video_loop(
             }
         };
         let t1 = Instant::now();
+        // Decoders may hold a frame until more come (phones' do), so when the
+        // screen goes still, its last picture is sent a few times more.
+        settle = if new || force { SETTLE_FRAMES } else { settle.saturating_sub(1) };
         // When the frame was really on screen: the present time if the API
         // gives it, else when we started capturing.
         let presented = cap.presented_at().filter(|_| new).unwrap_or(t0);
         let captured_us = clock_us().saturating_sub(t1.saturating_duration_since(presented).as_micros() as u64);
         let frame = match cap.last() {
-            Some(f) if new || force => f,
+            Some(f) if new || force || settle > 0 => f,
             _ => continue,
         };
         let dims = (frame.width & !1, frame.height & !1);

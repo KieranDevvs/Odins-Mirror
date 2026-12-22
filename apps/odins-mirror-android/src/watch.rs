@@ -89,6 +89,8 @@ pub struct Watch {
     /// Space below the app without the keyboard, in points.
     below: f32,
     muted: bool,
+    /// Show how the video is doing (by touching the round trip time).
+    details: bool,
     cursor: Option<(u64, egui::TextureHandle)>,
 }
 
@@ -196,6 +198,7 @@ impl Watch {
             typing_seen: false,
             below: 0.0,
             muted: false,
+            details: false,
             cursor: None,
         }
     }
@@ -403,6 +406,10 @@ impl Watch {
         ui.horizontal(|ui| {
             let ms = self.viewer.round_trip_ms().map_or("Connected".into(), |ms| format!("{ms} ms"));
             pill(ui, &ms, GOOD);
+            let touch = ui.min_rect().expand(8.0);
+            if ui.interact(touch, ui.scope_id().with("details"), egui::Sense::click()).clicked() {
+                self.details = !self.details;
+            }
             let off = match allowed {
                 Some((false, false)) => "Keyboard and mouse off",
                 Some((false, true)) => "Keyboard off",
@@ -551,6 +558,13 @@ impl Watch {
         let shown = r.intersect(area);
         let part = Rect::from_min_max(((shown.min - r.min) / size).to_pos2(), ((shown.max - r.min) / size).to_pos2());
         self.screen.draw(ui, &self.viewer.slot, shown, part);
+        if self.details || !self.viewer.slot.showing() {
+            ui.scope_builder(UiBuilder::new().max_rect(area.shrink(12.0)), |ui| {
+                let wait = if self.details { "" } else { "Waiting for the picture...\n" };
+                let text = format!("{wait}{sw}x{sh}, {}", self.viewer.report());
+                ui.add(egui::Label::new(RichText::new(text).color(MUTED).background_color(BACK)).wrap().selectable(false));
+            });
+        }
 
         // The video leaves the pointer out, except while the host's own user
         // has the mouse.

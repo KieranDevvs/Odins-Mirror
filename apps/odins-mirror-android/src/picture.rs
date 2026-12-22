@@ -27,6 +27,9 @@ struct Waiting {
     newest: Option<Picture>,
     spare: Vec<(Vec<u8>, Vec<u8>)>,
     count: u64,
+    drawn: u64,
+    /// The decoder in use, or the last thing that went wrong.
+    note: String,
 }
 
 impl Slot {
@@ -50,6 +53,29 @@ impl Slot {
 
     pub fn give_back(&self, p: Picture) {
         self.0.lock().unwrap().recycle(p);
+    }
+
+    /// Remember what's going on, for when someone asks why there's no picture.
+    pub fn note(&self, note: String) {
+        let mut w = self.0.lock().unwrap();
+        if w.note != note {
+            tracing::info!("{note}");
+            w.note = note;
+        }
+    }
+
+    pub fn drew(&self) {
+        self.0.lock().unwrap().drawn += 1;
+    }
+
+    pub fn showing(&self) -> bool {
+        self.0.lock().unwrap().drawn > 0
+    }
+
+    /// How it's going, in a few words.
+    pub fn report(&self) -> String {
+        let w = self.0.lock().unwrap();
+        format!("{} decoded, {} drawn. {}", w.count, w.drawn, w.note)
     }
 
     /// Pictures decoded so far.
@@ -131,7 +157,7 @@ mod gl {
                     return;
                 }
                 if let Err(e) = unsafe { s.paint(painter.gl(), &slot, part) } {
-                    tracing::error!("drawing the picture: {e}");
+                    slot.note(format!("drawing the picture: {e}"));
                     s.broken = true;
                 }
             });
@@ -209,6 +235,8 @@ mod gl {
 
         unsafe fn paint(&mut self, gl: &glow::Context, slot: &Slot, part: Rect) -> Result<(), String> {
             unsafe {
+                // Anything left from before isn't ours.
+                gl.get_error();
                 gl.active_texture(glow::TEXTURE0);
                 let program = self.setup(gl)?;
                 if let Some(p) = slot.take() {
@@ -233,6 +261,10 @@ mod gl {
                 gl.bind_texture(glow::TEXTURE_2D, None);
                 gl.active_texture(glow::TEXTURE0);
                 gl.bind_vertex_array(None);
+                match gl.get_error() {
+                    glow::NO_ERROR => slot.drew(),
+                    e => slot.note(format!("drawing the picture: OpenGL error {e:#x}")),
+                }
             }
             Ok(())
         }
@@ -261,6 +293,7 @@ mod plain {
             }
             if let Some(t) = &self.0 {
                 ui.painter().image(t.id(), area, part, egui::Color32::WHITE);
+                slot.drew();
             }
         }
     }

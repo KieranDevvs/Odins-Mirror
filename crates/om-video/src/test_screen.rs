@@ -1,6 +1,7 @@
 //! A made-up computer for testing (`ODINS_MIRROR_TEST_SCREEN=1` on a host):
 //! two monitors showing a drawn desktop instead of the real one. Clicks leave
-//! marks on it, so a viewer can be seen to work. (The host doesn't touch the
+//! marks on it, so a viewer can be seen to work. Something always moves on it,
+//! unless the setting is `still`: then it changes only when clicked. (The host doesn't touch the
 //! real mouse and keyboard then either.)
 
 use std::sync::{Mutex, OnceLock};
@@ -29,6 +30,10 @@ pub fn monitors() -> Vec<MonitorInfo> {
     vec![m(0, 0, 1920, 1080), m(1, 1920, 1280, 1024)]
 }
 
+fn still() -> bool {
+    std::env::var("ODINS_MIRROR_TEST_SCREEN").is_ok_and(|v| v == "still")
+}
+
 /// Desktop position and colour of each click so far.
 static MARKS: Mutex<Vec<(i32, i32, [u8; 3])>> = Mutex::new(Vec::new());
 
@@ -48,6 +53,9 @@ pub struct TestCapturer {
     start: Instant,
     every: Duration,
     next: Instant,
+    still: bool,
+    /// Marks on the last frame; None before the first.
+    shown: Option<usize>,
 }
 
 fn rect(px: &mut [u8], (w, h): (usize, usize), x: i32, y: i32, rw: i32, rh: i32, c: [u8; 3]) {
@@ -109,7 +117,7 @@ impl TestCapturer {
             data: desktop.clone(),
         };
         let every = Duration::from_secs(1) / fps.max(1);
-        Self { at: (m.x, m.y), desktop, frame, start: Instant::now(), every, next: Instant::now() }
+        Self { at: (m.x, m.y), desktop, frame, start: Instant::now(), every, next: Instant::now(), still: still(), shown: None }
     }
 }
 
@@ -121,12 +129,18 @@ impl Capturer for TestCapturer {
     fn capture(&mut self) -> Result<Captured<'_>> {
         std::thread::sleep(self.next.saturating_duration_since(Instant::now()));
         self.next = Instant::now() + self.every / 2;
+        let marks = MARKS.lock().unwrap().clone();
+        if self.still && self.shown.replace(marks.len()) == Some(marks.len()) {
+            return Ok(Captured::Unchanged);
+        }
         self.frame.data.copy_from_slice(&self.desktop);
         let size = (self.frame.width as usize, self.frame.height as usize);
         // Something that always moves: a light crossing the taskbar.
         let x = self.start.elapsed().as_millis() as i32 / 4 % self.frame.width as i32;
-        rect(&mut self.frame.data, size, x, size.1 as i32 - 4, 60, 4, [120, 200, 140]);
-        for &(mx, my, c) in MARKS.lock().unwrap().iter() {
+        if !self.still {
+            rect(&mut self.frame.data, size, x, size.1 as i32 - 4, 60, 4, [120, 200, 140]);
+        }
+        for &(mx, my, c) in &marks {
             let (x, y) = (mx - self.at.0, my - self.at.1);
             rect(&mut self.frame.data, size, x - 9, y - 9, 18, 18, [16, 18, 22]);
             rect(&mut self.frame.data, size, x - 7, y - 7, 14, 14, c);

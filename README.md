@@ -367,7 +367,8 @@ The buttons below bring up the phone's **Keyboard**; **Keys** it doesn't have (E
 F12, Ctrl+Alt+Del); **Sound**; and each **Screen**. Ctrl, Alt, Shift and Win stay down for the next key, so Ctrl and
 then C copies. **Hide** leaves only the picture and a Menu button. Whoever is at the computer still
 has priority with the mouse, and can switch the phone's keyboard and mouse off, as for any
-viewer. The video stops while the app is in the background, and comes back with it. The on-screen keyboard can only
+viewer. Touch the round trip time (such as **3 ms**) to see how the video is doing. If a phone's decoder gives no
+picture, the app tries another way of decoding by itself. The video stops while the app is in the background, and comes back with it. The on-screen keyboard can only
 type what's on a US keyboard: letters like é and signs like £ don't arrive.
 
 The rest needs no connection to the screen, so it's quick and nobody at the computer sees a viewer:
@@ -589,7 +590,7 @@ updates an app with one signed by the same key. To work on it without a phone, r
 `ODINS_MIRROR_CONFIG_DIR=<scratch folder> cargo run -p odins-mirror-android`. Set
 `ODINS_MIRROR_POWER_DRY_RUN=1` on a test host to log commands instead of carrying them out, and
 `ODINS_MIRROR_TEST_SCREEN=1` to have it share two made-up monitors and log viewers' input, instead of your own
-screen, mouse and keyboard.
+screen, mouse and keyboard (`still` instead of `1`: a screen where nothing moves).
 
 FFmpeg is LGPL. Linking it statically is fine as long as this app's source is available, so users can relink
 against a modified FFmpeg; the build uses no GPL or non-free FFmpeg parts.
