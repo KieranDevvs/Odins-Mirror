@@ -182,6 +182,8 @@ mod tests {
         password: bool,
         rect: Rect,
         copied: Vec<String>,
+        /// The text on screen.
+        seen: String,
     }
 
     impl Window {
@@ -189,7 +191,7 @@ mod tests {
             let ctx = Context::default();
             crate::apply(&ctx);
             paste_from(&ctx, move |give| give(clipboard.into()));
-            let mut w = Self { ctx, time: 0.0, text: text.into(), password, rect: Rect::NOTHING, copied: vec![] };
+            let mut w = Self { ctx, time: 0.0, text: text.into(), password, rect: Rect::NOTHING, copied: vec![], seen: String::new() };
             w.frame(vec![]);
             w.frame(vec![]);
             w
@@ -205,6 +207,7 @@ mod tests {
                 *rect = field(ui, text, "hint", 200.0).rect;
             });
             out.textures_delta.clear();
+            self.seen = out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text()) } else { None }).collect();
             self.copied.extend(out.platform_output.commands.into_iter().filter_map(|c| match c {
                 egui::OutputCommand::CopyText(t) => Some(t),
                 _ => None,
@@ -261,6 +264,33 @@ mod tests {
         w.choose(ALL);
         w.choose(COPY);
         assert!(w.copied.is_empty());
+    }
+
+    #[test]
+    fn shows_a_password_while_its_eye_is_held() {
+        let mut w = Window::new("made up", true, "");
+        w.click(w.rect.left_center() + vec2(4.0, 0.0), PointerButton::Primary);
+        let focused = w.ctx.memory(|m| m.focused());
+        assert!(focused.is_some() && !w.seen.contains("made up"));
+        let eye = w.rect.right_center() + vec2(12.0, 0.0);
+        let press = |pressed| Event::PointerButton { pos: eye, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        w.frame(vec![Event::PointerMoved(eye)]);
+        assert!(!w.seen.contains("made up"), "pointing at it isn't enough");
+        let touch = |phase| Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(0), phase, pos: eye, force: None };
+        // With the mouse, then with a finger, which egui treats as asking for a menu after a while.
+        for finger in [false, true] {
+            let with = |phase, e| if finger { vec![touch(phase), e] } else { vec![e] };
+            w.frame(with(egui::TouchPhase::Start, press(true)));
+            for _ in 0..180 {
+                w.frame(vec![]);
+                assert!(w.seen.contains("made up"), "finger: {finger}");
+                assert!(!menu::any_open(&w.ctx));
+            }
+            w.frame(with(egui::TouchPhase::End, press(false)));
+            w.frame(vec![]);
+            assert!(!w.seen.contains("made up"));
+            assert_eq!(w.ctx.memory(|m| m.focused()), focused, "typing goes on");
+        }
     }
 
     #[test]

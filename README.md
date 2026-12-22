@@ -120,7 +120,8 @@ their own capture, input and audio backends, but haven't been run on real machin
     <td align="center" valign="middle"><img src="docs/screenshots/phone-app.png" width="300" alt="The This app page: the phone's name, viewing settings and updates"><br><sub><b>Android app › Settings › This app</b>: its name, viewing, and updates</sub></td>
   </tr>
   <tr>
-    <td align="center" valign="middle" colspan="2"><img src="docs/screenshots/phone-paste.png" width="300" alt="The menu of the password box, with Cut, Copy, Paste and Select all"><br><sub><b>Android app</b>: hold a finger on any text box to paste</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-paste.png" width="300" alt="The menu of the password box, with Cut, Copy, Paste and Select all"><br><sub><b>Android app</b>: hold a finger on any text box to paste</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-password.png" width="300" alt="A password shown in plain text while the eye at the end of its box is held"><br><sub><b>Any password box</b>: hold the eye to see what's in it</sub></td>
   </tr>
   <tr>
     <td align="center" valign="middle" colspan="2"><img src="docs/screenshots/phone-on-pc.png" alt="A phone's screen in a viewer window on a PC, with the menu open"><br><sub><b>A phone on a PC</b>: the same viewer window</sub></td>
@@ -446,6 +447,9 @@ remove them.
 
 **Text boxes.** Hold a finger on one for **Cut**, **Copy**, **Paste** and **Select all**; tapping an empty one a second
 time opens the same menu. Passwords can be pasted, but not copied. On the desktop it's a right-click.
+
+**Passwords** show as dots. Hold the eye at the end of the box to see what's in it; let go and it's hidden again. The
+desktop app has it too.
 
 **Opening a computer** shows the computer's screen and works its mouse and keyboard, decoding the video with the
 phone's own hardware:

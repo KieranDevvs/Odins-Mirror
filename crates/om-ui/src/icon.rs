@@ -14,6 +14,7 @@ pub enum Icon {
     Stop,
     Close,
     Keyboard,
+    Eye,
 }
 
 /// A button with a picture. Its name is for screen readers.
@@ -51,6 +52,13 @@ pub fn draw(ui: &Ui, icon: Icon, r: Rect, color: Color32) {
             for y in [0.44, 0.61, 0.78] {
                 p.line_segment([at(0.32, y), at(0.68, y)], Stroke::new(1.0, color));
             }
+        }
+        Icon::Eye => {
+            // Two lids that meet in the corners, and the pupil.
+            let lid = |up: f32| (0..=12).map(|i| i as f32 / 12.0).map(|x| at(x, 0.5 + up * 0.32 * (x * std::f32::consts::PI).sin())).collect();
+            p.add(Shape::line(lid(-1.0), line));
+            p.add(Shape::line(lid(1.0), line));
+            p.circle_filled(at(0.5, 0.5), r.width() * 0.15, color);
         }
         Icon::Keyboard => {
             p.rect_stroke(part(0.0, 0.18, 1.0, 0.82), 1.0, line, StrokeKind::Inside);

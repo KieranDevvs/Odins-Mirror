@@ -1082,7 +1082,8 @@ pub fn text_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Res
     text_field_ex(ui, text, hint, width, false)
 }
 
-/// Masked text box (passwords).
+/// Masked text box (passwords), with an eye at its end: what's in it shows
+/// while that's held.
 pub fn password_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {
     text_field_ex(ui, text, hint, width, true)
 }
@@ -1134,20 +1135,58 @@ fn boxed(ui: &mut Ui, margin: egui::Margin, add: impl FnOnce(&mut Ui) -> Respons
 fn text_field_ex(ui: &mut Ui, text: &mut String, hint: &str, width: f32, password: bool) -> Response {
     let slot = ui.painter().add(Shape::Noop);
     edit::before(ui.ctx());
-    let margin = if touch() { egui::Margin::symmetric(8, 13) } else { egui::Margin::symmetric(6, 4) };
+    let mut margin = if touch() { egui::Margin::symmetric(8, 13) } else { egui::Margin::symmetric(6, 4) };
+    let eye = if !password { 0.0 } else if touch() { 44.0 } else { 26.0 };
+    margin.right += eye as i8;
+    let eye_id = ui.next_auto_id().with("eye");
+    // Until the finger lifts: egui itself ends a long press, to offer a menu.
+    let show = password && ui.input(|i| i.pointer.any_down() && i.pointer.latest_pos().is_some()) && {
+        let pressed = ui.ctx().read_response(eye_id).is_some_and(|r| r.is_pointer_button_down_on());
+        pressed || ui.data(|d| d.get_temp::<bool>(eye_id)).unwrap_or_default()
+    };
+    if password {
+        ui.data_mut(|d| d.insert_temp(eye_id, show));
+    }
+    // Pressing the eye takes the focus from the box, and with it a phone's keyboard.
+    let typing: Option<egui::Id> = ui.memory(|m| m.focused()).filter(|_| show);
+    // Only looks different: it's still a password to the keyboard and to Copy.
+    let mut plain = |ui: &Ui, text: &dyn egui::TextBuffer, _wrap: f32| {
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let mut job = egui::text::LayoutJob::simple_singleline(text.as_str().to_owned(), font, TEXT);
+        job.keep_trailing_whitespace = true;
+        ui.fonts_mut(|f| f.layout_job(job))
+    };
     let inner = boxed(ui, margin, |ui| {
-        ui.add(
-            egui::TextEdit::singleline(text)
-                .hint_text(hint)
-                .password(password)
-                // The box is taller than one line; keep the text on its centre line.
-                .align(egui::Align2::LEFT_CENTER)
-                .frame(egui::Frame::NONE)
-                .desired_width(width),
-        )
+        let mut edit = egui::TextEdit::singleline(text)
+            .hint_text(hint)
+            .password(password)
+            // The box is taller than one line; keep the text on its centre line.
+            .align(egui::Align2::LEFT_CENTER)
+            .frame(egui::Frame::NONE)
+            .desired_width(width - eye);
+        if show {
+            edit = edit.layouter(&mut plain);
+        }
+        ui.add(edit)
     });
     let r = inner.response.rect;
-    tap_anywhere(ui, r, &inner.inner);
+    if password {
+        let end = Rect::from_min_max(pos2(r.right() - eye - 4.0, r.top()), r.max);
+        // (Dragging too, or a finger that moves a little would scroll the page.)
+        let hold = ui.interact(end, eye_id, Sense::click_and_drag());
+        hold.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Hold to show the password"));
+        if typing == Some(inner.inner.id) {
+            inner.inner.request_focus();
+        }
+        let color = if show { TEXT } else if hold.hovered() { g(200) } else { MUTED };
+        icon::draw(ui, icon::Icon::Eye, Rect::from_center_size(end.center(), egui::Vec2::splat(if touch() { 18.0 } else { 14.0 })), color);
+        if !touch() {
+            hold.on_hover_text("Hold to show");
+        }
+        tap_anywhere(ui, Rect::from_min_max(r.min, end.left_bottom()), &inner.inner);
+    } else {
+        tap_anywhere(ui, r, &inner.inner);
+    }
     keep_in_view(ui, r, &inner.inner);
     edit::menu(&inner.response, &inner.inner, text.is_empty(), password);
     if auto::enabled() {
