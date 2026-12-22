@@ -6,4 +6,6 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+om-proto.workspace = true
+om-remote.workspace = true
 egui = { version = "0.37", default-features = false }

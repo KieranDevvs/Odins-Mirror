@@ -18,7 +18,7 @@
 
 use egui::{pos2, vec2, Align, Area, Color32, Context, CursorIcon, Id, Key, Modifiers, Order, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, Ui};
 
-use crate::{auto, black, g, layout, paint_lit_row, paint_menu_panel, scroll_area_sized, shadow_text, text_top, touch, white, Canvas, BAD, BODY, GOOD, MUTED, OUTLINE, TEXT, TOUCH_H, WARN};
+use crate::{auto, black, g, layout, paint_lit_row, paint_menu_panel, safe_area, scroll_area_sized, shadow_text, text_top, touch, white, Canvas, BAD, BODY, GOOD, MUTED, OUTLINE, TEXT, TOUCH_H, WARN};
 
 /// Space between a menu's edge and its rows.
 const PAD: f32 = 4.0;
@@ -315,7 +315,7 @@ fn level(sh: &mut Shared, depth: usize, add: impl FnOnce(&mut Menu)) {
         return;
     }
     let ctx = sh.ctx.clone();
-    let screen = ctx.content_rect().shrink(EDGE_GAP);
+    let screen = safe_area(&ctx).shrink(EDGE_GAP);
     let parent = depth.checked_sub(1).map(|d| (sh.st.levels[d].rect, sh.st.levels[d].left));
     let at = sh.st.at;
     let l = &mut sh.st.levels[depth];
@@ -852,7 +852,7 @@ mod tests {
         let mut w = Window::new();
         w.open();
         w.to(w.row(0, 1));
-        w.wait(0.3);
+        w.wait(1.5);
         assert_eq!(w.levels().len(), 2);
         w.click(w.row(1, 1), PointerButton::Primary);
         assert_eq!(w.levels().len(), 3);
@@ -867,7 +867,7 @@ mod tests {
         let mut w = Window::new();
         w.open();
         w.to(w.row(0, 1));
-        w.wait(0.3);
+        w.wait(1.5);
         w.to(w.row(0, 0));
         w.wait(0.1);
         assert_eq!(w.levels().len(), 2, "too soon");
@@ -881,7 +881,7 @@ mod tests {
         w.open();
         let from = w.row(0, 1);
         w.to(from);
-        w.wait(0.3);
+        w.wait(1.5);
         // Down and across to the submenu's second row, over "Tick", slowly.
         let to = w.row(1, 1);
         for i in 1..=36 {
@@ -954,6 +954,32 @@ mod tests {
         assert_eq!(w.name, "Office laptop");
         assert_eq!(w.levels().len(), 1);
         assert!(w.done.is_empty());
+    }
+
+    #[test]
+    fn a_finger_scrolls_a_tall_menu() {
+        let mut w = Window::new();
+        w.rows = 80;
+        w.open();
+        w.wait(0.1);
+        let r = w.levels()[0];
+        let x = r.center().x;
+        let touch = |phase, y: f32| Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos: pos2(x, y), force: None };
+        let press = |pressed, y: f32| Event::PointerButton { pos: pos2(x, y), button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        // (The first touch ever is what tells it there's a touch screen.)
+        for from in [r.top() + PAD + 1.5, r.top() + PAD + ROW * 0.5, r.top() + 300.0, r.top() + 400.0, r.top() + 400.0] {
+            let mut y = from;
+            w.frame(vec![touch(egui::TouchPhase::Start, y), Event::PointerMoved(pos2(x, y)), press(true, y)]);
+            for _ in 0..20 {
+                y -= 18.0;
+                w.frame(vec![touch(egui::TouchPhase::Move, y), Event::PointerMoved(pos2(x, y))]);
+            }
+            w.frame(vec![touch(egui::TouchPhase::End, y), press(false, y), Event::PointerGone]);
+            w.wait(1.5);
+        }
+        assert!(w.done.is_empty() && w.levels().len() == 1, "{:?}", w.done);
+        w.click(pos2(x, r.bottom() - PAD - ROW / 2.0), PointerButton::Primary);
+        assert_eq!(w.done, ["last"]);
     }
 
     #[test]

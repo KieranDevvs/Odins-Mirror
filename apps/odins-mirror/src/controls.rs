@@ -8,12 +8,12 @@ use std::time::Duration;
 use anyhow::Result;
 use egui::{RichText, Ui};
 use om_net::Identity;
-use om_proto::DisplayMode;
-use om_remote::fleet::{Action, Ask, Fleet, Live, Target};
-use om_remote::{Error, Paired};
+use om_remote::fleet::{Ask, Fleet, Live, Target};
+use om_remote::Paired;
 
 use crate::launcher::{ClientConfig, RecentHost};
-use crate::ui_theme::menu::{Item, Menu};
+use crate::ui_theme::computer::{power_and_displays, About, Picked};
+use crate::ui_theme::menu::Menu;
 use crate::ui_theme::{self as t, BAD, MUTED, WARN};
 
 /// Asking a computer to trust this one.
@@ -190,87 +190,21 @@ impl Controls {
     /// The Power and Displays menus of a computer. Returns what was picked:
     /// ask whether that's really meant, then `send` it.
     pub fn menus(&mut self, m: &mut Menu, r: &RecentHost, l: Option<&Live>) -> Option<(Target, Ask)> {
-        let status = l.and_then(|l| l.state.as_ref());
-        let on = status.and_then(|s| s.as_ref().ok()).filter(|_| l.is_some_and(|l| !l.busy));
-        let asleep = matches!(status, Some(Err(Error::Unreachable)));
-        let name = r.title();
-        let mut picked = None;
-        m.submenu(Item::new("Power").enabled(on.is_some() || asleep), |m| {
-            for a in [Action::Sleep, Action::Lock, Action::Restart, Action::TurnOff] {
-                let can = on.is_some_and(|s| a != Action::Sleep || s.can_sleep);
-                picked = picked.or(self.pick(m, name, a, can, false));
-            }
-            m.separator();
-            if m.item(Item::new("Wake up").enabled(asleep && !r.wake.is_empty())) {
+        let about = About { name: r.title(), known: r.fingerprint.is_some(), can_wake: !r.wake.is_empty(), this: "this PC" };
+        match power_and_displays(m, &about, l, &mut self.force)? {
+            Picked::Do(ask) => Some((target(r)?, ask)),
+            Picked::Wake => {
                 if let (Some(c), Some((_, f))) = (target(r), self.fleet()) {
                     f.wake(&c, r.wake.clone());
                 }
+                None
             }
-            if asleep {
-                let why = if r.wake.is_empty() {
-                    "It can be woken from here once it has trusted this PC."
-                } else {
-                    "Works on the same network, if Wake-on-LAN is on in that computer's settings."
-                };
-                m.note(why, MUTED);
-            }
-        });
-        m.submenu(Item::new("Displays").enabled(on.is_some()), |m| {
-            let now = on.and_then(|s| s.display);
-            if now.is_some() {
-                for d in [DisplayMode::PcOnly, DisplayMode::SecondOnly, DisplayMode::Extend, DisplayMode::Duplicate] {
-                    picked = picked.or(self.pick(m, name, Action::Display(d), true, now == Some(d)));
-                }
-                m.separator();
-            }
-            picked = picked.or(self.pick(m, name, Action::ScreensOff, true, false));
-        });
-        match status {
-            Some(Err(Error::NotTrusted)) => m.note("Power and displays need it to trust this PC first.", MUTED),
-            Some(Err(e @ (Error::WrongHost | Error::Other(_)))) => m.note(&e.to_string(), WARN),
-            _ if r.fingerprint.is_none() => m.note("Power and displays work once you've connected or it trusts this PC.", MUTED),
-            _ => {}
         }
-        picked.and_then(|a| Some((target(r)?, a)))
-    }
-
-    /// One action, with its question in a menu of its own.
-    fn pick(&mut self, m: &mut Menu, name: &str, a: Action, enabled: bool, current: bool) -> Option<Ask> {
-        let item = Item::new(a.label()).enabled(enabled).current(current);
-        let (item, color) = match a {
-            Action::TurnOff => (item.bad(), Some(BAD)),
-            Action::Restart => (item.warn(), Some(WARN)),
-            _ => (item, None),
-        };
-        let mut picked = None;
-        m.submenu(item, |m| {
-            if m.age() == 0.0 {
-                self.force = false;
-            }
-            let yes = if matches!(a, Action::Display(_)) { "Switch" } else { a.label() };
-            let pressed = m.ask(&a.question(name), a.warning(), yes, color, |ui| {
-                if a.can_force() {
-                    t::checkbox(ui, &mut self.force, "Force programs to close");
-                }
-            });
-            if pressed {
-                let mut ask = Ask::new(a);
-                ask.force = a.can_force() && self.force;
-                picked = Some(ask);
-            }
-        });
-        picked
     }
 }
 
 fn target(r: &RecentHost) -> Option<Target> {
     Some(Target { address: r.address.clone(), fingerprint: r.fingerprint.clone()? })
-}
-
-/// The box over the window that has the last word.
-pub fn question(name: &str, ask: &Ask) -> t::modal::Question {
-    let detail = if ask.force { "Its programs are closed at once, and unsaved work is lost." } else { ask.action.warning() };
-    t::modal::Question::new(ask.action.question(name), detail)
 }
 
 /// While computers are on screen, their state should keep up.

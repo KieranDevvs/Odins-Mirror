@@ -3784,6 +3784,8 @@ name = "om-ui"
 version = "1.5.0"
 dependencies = [
  "egui",
+ "om-proto",
+ "om-remote",
 ]
 
 [[package]]

@@ -14,6 +14,7 @@
 //! palette for everything else (sliders, scrollbars, tooltips).
 
 pub mod auto;
+pub mod computer;
 pub mod menu;
 pub mod modal;
 
@@ -102,6 +103,16 @@ fn install_fonts(ctx: &egui::Context) {
 // ---------------------------------------------------------------- touch
 
 static TOUCH: AtomicBool = AtomicBool::new(false);
+
+/// Where menus and questions may go, if not the whole window: a phone's bars
+/// and keyboard cover some of it. Set every frame.
+pub fn set_safe_area(ctx: &egui::Context, area: Rect) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("om-safe-area"), area));
+}
+
+pub(crate) fn safe_area(ctx: &egui::Context) -> Rect {
+    ctx.data(|d| d.get_temp(egui::Id::unique("om-safe-area"))).unwrap_or(ctx.content_rect())
+}
 
 /// For phones: controls are big enough for a thumb, and lines are as thick as
 /// the font's pixels, so the whole skin is scaled up together. Call

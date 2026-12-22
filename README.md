@@ -88,16 +88,16 @@ their own capture, input and audio backends, but haven't been run on real machin
     <td align="center" valign="middle"><img src="docs/screenshots/phone-pair.png" width="300" alt="The Android app showing the same code"><br><sub><b>Android app</b>: the same code, on the phone</sub></td>
   </tr>
   <tr>
-    <td align="center" valign="middle"><img src="docs/screenshots/phone-view.png" width="300" alt="A computer's screen on the phone, with a floating button and its open menu: keyboard, keys, sound and each screen"><br><sub><b>Android app</b>: a computer's screen, with the floating button's menu open (a test picture here)</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-view.png" width="300" alt="A computer's screen on the phone, with a floating button and its open menu: each screen, keyboard, keys, sound, power and displays"><br><sub><b>Android app</b>: a computer's screen, with the floating button's menu open (a test picture here)</sub></td>
     <td align="center" valign="middle"><img src="docs/screenshots/phone-typing.png" width="300" alt="Typing on a computer with the phone's keyboard, under its screen"><br><sub><b>Android app</b>: typing with the phone's own keyboard</sub></td>
   </tr>
   <tr>
     <td align="center" valign="middle"><img src="docs/screenshots/controls.png" alt="A computer's right-click menu with Power open, and turning it off"><br><sub><b>A computer's menu</b>: power and displays of one that trusts this PC</sub></td>
-    <td align="center" valign="middle"><img src="docs/screenshots/phone-confirm.png" width="300" alt="The Android app asking whether to turn off a computer"><br><sub><b>Android app</b>: every action asks first</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-confirm.png" width="300" alt="The Android app asking whether to restart a computer, with Yes and No"><br><sub><b>Android app</b>: every action asks first</sub></td>
   </tr>
   <tr>
     <td align="center" valign="middle"><img src="docs/screenshots/confirm.png" alt="Are you sure? Turn off Office laptop, with Yes and No"><br><sub><b>Are you sure?</b>: dangerous and permanent actions ask first</sub></td>
-    <td align="center" valign="middle"><img src="docs/screenshots/phone.png" width="300" alt="The Android app's controls for a computer: view and control, sleep, lock, turn off, restart, and display modes"><br><sub><b>Android app</b>: power and displays, without connecting to the screen</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone.png" width="300" alt="A computer's menu on the phone with Power open: sleep, lock, restart, turn off and wake up"><br><sub><b>Android app</b>: power and displays, without connecting to the screen</sub></td>
   </tr>
 </table>
 
@@ -367,7 +367,7 @@ editing its files. Trust devices you control, and revoke the ones you lose.
 
 A device you've [trusted](#trusted-devices) can do these to the computer without opening its screen, so it's quick and
 nobody there sees a viewer. In the desktop app they're in the computer's right-click menu, under **Power** and **Displays**;
-in the Android app, on the computer's page:
+in the Android app, in the menu you get by holding a finger on the computer:
 
 - **Sleep**, **Lock**, **Turn off** and **Restart**. The last two can force programs with unsaved work to close.
 - **Displays**: first only, second only, extend or duplicate (as Win+P does), or **Screens off**.
@@ -379,9 +379,11 @@ these work for computers you reach by address, not yet for friends' computers th
 
 ### Android app
 
-For computers that trust your phone, in Rust like the rest, with the same look.
+For computers that trust your phone, in Rust like the rest, with the same look and the same list of computers. Tap
+one to open it. Hold a finger on it for its menu: its [power and displays](#power-and-displays) (without connecting to
+its screen), renaming, and forgetting it. Tapping one that's off opens the menu too, for **Wake up**.
 
-**View and control** shows the computer's screen and works its mouse and keyboard, decoding the video with the
+**Opening a computer** shows the computer's screen and works its mouse and keyboard, decoding the video with the
 phone's own hardware:
 
 | Do this | On the computer |
@@ -394,23 +396,22 @@ phone's own hardware:
 | Pinch | Zooms the picture, up to 8 times; it follows the pointer. Works from the middle of a scroll too |
 
 Everything else is behind a round button floating over the picture. Drag it anywhere out of the way (it's remembered),
-and tap it to open or close its menu: the phone's **Keyboard**; **Keys** it doesn't have (Esc, Ctrl, Alt, Win, arrows,
-F1 to F12, Ctrl+Alt+Del); **Sound**; each **Screen**; **Whole screen**, to undo zooming; and **Leave**. Android's back
+and tap it to open its menu: each **Screen**; the phone's **Keyboard**; **Keys** it doesn't have (Esc, Ctrl, Alt, Win,
+arrows, F1 to F12), which stay up to use along with the picture; **Whole screen**, to undo zooming; **Sound**;
+the computer's **Power** and **Displays**; **Send Ctrl+Alt+Del**; and **Disconnect**. Android's back
 gesture opens and closes the menu too, so a swipe near the edge doesn't end the session. Ctrl, Alt, Shift and Win stay
 down for the next key, so Ctrl and then C copies; the button has a green ring meanwhile, and an amber one when
 someone at the computer is using it or has switched your keyboard or mouse off.
 
 Whoever is at the computer still has priority with the mouse, and can switch the phone's keyboard and mouse off, as
-for any viewer. Touch the round trip time (such as **3 ms**) in the menu to see how the video is doing. If a phone's
+for any viewer. **Speed readings** in the menu shows how the video is doing. If a phone's
 decoder gives no picture, the app tries another way of decoding by itself. The video stops while the app is in the
 background, and comes back with it. The on-screen keyboard can only type what's on a US keyboard: letters like é and
 signs like £ don't arrive.
 
-The computer's page also has its [power and displays](#power-and-displays), without connecting to the screen.
-
-Build it with `scripts/build-android.sh` ([Building](#building)) and install `dist/Odins-Mirror-Android.apk`. In
-its **Pair** tab, type the address shown under This PC on the computer's Computers tab, then compare the codes as
-[above](#trusted-devices). Both need this version or later. From outside your home network, use the computer's
+Build it with `scripts/build-android.sh` ([Building](#building)) and install `dist/Odins-Mirror-Android.apk`. Type the
+address shown under This PC on the computer's Computers tab, press **Add**, then compare the codes as
+[above](#trusted-devices). The phone's own name is in its Settings. Both need this version or later. From outside your home network, use the computer's
 public address with its port forwarded, or a VPN. It doesn't use the identity server yet.
 
 The phone's key is in the app's private storage, and left out of backups and phone-to-phone copies: a new phone has
@@ -691,8 +692,8 @@ emulator with a test picture and logged input; its sound was received but not li
 works on a real Snapdragon phone; the floating button and the better pinch were only tried on the emulator. The macOS
 and Linux versions of the commands still need trying.
 
-The single list of computers, the menus and the Yes/No box are new on the desktop. They were tested with scripted
-clicks in test copies, with friends through a local identity server; the phone still has its own layout.
+The single list of computers, the menus and the Yes/No box are new. They were tested with scripted clicks in
+test copies, with friends through a local identity server, and on an Android 15 emulator.
 
 Next:
 1. HDR and 10-bit (P010) end to end.

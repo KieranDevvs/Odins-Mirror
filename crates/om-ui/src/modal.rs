@@ -3,7 +3,7 @@
 
 use egui::{vec2, Area, Context, Id, Key, Modifiers, Order, Rect, RichText, Sense};
 
-use crate::{black, card, touch, touch_button, button, dialog_buttons, BACK, BAD, MUTED, TEXT};
+use crate::{black, card, safe_area, touch, touch_button, button, dialog_buttons, BACK, BAD, MUTED, TEXT};
 
 /// Yes can't be chosen sooner than this, so the second half of a double click
 /// on whatever opened the question isn't an answer to it.
@@ -49,6 +49,7 @@ impl Question {
         let size_id = id.with("height");
         let width = 360.0_f32.min(screen.width() - 24.0).floor();
         let height: f32 = ctx.data(|d| d.get_temp(size_id)).unwrap_or(150.0);
+        let screen = safe_area(ctx);
         let pos = (screen.center() - vec2(width, height) / 2.0).round();
         let mut answer = None;
         let out = Area::new(id).order(Order::Foreground).fixed_pos(pos).constrain(false).fade_in(false).show(ctx, |ui| {

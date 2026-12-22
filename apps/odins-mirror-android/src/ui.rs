@@ -1,11 +1,13 @@
-//! The screens: the list of computers, one computer's controls, and pairing.
+//! The list of computers with a menu for each, adding one, and settings.
 //! (Watching a computer is in `watch`.)
 
 use egui::{Color32, RichText, Ui};
-use om_proto::{DisplayMode, HostStatus};
-use om_remote::fleet::{self, describe, Action, Live};
+use om_remote::fleet::{self, describe, Live, Target};
 use om_remote::Error;
-use om_ui::{self as t, card, pill, BACK, BAD, GOOD, MUTED, WARN};
+use om_ui::computer::{power_and_displays, About, Picked};
+use om_ui::menu::{self, Item};
+use om_ui::modal::Question;
+use om_ui::{self as t, card, list_item, pill, ListItem, BACK, BAD, GOOD, MUTED, WARN};
 
 use crate::model::{Computer, Model, Pairing};
 use crate::watch::Watch;
@@ -18,17 +20,25 @@ pub struct System {
     pub stay_on: Box<dyn Fn(bool)>,
 }
 
-enum Screen {
-    List,
-    /// By fingerprint.
-    Computer(String),
-    Pair,
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Computers,
+    Settings,
 }
 
-#[derive(Clone, Copy)]
-enum Ask {
-    Do(fleet::Ask),
-    Forget,
+/// What to do once "Are you sure?" is answered with Yes, by fingerprint.
+enum Sure {
+    Do(Target, fleet::Ask),
+    Forget(String),
+}
+
+/// Picked on a row or in its menu.
+enum Act {
+    Open(Computer),
+    Pair(String),
+    Wake(Computer),
+    Rename(String, String),
+    Ask(Question, Sure),
 }
 
 pub struct App {
@@ -37,10 +47,13 @@ pub struct App {
     /// Watching a computer; covers everything else.
     watch: Option<Watch>,
     icon: Option<egui::TextureHandle>,
-    screen: Screen,
+    tab: Tab,
+    /// What's typed in the box on top of the list.
     address: String,
-    /// Waiting for "yes, really".
-    ask: Option<Ask>,
+    /// Force programs to close (while the menu asking about it is open).
+    force: bool,
+    /// Waiting for Yes or No.
+    asking: Option<(Question, Sure)>,
 }
 
 pub fn style(ctx: &egui::Context) {
@@ -62,15 +75,6 @@ fn wide(ui: &mut Ui, text: &str, color: Option<Color32>) -> bool {
     t::touch_button(ui, text, w, false, color).clicked()
 }
 
-/// Two buttons side by side; which one was pressed.
-fn pair_of(ui: &mut Ui, a: (&str, bool, Option<Color32>), b: (&str, bool, Option<Color32>)) -> (bool, bool) {
-    ui.horizontal(|ui| {
-        let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
-        (t::touch_button(ui, a.0, w, a.1, a.2).clicked(), t::touch_button(ui, b.0, w, b.1, b.2).clicked())
-    })
-    .inner
-}
-
 fn note(ui: &mut Ui, text: impl Into<String>, color: Color32) {
     ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
 }
@@ -87,245 +91,170 @@ fn state_of(l: &Live) -> (&'static str, Color32) {
 
 impl App {
     pub fn new(model: Model, system: System, icon: Option<egui::TextureHandle>) -> Self {
-        Self { model, system, watch: None, icon, screen: Screen::List, address: String::new(), ask: None }
-    }
-
-    fn go(&mut self, to: Screen) {
-        self.screen = to;
-        self.ask = None;
+        Self { model, system, watch: None, icon, tab: Tab::Computers, address: String::new(), force: false, asking: None }
     }
 
     fn list(&mut self, ui: &mut Ui) {
-        let computers = self.model.get().computers.clone();
-        let mut open = None;
-        card(ui, "Computers", |ui| {
-            if computers.is_empty() {
-                note(ui, "No computers yet. Pair with one running Odin's Mirror to control it, put it to sleep or turn it off from here.", MUTED);
-            }
-            for (i, c) in computers.iter().enumerate() {
-                if i > 0 {
-                    t::separator(ui);
-                }
-                let (state, color) = state_of(&self.model.fleet.get(&c.fingerprint));
-                ui.horizontal(|ui| {
-                    if t::touch_button(ui, "Open", 64.0, false, None).clicked() {
-                        open = Some(c.fingerprint.clone());
-                    }
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&c.name).strong().color(t::TEXT));
-                            pill(ui, state, color);
-                        });
-                        note(ui, &c.address, MUTED);
-                    });
-                });
+        ui.horizontal(|ui| {
+            const ADD: f32 = 64.0;
+            let w = ui.available_width() - ADD - ui.spacing().item_spacing.x - 16.0;
+            t::text_field(ui, &mut self.address, "Computer's address", w);
+            let typed = !self.address.trim().is_empty();
+            if ui.add_enabled_ui(typed, |ui| t::touch_button(ui, "Add", ADD, false, None).clicked()).inner {
+                self.model.pair(self.address.trim().to_string());
             }
         });
-        if computers.is_empty() && wide(ui, "Pair with a computer", None) {
-            self.go(Screen::Pair);
+        ui.add_space(6.0);
+        self.pairing(ui);
+
+        let computers = self.model.get().computers.clone();
+        let mut acts = Vec::new();
+        card(ui, "My computers", |ui| {
+            if computers.is_empty() {
+                note(ui, "None yet. Add one running Odin's Mirror by its address, which is under This PC in the app there. It then has to trust this phone.", MUTED);
+            }
+            for c in &computers {
+                self.computer(ui, c, &mut acts);
+            }
+        });
+        if !computers.is_empty() {
+            ui.add_space(4.0);
+            ui.vertical_centered(|ui| note(ui, "Tap a computer to open it. Hold it for more.", MUTED));
         }
-        if let Some(fp) = open {
-            self.model.fleet.refresh();
-            self.go(Screen::Computer(fp));
+        for a in acts {
+            self.act(a);
         }
     }
 
-    fn computer(&mut self, ui: &mut Ui, fingerprint: &str) {
-        let found = self.model.get().computers.iter().find(|c| c.fingerprint == fingerprint).cloned();
-        let l = self.model.fleet.get(fingerprint);
-        let Some(c) = found else { return self.go(Screen::List) };
-
+    fn computer(&mut self, ui: &mut Ui, c: &Computer, acts: &mut Vec<Act>) {
+        let l = self.model.fleet.get(&c.fingerprint);
         let (state, color) = state_of(&l);
-        card(ui, &c.name, |ui| {
-            ui.horizontal(|ui| {
-                pill(ui, state, color);
-                note(ui, &c.address, MUTED);
-            });
+        let (detail, detail_color) = match l.news() {
+            _ if l.busy => ("Sending...", MUTED),
+            Some(Ok(done)) => (done.as_str(), GOOD),
+            Some(Err(e)) => (e.as_str(), BAD),
+            None => (c.address.as_str(), MUTED),
+        };
+        let item = ListItem { title: c.title(), detail, detail_color, child: false };
+        let (row, ()) = list_item(ui, &c.fingerprint, item, |ui| {
+            pill(ui, state, color);
+        });
+        let on = matches!(l.state, Some(Ok(_)));
+        if row.clicked() {
+            if on {
+                acts.push(Act::Open(c.clone()));
+            } else if let Some(p) = row.interact_pointer_pos() {
+                // Its menu has what can be done about that.
+                menu::open(ui.ctx(), row.id, p);
+            }
+        }
+        menu::context(&row, |m| {
             match &l.state {
-                Some(Ok(s)) => note(ui, describe(s), MUTED),
-                Some(Err(e)) => note(ui, e.to_string(), MUTED),
+                Some(Ok(s)) => m.note(&describe(s), MUTED),
+                Some(Err(e)) => m.note(&e.to_string(), WARN),
+                None => m.note("Checking...", MUTED),
+            }
+            if m.item(Item::new("View and control").good().enabled(on)) {
+                acts.push(Act::Open(c.clone()));
+            }
+            if matches!(l.state, Some(Err(Error::NotTrusted))) && m.item("Ask it to trust this phone") {
+                acts.push(Act::Pair(c.address.clone()));
+            }
+            m.separator();
+            let about = About { name: c.title(), known: true, can_wake: !c.wake.is_empty(), this: "this phone" };
+            match power_and_displays(m, &about, Some(&l), &mut self.force) {
+                Some(Picked::Do(ask)) => acts.push(Act::Ask(t::computer::question(c.title(), &ask), Sure::Do(c.target(), ask))),
+                Some(Picked::Wake) => acts.push(Act::Wake(c.clone())),
                 None => {}
             }
-            match &l.said {
-                _ if l.busy => note(ui, "Sending...", MUTED),
-                Some(Ok(done)) => note(ui, done, GOOD),
-                Some(Err(e)) => note(ui, e, BAD),
-                // Keep the line, so the buttons don't move under a thumb.
-                None => note(ui, " ", MUTED),
+            m.separator();
+            m.submenu("Rename", |m| {
+                let mut label = c.label.clone();
+                if menu::text_box(m, "Name", &mut label, &c.name) {
+                    acts.push(Act::Rename(c.fingerprint.clone(), label));
+                }
+            });
+            if m.item("Copy address") {
+                m.ctx().copy_text(c.address.clone());
             }
+            m.submenu(Item::new("Forget").bad(), |m| {
+                let question = format!("Forget {}?", c.title());
+                let detail = "This only takes it off this phone. The computer still trusts the phone until you revoke it there, in Settings > Access.";
+                if m.ask(&question, detail, "Forget", Some(BAD), |_| {}) {
+                    acts.push(Act::Ask(Question::new(question, detail), Sure::Forget(c.fingerprint.clone())));
+                }
+            });
         });
+    }
 
-        if let Some(ask) = self.ask {
-            return self.confirm(ui, &c, ask);
+    fn act(&mut self, a: Act) {
+        match a {
+            Act::Open(c) => {
+                (self.system.stay_on)(true);
+                self.watch = Some(Watch::new(self.model.watch(&c), self.icon.as_ref().map(|i| i.id()), self.model.button()));
+            }
+            Act::Pair(address) => self.model.pair(address),
+            Act::Wake(c) => self.model.fleet.wake(&c.target(), c.wake.clone()),
+            Act::Rename(fingerprint, label) => self.model.rename(&fingerprint, label),
+            Act::Ask(q, sure) => self.asking = Some((q, sure)),
         }
-        match &l.state {
-            Some(Ok(s)) => {
-                if wide(ui, "View and control", Some(GOOD)) {
-                    (self.system.stay_on)(true);
-                    self.watch = Some(Watch::new(self.model.watch(&c), self.icon.as_ref().map(|i| i.id()), self.model.button()));
-                }
-                ui.add_space(4.0);
-                ui.add_enabled_ui(!l.busy, |ui| self.controls(ui, s));
-            }
-            Some(Err(Error::NotTrusted)) => {
-                if wide(ui, "Ask to be trusted again", None) {
-                    self.address = c.address.clone();
-                    self.go(Screen::Pair);
-                    self.model.pair(c.address.clone());
-                }
-            }
-            Some(Err(Error::Unreachable)) => card(ui, "Power", |ui| {
-                if !c.wake.is_empty() && wide(ui, "Wake up", None) {
-                    self.model.fleet.wake(&c.target(), c.wake.clone());
-                }
-                note(ui, "Waking works on the same network, if Wake-on-LAN is on in the computer's settings.", MUTED);
-            }),
+    }
+
+    /// Nothing happens to a computer without a Yes.
+    fn ask_if_sure(&mut self, ctx: &egui::Context) {
+        let Some((q, _)) = &mut self.asking else { return };
+        let Some(yes) = q.show(ctx) else { return };
+        match self.asking.take() {
+            Some((_, Sure::Do(to, ask))) if yes => self.model.fleet.send(&to, ask),
+            Some((_, Sure::Forget(fingerprint))) if yes => self.model.forget(&fingerprint),
             _ => {}
         }
-        ui.add_space(4.0);
-        let (back, remove) = pair_of(ui, ("Back", false, None), ("Remove", false, Some(MUTED)));
-        if back {
-            self.go(Screen::List);
-        }
-        if remove {
-            self.ask = Some(Ask::Forget);
-        }
     }
 
-    fn controls(&mut self, ui: &mut Ui, s: &HostStatus) {
-        let ask = std::cell::Cell::new(None);
-        let pick = |ui: &mut Ui, a: Action, b: Action| {
-            let look = |a: Action| {
-                let color = match a {
-                    Action::TurnOff => Some(BAD),
-                    Action::Restart => Some(WARN),
-                    _ => None,
-                };
-                (a.label(), matches!(a, Action::Display(m) if s.display == Some(m)), color)
-            };
-            let (x, y) = pair_of(ui, look(a), look(b));
-            if x || y {
-                ask.set(Some(if x { a } else { b }));
-            }
-        };
-        card(ui, "Power", |ui| {
-            if s.can_sleep {
-                pick(ui, Action::Sleep, Action::Lock);
-            } else if wide(ui, Action::Lock.label(), None) {
-                ask.set(Some(Action::Lock));
-            }
-            pick(ui, Action::TurnOff, Action::Restart);
-        });
-        card(ui, "Displays", |ui| {
-            if s.display.is_some() {
-                pick(ui, Action::Display(DisplayMode::PcOnly), Action::Display(DisplayMode::SecondOnly));
-                pick(ui, Action::Display(DisplayMode::Extend), Action::Display(DisplayMode::Duplicate));
-            }
-            if wide(ui, Action::ScreensOff.label(), None) {
-                ask.set(Some(Action::ScreensOff));
-            }
-        });
-        if let Some(a) = ask.get() {
-            self.ask = Some(Ask::Do(fleet::Ask::new(a)));
-        }
-    }
-
-    /// Nothing happens to a computer without a second tap.
-    fn confirm(&mut self, ui: &mut Ui, c: &Computer, mut ask: Ask) {
-        let (question, warning, yes) = match &ask {
-            Ask::Do(a) => (a.action.question(&c.name), a.action.warning(), a.action.label()),
-            Ask::Forget => (
-                format!("Remove {}?", c.name),
-                "This only takes it off this phone. The computer still trusts the phone until you revoke it there, in Settings > Access.",
-                "Remove",
-            ),
-        };
-        let mut answer = (false, false);
-        card(ui, &question, |ui| {
-            note(ui, warning, MUTED);
-            ui.add_space(4.0);
-            if let Ask::Do(a) = &mut ask {
-                if a.action.can_force() {
-                    let w = ui.available_width();
-                    if t::touch_button(ui, if a.force { "Force: on" } else { "Force: off" }, w, a.force, None).clicked() {
-                        a.force = !a.force;
-                    }
-                }
-            }
-            answer = pair_of(ui, ("Cancel", false, None), (yes, false, Some(BAD)));
-        });
-        self.ask = Some(ask);
-        if answer.1 {
-            match ask {
-                Ask::Do(a) if a.ready() => self.model.fleet.send(&c.target(), a),
-                Ask::Do(_) => return,
-                Ask::Forget => {
-                    self.model.forget(&c.fingerprint);
-                    return self.go(Screen::List);
-                }
-            }
-        }
-        if answer.0 || answer.1 {
-            self.ask = None;
-        }
-    }
-
+    /// How asking a computer to trust this phone is going.
     fn pairing(&mut self, ui: &mut Ui) {
-        let (state, mut name) = {
-            let s = self.model.get();
-            (s.pairing.clone(), s.device_name.clone())
-        };
+        let Some(state) = self.model.get().pairing.clone() else { return };
+        let mut close = "Stop asking";
         match state {
-            Some(Pairing::Connecting) => {
-                card(ui, "Pair", |ui| note(ui, "Connecting...", MUTED));
-                if wide(ui, "Cancel", None) {
-                    self.model.cancel_pairing();
-                }
-            }
-            Some(Pairing::Waiting(code)) => {
-                card(ui, "Compare the codes", |ui| {
-                    note(ui, "On the computer, choose Always trust and check that it shows this code:", t::TEXT);
-                    ui.add_space(8.0);
-                    // Three screen pixels to the font's one, so still sharp.
-                    ui.vertical_centered(|ui| ui.label(RichText::new(code).size(48.0).color(t::TEXT)));
-                    ui.add_space(8.0);
-                    note(ui, "If it shows a different one, someone is intercepting the connection: choose Deny there.", WARN);
-                });
-                if wide(ui, "Cancel", None) {
-                    self.model.cancel_pairing();
-                }
-            }
-            Some(Pairing::Done(host)) => {
-                card(ui, "Paired", |ui| {
+            Pairing::Connecting => card(ui, "Asking it to trust this phone", |ui| note(ui, "Connecting...", MUTED)),
+            Pairing::Waiting(code) => card(ui, "Compare the codes", |ui| {
+                note(ui, "On the computer, choose Always trust and check that it shows this code:", t::TEXT);
+                ui.add_space(8.0);
+                // Three screen pixels to the font's one, so still sharp.
+                ui.vertical_centered(|ui| ui.label(RichText::new(code).size(48.0).color(t::TEXT)));
+                ui.add_space(8.0);
+                note(ui, "If it shows a different one, someone is intercepting the connection: choose Deny there.", WARN);
+            }),
+            Pairing::Done(host) => {
+                close = "Done";
+                self.address.clear();
+                card(ui, "Added", |ui| {
                     note(ui, format!("{host} trusts this phone."), GOOD);
                     note(ui, "It can take that back at any time, in its Settings > Access.", MUTED);
                 });
-                if wide(ui, "Done", None) {
-                    self.model.cancel_pairing();
-                    self.go(Screen::List);
-                }
             }
-            other => {
-                card(ui, "Pair with a computer", |ui| {
-                    note(ui, "Computer's address", MUTED);
-                    field(ui, &mut self.address, "e.g. 192.168.1.20");
-                    note(ui, "It's on the computer, under This PC on its Computers tab.", MUTED);
-                    ui.add_space(6.0);
-                    note(ui, "This phone's name", MUTED);
-                    if field(ui, &mut name, "shown to the computer") {
-                        self.model.rename_device(name);
-                    }
-                    if let Some(Pairing::Failed(e)) = other {
-                        note(ui, e, BAD);
-                    }
-                    ui.add_space(4.0);
-                    let ready = !self.address.trim().is_empty();
-                    if ui.add_enabled_ui(ready, |ui| wide(ui, "Pair", None)).inner {
-                        self.model.pair(self.address.clone());
-                    }
-                });
+            Pairing::Failed(e) => {
+                close = "Close";
+                card(ui, "Not added", |ui| note(ui, e, BAD));
             }
         }
+        if wide(ui, close, None) {
+            self.model.cancel_pairing();
+        }
+        ui.add_space(6.0);
+    }
+
+    fn settings(&mut self, ui: &mut Ui) {
+        let mut name = self.model.get().device_name.clone();
+        card(ui, "This phone", |ui| {
+            note(ui, "Name", MUTED);
+            if field(ui, &mut name, "shown to computers") {
+                self.model.rename_device(name);
+            }
+            note(ui, "What computers call it when it asks to be trusted.", MUTED);
+        });
+        ui.add_space(4.0);
+        card(ui, "Odin's Mirror", |ui| note(ui, concat!("Version ", env!("CARGO_PKG_VERSION")), MUTED));
     }
 }
 
@@ -344,6 +273,8 @@ impl eframe::App for App {
         t::whole_pixels(&ctx);
         let scale = ctx.pixels_per_point();
         let covered = (self.system.insets)().map(|px| px as f32 / scale);
+        let whole = ctx.content_rect();
+        t::set_safe_area(&ctx, egui::Rect::from_min_max(whole.min + egui::vec2(covered[0], covered[1]), whole.max - egui::vec2(covered[2], covered[3])));
         if let Some(w) = &mut self.watch {
             let back = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack));
             let done = egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| w.show(ui, &self.model, covered, back)).inner;
@@ -356,37 +287,29 @@ impl eframe::App for App {
             return;
         }
         self.model.keep_checking();
-        // Android's back button or gesture.
-        let back = ctx.input_mut(|i| {
-            i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack) || i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-        });
-        if back && self.ask.take().is_none() {
-            self.model.cancel_pairing();
-            self.go(Screen::List);
+        // Android's back button or gesture: out of whatever is on top.
+        let back = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack));
+        if back && self.asking.take().is_none() && !menu::back(&ctx) {
+            if self.tab != Tab::Computers {
+                self.tab = Tab::Computers;
+            } else {
+                self.model.cancel_pairing();
+            }
         }
         // Clear of the status bar and such, with a little room at the sides.
         let [left, top, right, bottom] = covered.map(|pt| (pt.ceil() + 6.0) as i8);
         let margin = egui::Margin { left, right, top, bottom };
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BACK).inner_margin(margin)).show(ui, |ui| {
-            let on_pair = matches!(self.screen, Screen::Pair);
-            let mut tab = on_pair;
-            t::tab_bar(ui, &mut tab, &[(false, "Computers"), (true, "Pair")], |ui| {
+            t::tab_bar(ui, &mut self.tab, &[(Tab::Computers, "Computers"), (Tab::Settings, "Settings")], |ui| {
                 // Holds the strip's full height, so the page starts below it.
                 ui.allocate_space(egui::vec2(1.0, ui.available_height()))
             });
-            if tab != on_pair {
-                self.model.cancel_pairing();
-                self.go(if tab { Screen::Pair } else { Screen::List });
-            }
             ui.add_space(4.0);
-            t::scroll_area(ui, "main", |ui| match &self.screen {
-                Screen::List => self.list(ui),
-                Screen::Pair => self.pairing(ui),
-                Screen::Computer(fp) => {
-                    let fp = fp.clone();
-                    self.computer(ui, &fp);
-                }
+            t::scroll_area(ui, "main", |ui| match self.tab {
+                Tab::Computers => self.list(ui),
+                Tab::Settings => self.settings(ui),
             });
         });
+        self.ask_if_sure(&ctx);
     }
 }

@@ -1,10 +1,15 @@
 //! The screen that shows a computer and controls it: the picture is a
-//! trackpad (see `touch`), under a floating button that opens the menu.
+//! trackpad (see `touch`), under a floating button that opens the menu. Keys
+//! are on a panel that stays, to use along with the picture.
 
 use egui::{pos2, vec2, Color32, Event, Key, Pos2, Rect, RichText, Sense, Ui, UiBuilder, Vec2};
 use om_input::keymap::char_to_hid;
 use om_input::shortcuts as keys;
 use om_proto::{HidKey, InputEvent};
+use om_remote::fleet::Ask;
+use om_ui::computer::{power_and_displays, About, Picked};
+use om_ui::menu::{self, Item};
+use om_ui::modal::Question;
 use om_ui::{self as t, pill, BACK, BAD, GOOD, MUTED, WARN};
 
 use crate::model::Model;
@@ -81,12 +86,17 @@ pub struct Watch {
     moved: f64,
     /// Ctrl, Alt… held down until the next key.
     held: Vec<u16>,
-    menu: bool,
-    menu_h: f32,
+    /// Height of the panel of keys.
+    panel_h: f32,
+    /// Force programs to close (while the menu asking about it is open).
+    force: bool,
+    open_menu: bool,
+    /// Waiting for Yes or No.
+    asking: Option<(Question, Ask)>,
     /// The floating button: its middle in the room (0..1), and its picture.
     button: Vec2,
     icon: Option<egui::TextureId>,
-    /// Places touches don't reach the picture: the button and the menu.
+    /// Places touches don't reach the picture: the button, keys and menu.
     covers: Vec<Rect>,
     /// The picture's area when last drawn.
     area: Vec2,
@@ -97,7 +107,7 @@ pub struct Watch {
     /// Space below the app without the keyboard, in points.
     below: f32,
     muted: bool,
-    /// Show how the video is doing (by touching the round trip time).
+    /// Show how the video is doing.
     details: bool,
     cursor: Option<(u64, egui::TextureHandle)>,
 }
@@ -198,8 +208,10 @@ impl Watch {
             at: Vec2::splat(0.5),
             moved: -SETTLE,
             held: Vec::new(),
-            menu: false,
-            menu_h: t::TOUCH_H * 3.0,
+            panel_h: t::TOUCH_H * 3.0,
+            force: false,
+            open_menu: false,
+            asking: None,
             button: button.map_or(vec2(1.0, 0.75), |[x, y]| vec2(x, y)),
             icon,
             covers: Vec::new(),
@@ -312,24 +324,30 @@ impl Watch {
             (self.typing, self.typing_seen) = (false, false);
         }
         if back {
-            if self.typing {
+            if self.asking.take().is_some() || menu::back(&ctx) {
+            } else if self.typing {
                 self.typing = false;
+            } else if self.page != Page::None {
+                self.close_keys();
             } else {
                 // Leaving is in the menu: swiping by a screen's edge shouldn't.
-                self.open_menu(!self.menu);
+                self.open_menu = true;
             }
         }
 
         let room = Rect::from_min_max(all.min + vec2(insets[0], insets[1]), all.max - vec2(insets[2], insets[3]));
         ui.painter().rect_filled(all, 0.0, Color32::BLACK);
         if let Phase::Connecting | Phase::Waiting(_) | Phase::Ended(_) = &phase {
+            self.asking = None;
             return self.not_connected(ui, model, room, &phase);
         }
 
         self.picture(ui, room, all.height() - insets[1] - self.below);
         self.covers.clear();
         let leave = self.menu(ui, model, room);
-        self.keyboard(ui);
+        if !menu::any_open(&ctx) && self.asking.is_none() {
+            self.keyboard(ui);
+        }
         if self.typing {
             let r = Rect::from_min_size(room.left_bottom(), vec2(1.0, 1.0));
             let ime = egui::output::IMEOutput {
@@ -343,25 +361,23 @@ impl Watch {
         leave
     }
 
-    fn open_menu(&mut self, open: bool) {
-        self.menu = open;
-        if !open {
-            self.let_go();
-        }
+    fn close_keys(&mut self) {
+        self.page = Page::None;
+        self.let_go();
     }
 
-    /// The floating button, and the menu when it's open; true to leave.
+    /// The floating button, the keys, and the menu when it's open; true to leave.
     fn menu(&mut self, ui: &mut Ui, model: &Model, room: Rect) -> bool {
-        let mut leave = false;
+        let ctx = ui.ctx().clone();
         // Where its middle can be. It stays put as the room changes (when the
         // keyboard comes up), but always inside.
         let reach = room.shrink(BUTTON / 2.0 + 2.0);
         let mut at = reach.lerp_inside(self.button);
         let spot = Rect::from_center_size(at, Vec2::splat(BUTTON));
 
-        if self.menu {
+        if self.page != Page::None {
             let w = (room.width() - 2.0 * GAP).min(if room.width() > room.height() { 560.0 } else { 400.0 });
-            let h = self.menu_h.min(room.height() - 2.0 * GAP);
+            let h = self.panel_h.min(room.height() - 2.0 * GAP);
             let panel = beside(room.shrink(GAP), spot, vec2(w, h));
             self.covers.push(panel);
             // Touches on it stay on it.
@@ -371,12 +387,12 @@ impl Watch {
             let inner = panel.shrink(8.0);
             let used = ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
                 let scroll = egui::ScrollArea::vertical().max_height(inner.height()).auto_shrink(false);
-                scroll.show(ui, |ui| leave = self.buttons(ui)).content_size.y
+                scroll.show(ui, |ui| self.keys(ui)).content_size.y
             });
             let h = used.inner + 16.0;
-            if (h - self.menu_h).abs() > 0.5 {
-                self.menu_h = h;
-                ui.ctx().request_repaint();
+            if (h - self.panel_h).abs() > 0.5 {
+                self.panel_h = h;
+                ctx.request_repaint();
             }
         }
 
@@ -389,10 +405,24 @@ impl Watch {
         if r.drag_stopped() {
             model.place_button(self.button.into());
         }
-        if r.clicked() {
-            self.open_menu(!self.menu);
+        if r.clicked() || std::mem::take(&mut self.open_menu) {
+            menu::open(&ctx, r.id, spot.left_top());
         }
-        self.draw_button(ui, at, r.is_pointer_button_down_on() || self.menu);
+        let mut leave = false;
+        let open = menu::show(&ctx, r.id, |m| leave = self.items(m, model));
+        if let Some((q, ask)) = &mut self.asking {
+            if let Some(yes) = q.show(&ctx) {
+                if yes {
+                    model.fleet.send(&self.viewer.computer.target(), *ask);
+                }
+                self.asking = None;
+            }
+        }
+        if open || self.asking.is_some() {
+            // Not even the touch that puts the menu away reaches the picture.
+            self.covers.push(Rect::EVERYTHING);
+        }
+        self.draw_button(ui, at, r.is_pointer_button_down_on() || open);
         leave
     }
 
@@ -431,7 +461,7 @@ impl Watch {
         let mut leave = false;
         self.typing = false;
         ui.painter().rect_filled(ui.max_rect(), 0.0, BACK);
-        let name = self.viewer.computer.name.clone();
+        let name = self.viewer.computer.title().to_string();
         ui.scope_builder(UiBuilder::new().max_rect(room.shrink(8.0)), |ui| {
             let note = |ui: &mut Ui, text: String, color| ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
             t::card(ui, &name, |ui| match phase {
@@ -457,86 +487,115 @@ impl Watch {
         leave
     }
 
-    fn buttons(&mut self, ui: &mut Ui) -> bool {
-        let mut leave = false;
-        let (screens, now, sound, locked, allowed, win, cad) = {
+    /// Keys to use along with the picture, so they stay until closed.
+    fn keys(&mut self, ui: &mut Ui) {
+        let (win, cad) = {
             let s = self.viewer.state();
-            (s.monitors.len(), s.stream.map(|x| x.0), s.sound, s.locked, s.allowed, s.system_keys, s.ctrl_alt_del)
+            (s.system_keys, s.ctrl_alt_del)
         };
-        let indexes: Vec<u32> = self.viewer.state().monitors.iter().map(|m| m.index).collect();
-        ui.horizontal(|ui| {
-            let ms = self.viewer.round_trip_ms().map_or("Connected".into(), |ms| format!("{ms} ms"));
-            pill(ui, &ms, GOOD);
-            let touch = ui.min_rect().expand(8.0);
-            if ui.interact(touch, ui.scope_id().with("details"), Sense::click()).clicked() {
-                self.details = !self.details;
-            }
-            let off = match allowed {
-                Some((false, false)) => "Keyboard and mouse off",
-                Some((false, true)) => "Keyboard off",
-                Some((true, false)) => "Mouse off",
-                _ => "",
-            };
-            if !off.is_empty() {
-                pill(ui, off, WARN);
-            } else if locked {
-                pill(ui, "In use at the computer", WARN);
-            }
-        });
-        ui.add_space(4.0);
+        let mut page: Vec<(&str, u16)> = if self.page == Page::Keys { KEYS } else { MORE_KEYS }.to_vec();
+        if !win {
+            page.retain(|(_, k)| !keys::is_gui(*k));
+        }
+        let mut b: Vec<_> = page.iter().map(|(name, k)| (*name, self.held.contains(k), None)).collect();
+        if cad {
+            b.push(("Ctrl Alt Del", false, None));
+        }
+        b.push((if self.page == Page::Keys { "More" } else { "Less" }, false, Some(MUTED)));
+        b.push(("Close", false, Some(MUTED)));
+        let Some(i) = grid(ui, &b) else { return };
+        if let Some((_, k)) = page.get(i) {
+            self.button_key(*k);
+        } else if i + 1 == b.len() {
+            self.close_keys();
+        } else if i + 2 == b.len() {
+            self.page = if self.page == Page::Keys { Page::More } else { Page::Keys };
+        } else {
+            self.viewer.ctrl_alt_del();
+        }
+    }
 
-        if self.page != Page::None {
-            let mut page: Vec<(&str, u16)> = if self.page == Page::Keys { KEYS } else { MORE_KEYS }.to_vec();
-            if !win {
-                page.retain(|(_, k)| !keys::is_gui(*k));
-            }
-            let mut b: Vec<_> = page.iter().map(|(name, k)| (*name, self.held.contains(k), None)).collect();
-            if cad {
-                b.push(("Ctrl Alt Del", false, None));
-            }
-            b.push((if self.page == Page::Keys { "More" } else { "Less" }, false, Some(MUTED)));
-            if let Some(i) = grid(ui, &b) {
-                if let Some((_, k)) = page.get(i) {
-                    self.button_key(*k);
-                } else if i + 1 == b.len() {
-                    self.page = if self.page == Page::Keys { Page::More } else { Page::Keys };
-                } else {
-                    self.viewer.ctrl_alt_del();
+    /// What's in the menu; true to leave.
+    fn items(&mut self, m: &mut menu::Menu, model: &Model) -> bool {
+        let (screens, now, sound, locked, allowed, cad) = {
+            let s = self.viewer.state();
+            let screens: Vec<u32> = s.monitors.iter().map(|m| m.index).collect();
+            (screens, s.stream.map(|x| x.0), s.sound, s.locked, s.allowed, s.ctrl_alt_del)
+        };
+        let computer = self.viewer.computer.clone();
+        // For what can be done to it.
+        model.fleet.keep_checking(&computer.target());
+        let live = model.fleet.get(&computer.fingerprint);
+
+        m.custom(0.0, |ui| {
+            ui.horizontal(|ui| {
+                let ms = self.viewer.round_trip_ms().map_or("Connected".into(), |ms| format!("{ms} ms"));
+                pill(ui, &ms, GOOD);
+                let off = match allowed {
+                    Some((false, false)) => "Keyboard and mouse off",
+                    Some((false, true)) => "Keyboard off",
+                    Some((true, false)) => "Mouse off",
+                    _ => "",
+                };
+                if !off.is_empty() {
+                    pill(ui, off, WARN);
+                } else if locked {
+                    pill(ui, "In use at the computer", WARN);
                 }
-            }
-            ui.add_space(4.0);
-        }
-
-        let names: Vec<String> = (1..=screens).map(|n| format!("Screen {n}")).collect();
-        let mut b = vec![("Keyboard", self.typing, None), ("Keys", self.page != Page::None, None)];
-        if sound {
-            b.push(("Sound", !self.muted, None));
-        }
-        let first_screen = b.len();
-        if screens > 1 {
-            b.extend(names.iter().zip(&indexes).map(|(n, i)| (n.as_str(), now == Some(*i), None)));
-        }
-        let last = b.len();
-        b.push(("Whole screen", self.zoom == 1.0, None));
-        b.push(("Leave", false, Some(BAD)));
-        match grid(ui, &b) {
-            Some(0) => {
-                self.typing = !self.typing;
-                self.typing_seen = false;
-                // Out of the way, keeping Ctrl and the like held for what's typed.
-                self.menu &= !self.typing;
-            }
-            Some(1) => self.page = if self.page == Page::None { Page::Keys } else { Page::None },
-            Some(i) if i < first_screen => self.muted = !self.muted,
-            Some(i) if i < last => {
-                self.viewer.select_monitor(indexes[i - first_screen]);
-                (self.zoom, self.centre) = (1.0, Vec2::splat(0.5));
-            }
-            Some(i) if i == last => (self.zoom, self.centre) = (1.0, Vec2::splat(0.5)),
-            Some(_) => leave = true,
+            });
+        });
+        match live.news() {
+            _ if live.busy => m.note("Sending...", MUTED),
+            Some(Ok(done)) => m.note(done, GOOD),
+            Some(Err(e)) => m.note(e, BAD),
             None => {}
         }
-        leave
+        if screens.len() > 1 {
+            let names: Vec<String> = (1..=screens.len()).map(|n| format!("Screen {n}")).collect();
+            let picked = m.custom(0.0, |ui| {
+                let b: Vec<_> = names.iter().zip(&screens).map(|(n, i)| (n.as_str(), now == Some(*i), None)).collect();
+                grid(ui, &b)
+            });
+            if let Some(i) = picked.flatten() {
+                self.viewer.select_monitor(screens[i]);
+                (self.zoom, self.centre) = (1.0, Vec2::splat(0.5));
+                m.close();
+            }
+        }
+        if m.item(if self.typing { "Hide the keyboard" } else { "Keyboard" }) {
+            self.typing = !self.typing;
+            self.typing_seen = false;
+            if self.typing {
+                // Out of the way, keeping Ctrl and the like held for what's typed.
+                self.page = Page::None;
+            }
+        }
+        if m.item(if self.page == Page::None { "Keys" } else { "Hide the keys" }) {
+            if self.page == Page::None {
+                self.page = Page::Keys;
+            } else {
+                self.close_keys();
+            }
+        }
+        if m.item(Item::new("Whole screen").enabled(self.zoom != 1.0)) {
+            (self.zoom, self.centre) = (1.0, Vec2::splat(0.5));
+        }
+        if sound {
+            let mut on = !self.muted;
+            m.check("Sound", &mut on);
+            self.muted = !on;
+        }
+        m.check("Speed readings", &mut self.details);
+        m.separator();
+        let about = About { name: computer.title(), known: true, can_wake: false, this: "this phone" };
+        if let Some(Picked::Do(ask)) = power_and_displays(m, &about, Some(&live), &mut self.force) {
+            self.asking = Some((t::computer::question(computer.title(), &ask), ask));
+        }
+        if cad && m.item("Send Ctrl+Alt+Del") {
+            self.viewer.ctrl_alt_del();
+        }
+        m.separator();
+        m.item(Item::new("Disconnect").bad())
     }
 
     /// The picture, the pointer on it, and fingers. `tall`: the height there
@@ -692,7 +751,7 @@ impl Watch {
     }
 }
 
-/// Where the menu goes: next to the button without covering it if it can, else
+/// Where the keys go: next to the button without covering it if it can, else
 /// at the top.
 fn beside(room: Rect, button: Rect, size: Vec2) -> Rect {
     let mid = button.center() - size / 2.0;

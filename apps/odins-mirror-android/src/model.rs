@@ -21,9 +21,16 @@ pub struct Computer {
     /// Network adapters to wake it with.
     #[serde(default)]
     pub wake: Vec<[u8; 6]>,
+    /// What you call it (empty: what it calls itself).
+    #[serde(default)]
+    pub label: String,
 }
 
 impl Computer {
+    pub fn title(&self) -> &str {
+        if self.label.trim().is_empty() { &self.name } else { &self.label }
+    }
+
     pub fn target(&self) -> Target {
         Target { address: self.address.clone(), fingerprint: self.fingerprint.clone() }
     }
@@ -127,6 +134,15 @@ impl Model {
         save(&s, &self.path);
     }
 
+    /// Call a computer something else here (nothing: its own name).
+    pub fn rename(&self, fingerprint: &str, label: String) {
+        let mut s = self.get();
+        if let Some(c) = s.computers.iter_mut().find(|c| c.fingerprint == fingerprint) {
+            c.label = label;
+            save(&s, &self.path);
+        }
+    }
+
     /// Keep checking every computer, and what's learnt from them.
     pub fn keep_checking(&self) {
         let computers = self.get().computers.clone();
@@ -160,8 +176,11 @@ impl Model {
                     {
                         let mut s = shared.lock().unwrap();
                         fleet.forget(&p.fingerprint);
+                        // Asked again: it keeps the name it was given here.
+                        let label = s.computers.iter().find(|c| c.fingerprint == p.fingerprint).map(|c| c.label.clone()).unwrap_or_default();
                         s.computers.retain(|c| c.fingerprint != p.fingerprint);
                         s.computers.push(Computer {
+                            label,
                             name: p.host_name.clone(),
                             address: om_remote::with_default_port(&address),
                             fingerprint: p.fingerprint,
@@ -214,5 +233,19 @@ fn learn(s: &mut Shared, fingerprint: &str, status: &HostStatus, path: &Path) {
     if *c != new {
         *c = new;
         save(s, path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_list_from_before_names_still_loads() {
+        let s: Saved = toml::from_str("[[computer]]\nname = \"PC\"\naddress = \"a:1\"\nfingerprint = \"F\"\n").unwrap();
+        let mut c = s.computer[0].clone();
+        assert_eq!(c.title(), "PC");
+        c.label = "Desk".into();
+        assert_eq!(c.title(), "Desk");
     }
 }

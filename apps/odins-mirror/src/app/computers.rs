@@ -442,7 +442,7 @@ impl App {
             };
             m.separator();
             if let Some((to, ask)) = self.controls.menus(m, r, live.as_ref()) {
-                acts.push(Act::Ask(crate::controls::question(title, &ask), Sure::Control(to, ask)));
+                acts.push(Act::Ask(t::computer::question(title, &ask), Sure::Control(to, ask)));
             }
             m.separator();
             let mut label = r.label.clone();
