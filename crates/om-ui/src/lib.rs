@@ -14,6 +14,8 @@
 //! palette for everything else (sliders, scrollbars, tooltips).
 
 pub mod auto;
+pub mod menu;
+pub mod modal;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -162,7 +164,13 @@ pub fn apply(ctx: &egui::Context) {
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, EDGE);
     v.widgets.noninteractive.fg_stroke.color = g(215);
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, g(62));
-    ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Dark);
+    ctx.options_mut(|o| {
+        o.theme_preference = egui::ThemePreference::Dark;
+        if touch() {
+            // How long a finger is held to open a menu.
+            o.input_options.max_click_duration = 0.5;
+        }
+    });
     ctx.set_visuals_of(egui::Theme::Dark, v);
 
     ctx.all_styles_mut(|s| {
@@ -385,6 +393,11 @@ fn button_impl(ui: &mut Ui, text: &str, pad: egui::Vec2, size: f32, on: bool) ->
 /// for things that can't be undone).
 pub fn touch_button(ui: &mut Ui, text: &str, width: f32, on: bool, color: Option<Color32>) -> Response {
     button_sized(ui, text, vec2(width.floor(), TOUCH_H), BODY, on, color)
+}
+
+/// A button of a given width, as tall as suits a mouse or a thumb.
+pub fn wide_button(ui: &mut Ui, text: &str, width: f32, color: Option<Color32>) -> Response {
+    button_sized(ui, text, vec2(width.floor(), if touch() { TOUCH_H } else { 26.0 }), BODY, false, color)
 }
 
 fn button_sized(ui: &mut Ui, text: &str, want: egui::Vec2, size: f32, on: bool, tint: Option<Color32>) -> Response {
@@ -795,11 +808,7 @@ pub fn dropdown<T: PartialEq + Clone>(ui: &mut Ui, id_salt: &str, current: &mut 
             ui.allocate_rect(panel, Sense::hover());
             let mut cv = Canvas::new(ui);
             let one = cv.one;
-            // Soft drop shadow, then a sunken panel like a text box.
-            cv.fill(panel.translate(vec2(2.0, 3.0)), black(90));
-            cv.fill(panel, g(10));
-            cv.border(panel, white(14), 1.0);
-            cv.border(panel, OUTLINE, 0.0);
+            paint_menu_panel(&mut cv, panel);
             cv.paint(ui.painter());
 
             let inner = panel.shrink(PAD);
@@ -820,11 +829,7 @@ pub fn dropdown<T: PartialEq + Clone>(ui: &mut Ui, id_salt: &str, current: &mut 
                     auto::record(ui, "option", text, if selected { "selected" } else { "" }, r);
                     let mut cv = Canvas::new(ui);
                     if row.hovered() {
-                        // The slider's lit fill.
-                        cv.vgrad(r, g(38), g(52));
-                        cv.vgrad(Rect::from_min_max(r.min, pos2(r.right(), r.top() + (r.height() / 2.0).floor())), white(32), white(12));
-                        cv.border(r, white(16), 1.0);
-                        cv.border(r, OUTLINE, 0.0);
+                        paint_lit_row(&mut cv, r);
                     }
                     if selected {
                         // A small lit square, as a checked box's.
@@ -863,6 +868,22 @@ pub fn dropdown<T: PartialEq + Clone>(ui: &mut Ui, id_salt: &str, current: &mut 
     }
     ui.data_mut(|d| d.insert_temp(id, open));
     resp
+}
+
+/// Behind lists and menus: a soft drop shadow, then a sunken panel like a text box.
+fn paint_menu_panel(cv: &mut Canvas, panel: Rect) {
+    cv.fill(panel.translate(vec2(2.0, 3.0)), black(90));
+    cv.fill(panel, g(10));
+    cv.border(panel, white(14), 1.0);
+    cv.border(panel, OUTLINE, 0.0);
+}
+
+/// The row under the pointer: the slider's lit fill.
+fn paint_lit_row(cv: &mut Canvas, r: Rect) {
+    cv.vgrad(r, g(38), g(52));
+    cv.vgrad(Rect::from_min_max(r.min, pos2(r.right(), r.top() + (r.height() / 2.0).floor())), white(32), white(12));
+    cv.border(r, white(16), 1.0);
+    cv.border(r, OUTLINE, 0.0);
 }
 
 /// `text`, shortened with "…" to fit `max_w`.
@@ -1006,6 +1027,16 @@ pub fn card<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     inner.inner
 }
 
+/// `card`, also returning its heading (the strip along its top), to give the
+/// card a menu.
+pub fn card_head<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) -> (R, Response) {
+    let out = ui.scope(|ui| card(ui, title, add));
+    let r = out.response.rect;
+    let head = Rect::from_min_max(r.min, pos2(r.right(), r.top() + 32.0));
+    let resp = ui.interact(head, ui.scope_id().with(("card-head", title)), Sense::click());
+    (out.inner, resp)
+}
+
 /// DeumosTextBox frame around an egui single-line editor.
 pub fn text_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {
     text_field_ex(ui, text, hint, width, false)
@@ -1093,6 +1124,57 @@ pub fn list_row<R>(
     });
     auto::record(ui, "row", title, detail, r.response.rect);
     r.inner
+}
+
+/// What a `list_item` says.
+pub struct ListItem<'a> {
+    pub title: &'a str,
+    pub detail: &'a str,
+    pub detail_color: Color32,
+    /// Belongs to the row above it.
+    pub child: bool,
+}
+
+/// A row that is one thing to click: it lights up under the pointer and while
+/// its menu is open. A title, a detail beside it (below it on a phone), and
+/// right-aligned content, usually a pill. `id` tells it from other rows.
+/// Returns the row's response (for a click, a double click, `menu::context`).
+pub fn list_item<R>(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, item: ListItem, right: impl FnOnce(&mut Ui) -> R) -> (Response, R) {
+    let h = if touch() { 52.0 } else { 32.0 };
+    let (mut r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+    if item.child {
+        r.min.x += 16.0;
+    }
+    let resp = ui.interact(r, ui.scope_id().with(("list-item", id)), Sense::click());
+    auto::record(ui, "row", item.title, item.detail, r);
+    let slot = ui.painter().add(Shape::Noop);
+    let inner = Rect::from_min_max(r.min + vec2(10.0, 0.0), r.max - vec2(8.0, 0.0));
+    let mut side = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    let out = right(&mut side);
+    let room = side.min_rect().left() - 8.0 - inner.left();
+
+    let mut cv = Canvas::new(ui);
+    if resp.contains_pointer() && ui.is_enabled() || resp.has_focus() || menu::is_open(ui.ctx(), resp.id) {
+        paint_lit_row(&mut cv, r);
+    } else if item.child {
+        cv.fill(Rect::from_min_max(r.left_top(), pos2(r.left() + cv.one, r.bottom())), g(48));
+    }
+    let title = elide(ui, item.title, BODY, room);
+    let tw = layout(ui, &title, BODY, TEXT).size().x;
+    if touch() {
+        let mid = r.center().y;
+        let (a, b) = if item.detail.is_empty() { (r.top(), r.bottom()) } else { (mid - 21.0, mid - 1.0) };
+        shadow_text(&mut cv, ui, pos2(inner.left(), text_top(a, b, BODY)), &title, BODY, TEXT);
+        let detail = elide(ui, item.detail, BODY, room);
+        shadow_text(&mut cv, ui, pos2(inner.left(), text_top(mid, mid + 20.0, BODY)), &detail, BODY, item.detail_color);
+    } else {
+        let y = text_top(r.top(), r.bottom(), BODY);
+        shadow_text(&mut cv, ui, pos2(inner.left(), y), &title, BODY, TEXT);
+        let detail = elide(ui, item.detail, BODY, room - tw - 10.0);
+        shadow_text(&mut cv, ui, pos2(inner.left() + tw + 10.0, y), &detail, BODY, item.detail_color);
+    }
+    cv.paint_at(ui.painter(), slot);
+    (resp, out)
 }
 
 /// A small heading over a group of rows inside a card.
