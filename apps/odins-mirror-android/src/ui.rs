@@ -50,7 +50,7 @@ pub fn style(ctx: &egui::Context) {
     ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
 }
 
-/// The icon in the title bar.
+/// The icon, on the floating button.
 pub fn icon(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     let png = include_bytes!("../../odins-mirror/assets/odins_mirror_64.png");
     let i = image::load_from_memory(png).ok()?.into_rgba8();
@@ -384,30 +384,28 @@ impl eframe::App for App {
             self.model.cancel_pairing();
             self.go(Screen::List);
         }
-        let [left, top, right, bottom] = covered.map(|pt| pt.ceil() as i8);
+        // Clear of the status bar and such, with a little room at the sides.
+        let [left, top, right, bottom] = covered.map(|pt| (pt.ceil() + 6.0) as i8);
         let margin = egui::Margin { left, right, top, bottom };
-        let icon = self.icon.as_ref().map(|i| i.id());
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BACK).inner_margin(margin)).show(ui, |ui| {
-            t::form(ui, "Odin's Mirror", icon, t::Controls::None, true, |ui| {
-                let on_pair = matches!(self.screen, Screen::Pair);
-                let mut tab = on_pair;
-                t::tab_bar(ui, &mut tab, &[(false, "Computers"), (true, "Pair")], |ui| {
-                    // Holds the strip's full height, so the page starts below it.
-                    ui.allocate_space(egui::vec2(1.0, ui.available_height()))
-                });
-                if tab != on_pair {
-                    self.model.cancel_pairing();
-                    self.go(if tab { Screen::Pair } else { Screen::List });
+            let on_pair = matches!(self.screen, Screen::Pair);
+            let mut tab = on_pair;
+            t::tab_bar(ui, &mut tab, &[(false, "Computers"), (true, "Pair")], |ui| {
+                // Holds the strip's full height, so the page starts below it.
+                ui.allocate_space(egui::vec2(1.0, ui.available_height()))
+            });
+            if tab != on_pair {
+                self.model.cancel_pairing();
+                self.go(if tab { Screen::Pair } else { Screen::List });
+            }
+            ui.add_space(4.0);
+            t::scroll_area(ui, "main", |ui| match &self.screen {
+                Screen::List => self.list(ui),
+                Screen::Pair => self.pairing(ui),
+                Screen::Computer(fp) => {
+                    let fp = fp.clone();
+                    self.computer(ui, &fp);
                 }
-                ui.add_space(4.0);
-                t::scroll_area(ui, "main", |ui| match &self.screen {
-                    Screen::List => self.list(ui),
-                    Screen::Pair => self.pairing(ui),
-                    Screen::Computer(fp) => {
-                        let fp = fp.clone();
-                        self.computer(ui, &fp);
-                    }
-                });
             });
         });
     }
