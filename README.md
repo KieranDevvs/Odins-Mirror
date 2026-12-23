@@ -711,7 +711,7 @@ Both the server and the app need a version with this: older apps still work with
 ### Running a server
 
 `apps/om-identity` (binary `odins-mirror-identity`) is built for a tiny VM: one thread, everything in memory, one
-database file, a 2.4 MB static Linux binary. Idle it uses about 1 MB of memory; with 2,000 connections, one for each
+database file, a 2.6 MB static Linux binary. Idle it uses about 1 MB of memory; with 2,000 connections, one for each
 running app, about 29 MB and 0.4% of a CPU core. Passwords are hashed with Argon2id, only hashes of sign-in tokens are stored,
 and sign-ins and new accounts are rate-limited per IP address.
 
@@ -733,7 +733,7 @@ sudo odins-mirror-identity reset <username>      # add --data <folder> if it isn
 
 To update, replace the binary and restart the service; the apps come back by themselves within a minute, not all at once. Older apps
 work with a newer server and the other way round, but saying at once that a computer went offline, finding one that
-reconnected, and trying several addresses need the server to be newer than 1.8.0. The first version with recovery codes changes the database's
+reconnected, and trying several addresses need the server to be 1.9.0 or later. The first version with recovery codes changes the database's
 format, and keeps the old one beside it as `identity.v1.db` in case you want to go back.
 
 | Flag | Default | Meaning |
