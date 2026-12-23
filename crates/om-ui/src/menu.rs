@@ -307,6 +307,14 @@ impl Shared {
     }
 }
 
+/// The layer of the menu `key`. On a phone, which shows one at a time, they
+/// share it: egui would put a parent that comes back under the sheet, which
+/// stayed on screen, and it would ignore every tap.
+fn layer_of(ctx: &Context, serial: u64, key: Id) -> Id {
+    let id = slot(ctx).with(serial);
+    if touch() { id } else { id.with(key) }
+}
+
 /// Draw one menu, and through `add` the submenus open from it.
 fn level(sh: &mut Shared, depth: usize, add: impl FnOnce(&mut Menu)) {
     // On a phone a submenu takes its parent's place: only find the way to it.
@@ -345,7 +353,7 @@ fn level(sh: &mut Shared, depth: usize, add: impl FnOnce(&mut Menu)) {
         }
     }
 
-    let id = slot(&ctx).with((sh.st.serial, l.key));
+    let (key, id) = (l.key, layer_of(&ctx, sh.st.serial, l.key));
     let title = l.title.clone();
     let area = Area::new(id).order(Order::Foreground).fixed_pos(pos).constrain(false).fade_in(false);
     let out = area.show(&ctx, |ui| {
@@ -354,7 +362,7 @@ fn level(sh: &mut Shared, depth: usize, add: impl FnOnce(&mut Menu)) {
         paint_menu_panel(&mut cv, panel);
         cv.paint(ui.painter());
         let inner = panel.shrink(PAD);
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(Align::Min)));
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(key).max_rect(inner).layout(egui::Layout::top_down(Align::Min)));
         child.set_clip_rect(inner);
         child.visuals_mut().panel_fill = g(10);
         scroll_area_sized(&mut child, "menu", |ui| {
@@ -363,7 +371,10 @@ fn level(sh: &mut Shared, depth: usize, add: impl FnOnce(&mut Menu)) {
             if depth > 0 && touch() {
                 m.back_row(&title);
             }
-            add(&mut m);
+            // (Back may just have closed it.)
+            if m.sh.st.levels.len() > depth {
+                add(&mut m);
+            }
             (m.index, m.want, m.hot)
         })
     });
@@ -371,7 +382,7 @@ fn level(sh: &mut Shared, depth: usize, add: impl FnOnce(&mut Menu)) {
     let ((count, want_w, hot), content_h) = out.inner;
     // Submenus go above it.
     for l in &sh.st.levels[(depth + 1).min(sh.st.levels.len())..] {
-        ctx.move_to_top(egui::LayerId::new(Order::Foreground, slot(&ctx).with((sh.st.serial, l.key))));
+        ctx.move_to_top(egui::LayerId::new(Order::Foreground, layer_of(&ctx, sh.st.serial, l.key)));
     }
     if let Some(l) = sh.st.levels.get_mut(depth) {
         l.count = count;
