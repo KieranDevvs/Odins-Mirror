@@ -452,7 +452,7 @@ that say **On**: no address or port forwarding needed. The computer has to trust
 trusted** in its menu (on a phone, **Ask it to trust this phone**), and someone there compares the codes and says yes,
 once. Being friends, or on the same account, isn't enough by itself. A computer you've saved with an address that
 doesn't work from where you are is reached this way too.
-Only the device you command from needs a version later than 1.7.0. Once a computer sleeps or is off it can't be reached
+Only the device you command from needs 1.8.0 or later. Once a computer sleeps or is off it can't be reached
 through the server, so waking it still takes a device on its own network.
 
 ### Android app
