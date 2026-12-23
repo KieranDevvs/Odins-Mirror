@@ -70,6 +70,18 @@ pub struct AccountState {
     pub done: Option<Result<&'static str, String>>,
 }
 
+impl SavedAccount {
+    /// The way to one of `friend`'s devices, or (our own name) our own.
+    pub fn to(&self, friend: &str, machine: u64) -> crate::route::To {
+        crate::route::To { server: self.server.clone(), token: self.token.clone(), friend: friend.into(), machine: Some(machine) }
+    }
+
+    /// What `device` calls itself there: friends are told whose it is.
+    pub fn name_for(&self, friend: &str, device: &str) -> String {
+        if self.username == friend { device.into() } else { format!("{} ({device})", self.username) }
+    }
+}
+
 impl AccountState {
     /// Everyone whose devices can be reached: the friends, and `me` for the
     /// account's own.

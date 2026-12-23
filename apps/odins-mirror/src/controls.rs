@@ -31,8 +31,8 @@ pub struct Controls {
     /// This device's key, and the lines to computers. Made when first needed.
     link: Option<(Arc<Identity>, Fleet)>,
     problem: Option<String>,
-    /// The computer being asked to trust this one, by address.
-    asking: Option<String>,
+    /// The computer being asked to trust this one, and what it's called here.
+    asking: Option<(Target, String)>,
     pairing: Arc<Mutex<Option<Pairing>>>,
     task: Option<tokio::task::JoinHandle<()>>,
     /// Force programs to close (while the Turn off or Restart menu is open).
@@ -61,12 +61,19 @@ impl Controls {
 
     /// How a computer is doing. Call while it's on screen: it's checked now
     /// and then. None if it was never reached (so there's no telling it from
-    /// another that answers).
-    pub fn live(&mut self, r: &RecentHost) -> Option<Live> {
-        let c = target(r)?;
+    /// another that answers). `closely`: its menu is open, so the identity
+    /// server is asked for the way if it takes that.
+    pub fn live(&mut self, c: &Target, closely: bool) -> Option<Live> {
+        if c.fingerprint.is_none() && c.through.is_none() {
+            return None;
+        }
         let (_, fleet) = self.fleet()?;
-        fleet.keep_checking(&c);
-        Some(fleet.get(&c.fingerprint))
+        if closely {
+            fleet.look(c);
+        } else {
+            fleet.keep_checking(c);
+        }
+        Some(fleet.get(&c.key()))
     }
 
     pub fn send(&mut self, c: &Target, ask: Ask) {
@@ -77,23 +84,25 @@ impl Controls {
 
     // ------------------------------------------------------------ trust
 
-    pub fn is_asking(&self, address: &str) -> bool {
-        self.asking.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(address))
+    pub fn is_asking(&self, c: &Target) -> bool {
+        self.asking.as_ref().is_some_and(|(a, _)| a.key() == c.key())
     }
 
-    pub fn asking(&self) -> Option<&str> {
-        self.asking.as_deref()
+    pub fn asking(&self) -> Option<&Target> {
+        self.asking.as_ref().map(|(a, _)| a)
     }
 
-    /// Ask the computer at `address` to trust this one. If it's known, only
-    /// that very computer is asked.
-    pub fn pair(&mut self, address: &str, client: &ClientConfig) {
+    /// Ask a computer to trust this one. If it's known, only that very
+    /// computer is asked.
+    pub fn pair(&mut self, to: Target, title: &str, client: &ClientConfig) {
         self.stop_pairing();
-        self.asking = Some(address.into());
-        let Some((id, _)) = self.fleet() else { return };
-        let id = id.clone();
-        let (address, name) = (address.to_string(), client.name.clone());
-        let pin = client.find(&address).and_then(|r| r.fingerprint.clone());
+        self.asking = Some((to.clone(), title.into()));
+        let Some((id, fleet)) = self.fleet() else { return };
+        let (id, to) = (id.clone(), fleet.shortcut(&to));
+        let name = match (&to.through, &client.account) {
+            (Some(t), Some(me)) => me.name_for(&t.friend, &client.name),
+            _ => client.name.clone(),
+        };
         // Its own slot, so an abandoned attempt has nowhere to report to.
         self.pairing = Arc::new(Mutex::new(Some(Pairing::Connecting)));
         let (slot, ctx) = (self.pairing.clone(), self.ctx.clone());
@@ -102,7 +111,7 @@ impl Controls {
                 *slot.lock().unwrap() = Some(p);
                 ctx.request_repaint();
             };
-            let r = om_remote::pair(&id, &address, pin.as_deref(), &name, |code| set(Pairing::Waiting(code))).await;
+            let r = om_remote::pair(&id, &to, &name, |code| set(Pairing::Waiting(code))).await;
             set(r.map_or_else(|e| Pairing::Failed(e.to_string()), Pairing::Done));
         }));
     }
@@ -130,10 +139,14 @@ impl Controls {
                 _ => None,
             }
         };
-        if let (Some(d), Some(address)) = (done, &self.asking) {
-            client.remember(address, &d.host_name, &d.fingerprint);
+        if let (Some(d), Some((to, _))) = (done, &self.asking) {
+            let mut key = to.key();
+            if let Some(address) = &to.address {
+                client.remember(address, &d.host_name, &d.fingerprint);
+                key = d.fingerprint;
+            }
             if let Some((_, f)) = &self.link {
-                f.forget(&d.fingerprint);
+                f.trusted(&key);
             }
             self.stop_pairing();
         }
@@ -153,7 +166,7 @@ impl Controls {
 
     /// How asking is going. The code is for people to compare: always in view.
     pub fn show(&mut self, ui: &mut Ui, client: &ClientConfig) {
-        let Some(address) = self.asking.clone() else { return };
+        let Some((to, title)) = self.asking.clone() else { return };
         ui.indent("asking", |ui| {
             if let Some(p) = &self.problem {
                 note(ui, p, BAD);
@@ -161,7 +174,7 @@ impl Controls {
             let pairing = self.pairing.clone();
             let failed = match &*pairing.lock().unwrap() {
                 None | Some(Pairing::Connecting | Pairing::Done(_)) => {
-                    note(ui, &format!("Asking {address} to trust this PC..."), MUTED);
+                    note(ui, &format!("Asking {title} to trust this PC..."), MUTED);
                     false
                 }
                 Some(Pairing::Waiting(code)) => {
@@ -177,7 +190,7 @@ impl Controls {
             };
             ui.horizontal(|ui| {
                 if failed && t::small_button(ui, "Try again").clicked() {
-                    self.pair(&address, client);
+                    self.pair(to, &title, client);
                 } else if t::small_button(ui, if failed { "Close" } else { "Stop asking" }).clicked() {
                     self.stop_pairing();
                 }
@@ -190,22 +203,21 @@ impl Controls {
 
     /// The Power and Displays menus of a computer. Returns what was picked:
     /// ask whether that's really meant, then `send` it.
-    pub fn menus(&mut self, m: &mut Menu, r: &RecentHost, l: Option<&Live>) -> Option<(Target, Ask)> {
-        let about = About { name: r.title(), known: r.fingerprint.is_some(), can_wake: !r.wake.is_empty(), this: "this PC", phone: r.phone };
+    /// `saved`: what's known about it, if it was reached by address.
+    pub fn menus(&mut self, m: &mut Menu, title: &str, c: &Target, saved: Option<&RecentHost>, l: Option<&Live>) -> Option<Ask> {
+        let wake = saved.map(|r| r.wake.clone()).unwrap_or_default();
+        let known = c.fingerprint.is_some() || c.through.is_some();
+        let about = About { name: title, known, can_wake: !wake.is_empty(), this: "this PC", phone: saved.is_some_and(|r| r.phone), can_ask: true };
         match power_and_displays(m, &about, l, &mut self.force)? {
-            Picked::Do(ask) => Some((target(r)?, ask)),
+            Picked::Do(ask) => Some(ask),
             Picked::Wake => {
-                if let (Some(c), Some((_, f))) = (target(r), self.fleet()) {
-                    f.wake(&c, r.wake.clone());
+                if let Some((_, f)) = self.fleet() {
+                    f.wake(c, wake);
                 }
                 None
             }
         }
     }
-}
-
-fn target(r: &RecentHost) -> Option<Target> {
-    Some(Target { address: r.address.clone(), fingerprint: r.fingerprint.clone()? })
 }
 
 /// While computers are on screen, their state should keep up.

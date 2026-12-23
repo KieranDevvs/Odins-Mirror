@@ -26,7 +26,8 @@ enum Act {
     Close(u64),
     /// Stop showing how a viewer that's gone ended.
     Dismiss(u64),
-    Pair(String),
+    /// Ask it (it's called this here) to trust this PC.
+    Pair(Remote, String),
     Rename(String, String),
     /// Do this if the answer to the question is yes.
     Ask(Question, Sure),
@@ -77,7 +78,7 @@ impl App {
             }
         }
         // Asking a computer that isn't in the list yet.
-        if self.controls.asking().is_some_and(|a| self.client.find(a).is_none()) {
+        if self.controls.asking().is_some_and(|a| a.through.is_none() && a.address.as_ref().is_none_or(|a| self.client.find(a).is_none())) {
             self.controls.show(ui, &self.client);
         }
         ui.add_space(4.0);
@@ -126,7 +127,7 @@ impl App {
                     done = true;
                 }
                 if m.item("Ask it to trust this PC") {
-                    acts.push(Act::Pair(address.clone()));
+                    acts.push(Act::Pair(self.remote(&Whom::Direct(address.clone()), None), address.clone()));
                     done = true;
                 }
                 m.note(if known { "Known: if a different computer answers there, it's refused." } else { "Someone there is asked to let you in." }, if known { GOOD } else { MUTED });
@@ -337,6 +338,23 @@ impl App {
         own.or_else(|| shared_by(r, &st.friends))
     }
 
+    /// The ways to a computer, to tell it things: `whom`, and the account it's
+    /// shared through.
+    fn remote(&self, whom: &Whom, through: Option<&Whom>) -> Remote {
+        let mut to = Remote::default();
+        if let Whom::Direct(address) = whom {
+            to.address = Some(address.clone());
+            to.fingerprint = self.client.find(address).and_then(|r| r.fingerprint.clone());
+        }
+        if let (Some(Whom::Friend(friend, m)), Some(me)) = (through.or(Some(whom)), &self.client.account) {
+            to.through = Some(me.to(friend, m.id));
+            if to.fingerprint.is_none() && self.is_me(friend) {
+                to.fingerprint = self.account.state().mine.iter().filter_map(|d| d.shared.as_ref()).find(|s| s.machine == m.id).map(|s| s.fingerprint.clone());
+            }
+        }
+        to
+    }
+
     fn is_me(&self, user: &str) -> bool {
         self.client.account.as_ref().is_some_and(|a| a.username == user)
     }
@@ -387,9 +405,6 @@ impl App {
             }
             for r in &mine {
                 self.computer(ui, Whom::Direct(r.address.clone()), r.title(), &r.address, Some(r), acts);
-                if self.controls.is_asking(&r.address) {
-                    self.controls.show(ui, &self.client);
-                }
             }
             for (n, d) in devices.iter().enumerate() {
                 match (&d.shared, &me) {
@@ -410,19 +425,22 @@ impl App {
     /// A row for one computer. `saved`: what's known about it, if it was
     /// reached by address.
     fn computer(&mut self, ui: &mut egui::Ui, whom: Whom, title: &str, detail: &str, saved: Option<&RecentHost>, acts: &mut Vec<Act>) {
-        let live = saved.and_then(|r| self.controls.live(r));
         // It may be open through its owner's account instead.
         let st = self.account.state();
         let through = saved.and_then(|r| self.through(r, &st));
+        let to = self.remote(&whom, through.as_ref());
+        let live = self.controls.live(&to, false);
         let sess = self.session_of(&whom).into_iter().chain(through.as_ref().and_then(|t| self.session_of(t))).max_by_key(|s| s.status().is_open());
         let sess = sess.map(|s| (s.id, s.status()));
         // Shared through an account right now: it's on, whether or not its address
         // (if that's known) works from here.
         let shared = matches!(whom, Whom::Friend(..)) || through.is_some();
         // (Or its address is something else's by now.)
-        let unreachable = live.as_ref().is_some_and(|l| matches!(&l.state, Some(Err(e)) if matches!(e, Error::Unreachable) || shared && matches!(e, Error::WrongHost)));
+        let unreachable = live.as_ref().is_some_and(|l| l.through || matches!(&l.state, Some(Err(e)) if matches!(e, Error::Unreachable) || shared && matches!(e, Error::WrongHost)));
         let mut state = state_of(sess.as_ref().map(|s| &s.1), live.as_ref());
-        if shared && (state.pill.is_none() || unreachable && !sess.as_ref().is_some_and(|s| s.1.is_open())) {
+        let asked = live.as_ref().is_some_and(|l| l.state.is_some());
+        let answered = live.as_ref().is_some_and(|l| l.through && matches!(l.state, Some(Err(Error::Other(_)))));
+        if shared && !state.changed && !answered && (state.pill.is_none() || (unreachable || !asked) && !sess.as_ref().is_some_and(|s| s.1.is_open())) {
             state.pill = Some(("On".into(), GOOD));
         } else if unreachable && sess.as_ref().is_none_or(|s| !s.1.is_open()) && self.client.account.is_some() && saved.is_some_and(|r| st.resting(&r.host_name)) {
             state.pill = Some(("Not shared".into(), MUTED));
@@ -485,28 +503,26 @@ impl App {
                     }
                 }
             }
-            let Some(r) = saved else {
-                if matches!(whom, Whom::Friend(..)) {
-                    m.separator();
-                    t::computer::not_through_a_friend(m, false);
-                }
+            if matches!(whom, Whom::Session(_)) {
                 return;
-            };
-            m.separator();
-            if let Some((to, ask)) = self.controls.menus(m, r, live.as_ref()) {
-                acts.push(Act::Ask(t::computer::question(title, &ask), Sure::Control(to, ask)));
             }
             m.separator();
+            let live = self.controls.live(&to, true);
+            if let Some(ask) = self.controls.menus(m, title, &to, saved, live.as_ref()) {
+                acts.push(Act::Ask(t::computer::question(title, &ask), Sure::Control(to.clone(), ask)));
+            }
+            m.separator();
+            let trusted = live.as_ref().is_some_and(|l| matches!(l.state, Some(Ok(_))));
+            if m.item(Item::new(if trusted { "Trusts this PC" } else { "Ask to be trusted" }).enabled(!trusted).current(trusted)) {
+                acts.push(Act::Pair(to.clone(), title.to_string()));
+            }
+            let Some(r) = saved else { return };
             let mut label = r.label.clone();
             if menu::text_box(m, "Name", &mut label, if r.host_name.is_empty() { &r.address } else { &r.host_name }) {
                 acts.push(Act::Rename(r.address.clone(), label));
             }
             if m.item("Copy address") {
                 m.ctx().copy_text(r.address.clone());
-            }
-            let trusted = live.as_ref().is_some_and(|l| matches!(l.state, Some(Ok(_))));
-            if m.item(Item::new(if trusted { "Trusts this PC" } else { "Ask to be trusted" }).enabled(!trusted).current(trusted)) {
-                acts.push(Act::Pair(r.address.clone()));
             }
             m.separator();
             m.submenu(Item::new("Forget").bad().enabled(open.is_none()), |m| {
@@ -516,6 +532,9 @@ impl App {
                 }
             });
         });
+        if self.controls.is_asking(&to) {
+            self.controls.show(ui, &self.client);
+        }
     }
 
     // ------------------------------------------------------------ friends
@@ -546,9 +565,6 @@ impl App {
                         // One and the same computer: one row, with all of it.
                         Some(r) => {
                             self.computer(ui, Whom::Direct(r.address.clone()), r.title(), &r.address, Some(r), acts);
-                            if self.controls.is_asking(&r.address) {
-                                self.controls.show(ui, &self.client);
-                            }
                         }
                         None => self.computer(ui, Whom::Friend(f.username.clone(), m.clone()), &m.name, "", None, acts),
                     }
@@ -609,7 +625,7 @@ impl App {
                 }
             }
             Act::Dismiss(id) => self.sessions.retain(|s| s.id != id || s.status().is_open()),
-            Act::Pair(address) => self.controls.pair(&address, &self.client),
+            Act::Pair(to, title) => self.controls.pair(to, &title, &self.client),
             Act::Rename(address, label) => {
                 if let Some(r) = self.client.recent.iter_mut().find(|r| r.address == address) {
                     r.label = label;
@@ -631,7 +647,7 @@ impl App {
         match sure {
             Sure::Control(to, ask) => self.controls.send(&to, ask),
             Sure::Forget(address) => {
-                if self.controls.is_asking(&address) {
+                if self.controls.asking().is_some_and(|a| a.address.as_ref() == Some(&address)) {
                     self.controls.stop_pairing();
                 }
                 if let Some(fp) = self.client.find(&address).and_then(|r| r.fingerprint.as_deref()) {

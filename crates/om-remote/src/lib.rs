@@ -16,6 +16,8 @@ pub mod view;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
+use fleet::Target;
+use om_friends::route;
 use om_net::quinn::{Connection, ConnectionError, Endpoint, RecvStream, SendStream};
 use om_net::Identity;
 use om_proto::{ClientMsg, HostCommand, HostMsg, HostStatus};
@@ -95,6 +97,25 @@ async fn greet(endpoint: Endpoint, conn: Connection) -> Result<Link, Error> {
     Ok(Link { _endpoint: endpoint, conn, send, recv })
 }
 
+/// Get to `to`: by its address, or else (`server`) through the identity server.
+/// `by_address`: whether to try that at all; it may be known not to work.
+async fn reach(id: &Identity, to: &Target, by_address: bool, server: bool) -> Result<Link, Error> {
+    let mut failed = Error::Unreachable;
+    if let Some(address) = to.address.as_ref().filter(|_| by_address) {
+        match dial(id, address, to.fingerprint.as_deref()).await {
+            Ok(l) => return Ok(l),
+            Err(e) => failed = e,
+        }
+    }
+    let Some(through) = to.through.as_ref().filter(|_| server) else { return Err(failed) };
+    let r = route::dial(id, through).await?;
+    // The server said who to expect there; what's known here comes first.
+    if to.fingerprint.is_some() && om_net::peer_fingerprint(&r.conn) != to.fingerprint {
+        return Err(Error::WrongHost);
+    }
+    greet(r.endpoint, r.conn).await
+}
+
 impl Link {
     async fn next(&mut self) -> Result<HostMsg, Error> {
         next(&self.conn, &mut self.recv).await
@@ -127,9 +148,9 @@ pub struct Paired {
 /// Ask a host to trust this device. `code` is called with the code to show;
 /// the person at the host compares it with theirs before saying yes, which
 /// proves to both sides that nobody sits in between. Waits for the answer.
-/// `pin`: the host's fingerprint, if it's known already.
-pub async fn pair(id: &Identity, address: &str, pin: Option<&str>, name: &str, code: impl FnOnce(String)) -> Result<Paired, Error> {
-    let mut l = dial(id, address, pin).await?;
+/// If its fingerprint is known already, only that very host is asked.
+pub async fn pair(id: &Identity, to: &Target, name: &str, code: impl FnOnce(String)) -> Result<Paired, Error> {
+    let mut l = reach(id, to, true, true).await?;
     let fingerprint = om_net::peer_fingerprint(&l.conn).ok_or(Error::Other("The computer has no key.".into()))?;
     om_net::write_msg(&mut l.send, &ClientMsg::Pair { name: name.into() }).await?;
     let mut code = Some(code);
@@ -156,13 +177,14 @@ pub struct Remote {
 }
 
 impl Remote {
-    /// `fingerprint`: the host's, from pairing. Anyone else is refused before
-    /// a single command is sent.
-    pub async fn open(id: &Identity, address: &str, fingerprint: &str) -> Result<Self, Error> {
-        if fingerprint.is_empty() {
+    /// Anyone but the host meant is refused before a single command is sent:
+    /// known by its fingerprint, from pairing, or else vouched for by the
+    /// identity server. For `by_address` and `server`, see `reach`.
+    pub async fn open(id: &Identity, to: &Target, by_address: bool, server: bool) -> Result<Self, Error> {
+        if to.fingerprint.as_ref().map_or(to.through.is_none(), |f| f.is_empty()) {
             return Err(Error::WrongHost);
         }
-        let mut link = dial(id, address, Some(fingerprint)).await?;
+        let mut link = reach(id, to, by_address, server).await?;
         om_net::write_msg(&mut link.send, &ClientMsg::Control).await?;
         match link.next().await? {
             HostMsg::Status(status) => Ok(Self { link, status }),

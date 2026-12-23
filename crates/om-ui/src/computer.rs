@@ -19,6 +19,8 @@ pub struct About<'a> {
     pub this: &'a str,
     /// It was a phone last time.
     pub phone: bool,
+    /// Asking it to trust this device is in the same menu.
+    pub can_ask: bool,
 }
 
 pub enum Picked {
@@ -32,9 +34,10 @@ pub enum Picked {
 pub fn power_and_displays(m: &mut Menu, about: &About, l: Option<&Live>, force: &mut bool) -> Option<Picked> {
     let status = l.and_then(|l| l.state.as_ref());
     let on = status.and_then(|s| s.as_ref().ok()).filter(|_| l.is_some_and(|l| !l.busy));
-    let asleep = matches!(status, Some(Err(Error::Unreachable)));
+    let finding = l.is_some_and(|l| l.finding);
+    let asleep = matches!(status, Some(Err(Error::Unreachable))) && !finding;
     if status.and_then(|s| s.as_ref().ok()).map_or(about.phone, |s| s.kind == HostKind::Phone) {
-        return phone(m, about, status, on);
+        return phone(m, about, l, on);
     }
     let (mut ask, mut wake) = (None, false);
     m.submenu(Item::new("Power").enabled(on.is_some() || asleep), |m| {
@@ -68,7 +71,8 @@ pub fn power_and_displays(m: &mut Menu, about: &About, l: Option<&Live>, force: 
         ask = ask.or(pick(m, about.name, Action::ScreensOff, on.is_some_and(|s| s.can_blank), false, force));
     });
     match status {
-        Some(Err(Error::NotTrusted)) => m.note(&format!("Power and displays need it to trust {} first.", about.this), MUTED),
+        Some(Err(Error::NotTrusted)) => m.note(&untrusted("Power and displays need", about), WARN),
+        None | Some(Err(_)) if finding => m.note("Checking what it can do...", MUTED),
         Some(Err(e @ (Error::WrongHost | Error::Other(_)))) => m.note(&e.to_string(), WARN),
         _ if !about.known => m.note(&format!("Power and displays work once you've connected or it trusts {}.", about.this), MUTED),
         _ => {}
@@ -79,18 +83,14 @@ pub fn power_and_displays(m: &mut Menu, about: &About, l: Option<&Live>, force: 
     ask.map(Picked::Do)
 }
 
-/// In place of those menus: it was reached through a friend's account.
-/// `phone`: it's known to be one.
-pub fn not_through_a_friend(m: &mut Menu, phone: bool) {
-    let what: &[&str] = if phone { &[Action::Lock.label()] } else { &["Power", "Displays"] };
-    for name in what {
-        m.submenu(Item::new(*name).enabled(false), |_| {});
-    }
-    m.note(if phone { "For now this needs its address: add it to your computers." } else { "For now these need its address: add it to your computers." }, MUTED);
+fn untrusted(what: &str, about: &About) -> String {
+    let how = if about.can_ask { "Ask it to, below" } else { "Ask it to in the list of computers" };
+    format!("{what} it to trust {}. {how}: someone there says yes once.", about.this)
 }
 
 /// Phones can only be locked: Android lets no app do more.
-fn phone(m: &mut Menu, about: &About, status: Option<&Result<HostStatus, Error>>, on: Option<&HostStatus>) -> Option<Picked> {
+fn phone(m: &mut Menu, about: &About, l: Option<&Live>, on: Option<&HostStatus>) -> Option<Picked> {
+    let status = l.and_then(|l| l.state.as_ref());
     let mut picked = None;
     m.submenu(Item::new(Action::Lock.label()).enabled(on.is_some_and(|s| s.can_lock)), |m| {
         let mut ask = Ask::new(Action::Lock);
@@ -101,8 +101,9 @@ fn phone(m: &mut Menu, about: &About, status: Option<&Result<HostStatus, Error>>
     });
     match status {
         Some(Ok(s)) if !s.can_lock => m.note("It can be locked from here once its user lets viewers control it.", MUTED),
+        Some(Err(Error::NotTrusted)) => m.note(&untrusted("Locking needs", about), WARN),
+        None | Some(Err(_)) if l.is_some_and(|l| l.finding) => m.note("Checking what it can do...", MUTED),
         Some(Err(Error::Unreachable)) => m.note("Someone has to share it there first, in Odin's Mirror.", MUTED),
-        Some(Err(Error::NotTrusted)) => m.note(&format!("Locking it needs it to trust {} first.", about.this), MUTED),
         Some(Err(e @ (Error::WrongHost | Error::Other(_)))) => m.note(&e.to_string(), WARN),
         _ => {}
     }

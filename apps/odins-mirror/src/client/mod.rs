@@ -154,7 +154,7 @@ pub fn run(args: ConnectArgs) -> Result<()> {
     let relative = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let raw_mouse = start_raw_mouse(&pointer, &relative);
     let rt = tokio::runtime::Runtime::new().context("tokio runtime")?;
-    let remote = Remote { address: args.host.as_deref().map(om_remote::with_default_port), rt: rt.handle().clone(), proxy: proxy.clone(), target: None, fleet: None };
+    let remote = Remote { to: way(&args), rt: rt.handle().clone(), proxy: proxy.clone(), target: None, fleet: None };
 
     {
         let (slot, stats, audio_ctl, net_tx, recycled) = (slot.clone(), stats.clone(), audio_ctl.clone(), net_tx.clone(), recycled.clone());
@@ -329,6 +329,11 @@ async fn dial_direct(args: &ConnectArgs, host: &str) -> Result<(om_net::quinn::E
 /// A friend's machine: ask the identity server for an introduction, then
 /// reach the host directly (both sides send at once to open their routers).
 async fn dial_friend(args: &ConnectArgs, friend: &str) -> Result<(om_net::quinn::Endpoint, om_net::quinn::Connection, Auth)> {
+    let r = om_friends::route::dial(&our_identity()?, &route_to(args, friend)?).await?;
+    Ok((r.endpoint, r.conn, Auth::Ticket(r.ticket)))
+}
+
+fn route_to(args: &ConnectArgs, friend: &str) -> Result<om_friends::route::To> {
     // The app passes the sign-in explicitly; from a terminal, use the saved one.
     let saved = crate::launcher::ClientConfig::load(&crate::config_dir().join("client.toml")).account;
     let (server, token) = match (&args.identity, &args.token) {
@@ -338,9 +343,15 @@ async fn dial_friend(args: &ConnectArgs, friend: &str) -> Result<(om_net::quinn:
             (a.server, a.token)
         }
     };
-    let to = om_friends::route::To { server, token, friend: friend.into(), machine: args.machine };
-    let r = om_friends::route::dial(&our_identity()?, &to).await?;
-    Ok((r.endpoint, r.conn, Auth::Ticket(r.ticket)))
+    Ok(om_friends::route::To { server, token, friend: friend.into(), machine: args.machine })
+}
+
+/// The way there, for telling the computer itself things.
+fn way(args: &ConnectArgs) -> Target {
+    match &args.friend {
+        Some(friend) => Target { through: route_to(args, friend).ok(), ..Default::default() },
+        None => Target { address: args.host.as_deref().map(om_remote::with_default_port), ..Default::default() },
+    }
 }
 
 async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceiver<ClientMsg>) -> Result<()> {
@@ -654,9 +665,9 @@ struct Rates {
 }
 
 /// Controlling the computer itself (power, displays) from the overlay's menu,
-/// as the app's own list does. Needs its address, and that it trusts us.
+/// as the app's own list does. Needs it to trust us.
 struct Remote {
-    address: Option<String>,
+    to: Target,
     rt: tokio::runtime::Handle,
     proxy: winit::event_loop::EventLoopProxy<UiEvent>,
     /// Once connected: the very computer we're watching.
@@ -666,7 +677,7 @@ struct Remote {
 
 impl Remote {
     fn connected(&mut self, fingerprint: String) {
-        self.target = self.address.clone().map(|address| Target { address, fingerprint });
+        self.target = Some(Target { fingerprint: Some(fingerprint), ..self.to.clone() });
     }
 
     /// How it is; asked for while the overlay is up.
@@ -680,8 +691,8 @@ impl Remote {
             }));
         }
         let fleet = self.fleet.as_ref()?;
-        fleet.keep_checking(to);
-        Some(fleet.get(&to.fingerprint))
+        fleet.look(to);
+        Some(fleet.get(&to.key()))
     }
 
     fn send(&self, ask: Ask) {

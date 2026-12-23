@@ -41,7 +41,8 @@
 - **An Android app.** See and control a computer from your phone: the screen is a trackpad you can pinch to zoom,
   with a floating button for the keyboard, sound and every monitor, and a text box for pasting into fields that
   don't allow it. Or just put it to sleep, turn it off, wake it or switch its displays, without
-  connecting to its screen. The desktop app can do the same to computers that trust it.
+  connecting to its screen. The desktop app can do the same to computers that trust it, on your network or anywhere
+  through your account or a friend's.
 - **Your phone's controller plays the PC's games.** Connect a controller to your phone, and games on the computer you're
   watching see an Xbox one: sticks, triggers, buttons and, on a Windows PC, vibration.
 - **Phones can be shared too.** Watch and control an Android phone from another phone, or from the desktop app: touch
@@ -136,8 +137,12 @@ their own capture, input and audio backends, but haven't been run on real machin
     <td align="center" valign="middle" colspan="2"><img src="docs/screenshots/phone-on-pc.png" alt="A phone's screen in a viewer window on a PC, with the menu open"><br><sub><b>A phone on a PC</b>: the same viewer window</sub></td>
   </tr>
   <tr>
-    <td align="center" valign="middle"><img src="docs/screenshots/controls.png" alt="A computer's right-click menu with Power open, and turning it off"><br><sub><b>A computer's menu</b>: power and displays of one that trusts this PC</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/controls.png" alt="A computer's right-click menu with Power open, and turning it off"><br><sub><b>A computer's menu</b>: power and displays of one of yours that trusts this PC</sub></td>
     <td align="center" valign="middle"><img src="docs/screenshots/phone-confirm.png" width="300" alt="The Android app asking whether to restart a computer, with Yes and No"><br><sub><b>Android app</b>: every action asks first</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/friend-power.png" alt="A friend's computer's menu with Power open, and putting it to sleep"><br><sub><b>A friend's computer</b>: the same menu, through the identity server</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-friend-power.png" width="300" alt="The Power menu of a friend's computer on the phone: sleep, lock, restart and turn off"><br><sub><b>Android app</b>: a friend's computer that trusts this phone</sub></td>
   </tr>
   <tr>
     <td align="center" valign="middle"><img src="docs/screenshots/confirm.png" alt="Are you sure? Turn off Office laptop, with Yes and No"><br><sub><b>Are you sure?</b>: dangerous and permanent actions ask first</sub></td>
@@ -401,7 +406,8 @@ or switch its displays at any time. It's meant for your own devices, and for fri
 trust you with them.
 
 **To trust one**, pair from the [Android app](#android-app), or from another computer with **Ask it to trust this PC** in
-its **Add** menu (or just connect from it as usual). The
+its **Add** menu (or just connect from it as usual). For a friend's computer, or another of your own on your
+account, it's **Ask to be trusted** in the computer's menu, with no address needed. The
 request in the app window has **Always trust...**, which shows a code. Check that the device shows the same one,
 then choose **Codes match, trust it**. **To stop**, use **Revoke** in Settings › Access › Trusted devices, or in
 this PC's menu: it
@@ -421,7 +427,7 @@ How it's kept safe:
   the corner notification, only in the app window (or the terminal, for `host --headless`).
 - **Checked every time**, including again before each command. If the list is damaged, nobody is trusted.
 - **The device checks the host too.** Commands only ever go to the computer it paired with, whatever answers at
-  that address.
+  that address. For a friend's computer that isn't saved on your list, the identity server says which key to expect.
 
 What it can't protect against: someone using your unlocked phone, or who has copied its key off it, is you until
 you revoke it. And anyone you give full keyboard and mouse control can do whatever you can on the PC, including
@@ -439,8 +445,15 @@ in the Android app, in the menu you get by holding a finger on the computer:
 - **Wake up** when it doesn't answer, by Wake-on-LAN. That works on the same network, if it's turned on in the
   computer's firmware and network adapter settings.
 
-Everything but waking asks you to confirm first, and a double click or tap doesn't count as a yes. On the desktop
-these work for computers you reach by address, not yet for friends' computers through the identity server.
+Everything but waking asks you to confirm first, and a double click or tap doesn't count as a yes.
+
+**Through the identity server** these work as well, for [friends' computers and your own](#friends-and-the-identity-server)
+that say **On**: no address or port forwarding needed. The computer has to trust your device first: choose **Ask to be
+trusted** in its menu (on a phone, **Ask it to trust this phone**), and someone there compares the codes and says yes,
+once. Being friends, or on the same account, isn't enough by itself. A computer you've saved with an address that
+doesn't work from where you are is reached this way too.
+Only the device you command from needs a version later than 1.7.0. Once a computer sleeps or is off it can't be reached
+through the server, so waking it still takes a device on its own network.
 
 ### Android app
 
@@ -642,6 +655,9 @@ say **Not shared**. One you've also added by its address stays a single row, and
 that address doesn't work. Being on your account doesn't let a device in: the one you connect to still asks, saying **Your
 account**, unless you've had it [trust](#trusted-devices) the other. The identity server has to be 1.6.3 or later for this; the
 list says so if it isn't.
+
+**Power and displays.** Once a computer on your account or a friend's [trusts](#trusted-devices) your device, you can also
+put it to sleep, turn it off or switch its displays [from its menu](#power-and-displays).
 
 **Friends.** Add people by
 username, and once they accept, each of you sees which of the other's computers and phones are shared and can connect
@@ -925,6 +941,11 @@ emulator with a test picture and logged input; its sound was received but not li
 there too, with 2,141 characters arriving complete and in order, but not yet typing into real programs. Its video also
 works on a real Snapdragon phone; the floating button and the better pinch were only tried on the emulator. The macOS
 and Linux versions of the commands still need trying.
+
+Commanding friends' computers and your own through the identity server is new: asking for trust, sleep, screens off, a
+saved address that no longer works, revoking and the computer going offline were tested on the desktop app, and asking and
+screens off on the Android app, between test copies with a local identity server on one network (one friend's copy was
+version 1.5.0), again with the commands only logged.
 
 Sharing a phone is new. It was tested between two Android 15 emulators and from the desktop app to one: pairing, asking,
 revoking while watched, touches, swipes, holding, typing, the text box, the phone's own user taking over, turning the

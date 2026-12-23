@@ -3,7 +3,9 @@
 
 use egui::Ui;
 use om_friends::account::{Cmd, Phase};
+use om_remote::fleet::describe;
 use om_proto::identity::{FriendList, Machine};
+use om_ui::computer::{power_and_displays, About, Picked};
 use om_ui::menu::{self, Item, Menu};
 use om_ui::modal::Question;
 use om_ui::{self as t, card, card_head, list_item, pill, ListItem, BAD, GOOD, MUTED, WARN};
@@ -136,7 +138,15 @@ impl App {
     /// A device shared through an account (`friend`'s, or our own) that isn't
     /// on this phone's list.
     pub(crate) fn shared_device(&mut self, ui: &mut Ui, friend: &str, machine: &Machine, detail: &str, acts: &mut Vec<Act>) {
-        let item = ListItem { title: &machine.name, detail, detail_color: MUTED, child: false };
+        let to = self.model.shared_target(friend, machine);
+        let l = self.model.fleet.get(&to.key());
+        let (detail, detail_color) = match l.news() {
+            _ if l.busy => ("Sending...", MUTED),
+            Some(Ok(done)) => (done.as_str(), GOOD),
+            Some(Err(e)) => (e.as_str(), BAD),
+            None => (detail, MUTED),
+        };
+        let item = ListItem { title: &machine.name, detail, detail_color, child: false };
         let (row, ()) = list_item(ui, ("friend", friend, machine.id), item, |ui| pill(ui, "On", GOOD));
         let place = through(friend, machine, &machine.name);
         if row.clicked() {
@@ -146,8 +156,21 @@ impl App {
             if m.item(Item::new("View and control").good()) {
                 acts.push(Act::Open(place.clone()));
             }
+            self.model.fleet.look(&to);
+            let l = self.model.fleet.get(&to.key());
+            if let Some(Ok(s)) = &l.state {
+                m.note(&describe(s), MUTED);
+            }
             m.separator();
-            t::computer::not_through_a_friend(m, false);
+            let about = About { name: &machine.name, known: true, can_wake: false, this: "this phone", phone: false, can_ask: true };
+            if let Some(Picked::Do(ask)) = power_and_displays(m, &about, Some(&l), &mut self.force) {
+                acts.push(Act::Ask(t::computer::question(&machine.name, &ask), Sure::Do(to.clone(), ask)));
+            }
+            m.separator();
+            let trusted = matches!(l.state, Some(Ok(_)));
+            if m.item(Item::new(if trusted { "Trusts this phone" } else { "Ask it to trust this phone" }).enabled(!trusted).current(trusted)) {
+                acts.push(Act::Pair(to.clone()));
+            }
         });
     }
 

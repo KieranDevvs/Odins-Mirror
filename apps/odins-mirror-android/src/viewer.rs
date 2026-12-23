@@ -336,13 +336,13 @@ impl Viewer {
         &self.place.title
     }
 
-    /// For what can be done to it (nothing, if it was reached through a
-    /// friend's account).
-    pub fn target(&self) -> Option<Target> {
-        match self.place().at {
-            At::Address { address, fingerprint } => Some(Target { address, fingerprint: fingerprint? }),
-            At::Friend { .. } => None,
-        }
+    /// For what can be done to it, once it's known who it is.
+    pub fn target(&self, model: &crate::model::Model) -> Option<Target> {
+        let fingerprint = self.state().fingerprint.clone();
+        Some(match self.place().at {
+            At::Address { address, fingerprint } => Target { address: Some(address), fingerprint: Some(fingerprint?), through: None },
+            At::Friend { friend, machine } => Target { fingerprint: Some(fingerprint?), ..model.shared_target(&friend, &machine) },
+        })
     }
 
     /// How this computer was left last time.

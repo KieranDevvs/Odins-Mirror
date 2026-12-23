@@ -534,7 +534,7 @@ impl Watch {
         if let Some((q, ask)) = &mut self.asking {
             if let Some(yes) = q.show(&ctx) {
                 if yes {
-                    if let Some(to) = self.viewer.target() {
+                    if let Some(to) = self.viewer.target(model) {
                         model.fleet.send(&to, *ask);
                     }
                 }
@@ -778,9 +778,9 @@ impl Watch {
         };
         let title = self.viewer.title().to_string();
         // For what can be done to it.
-        let live = self.viewer.target().map(|to| {
-            model.fleet.keep_checking(&to);
-            model.fleet.get(&to.fingerprint)
+        let live = self.viewer.target(model).map(|to| {
+            model.fleet.look(&to);
+            model.fleet.get(&to.key())
         });
 
         m.custom(0.0, |ui| {
@@ -906,13 +906,9 @@ impl Watch {
         });
         self.viewer.memory().save();
         m.separator();
-        if live.is_some() {
-            let about = About { name: &title, known: true, can_wake: false, this: "this phone", phone };
-            if let Some(Picked::Do(ask)) = power_and_displays(m, &about, live.as_ref(), &mut self.force) {
-                self.asking = Some((t::computer::question(&title, &ask), ask));
-            }
-        } else {
-            t::computer::not_through_a_friend(m, phone);
+        let about = About { name: &title, known: true, can_wake: false, this: "this phone", phone, can_ask: false };
+        if let Some(Picked::Do(ask)) = power_and_displays(m, &about, live.as_ref(), &mut self.force) {
+            self.asking = Some((t::computer::question(&title, &ask), ask));
         }
         if cad && m.item("Send Ctrl+Alt+Del") {
             self.viewer.ctrl_alt_del();

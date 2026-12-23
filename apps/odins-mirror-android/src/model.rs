@@ -64,10 +64,6 @@ impl Computer {
     pub fn title(&self) -> &str {
         if self.label.trim().is_empty() { &self.name } else { &self.label }
     }
-
-    pub fn target(&self) -> Target {
-        Target { address: self.address.clone(), fingerprint: self.fingerprint.clone() }
-    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -254,11 +250,31 @@ impl Model {
         }
     }
 
+    /// The ways to a computer on the list, to tell it things: its address, or
+    /// the account it's shared through right now.
+    pub fn target(&self, c: &Computer) -> Target {
+        let me = self.get().signed_in.clone();
+        let through = me.and_then(|me| {
+            let st = self.account.state();
+            let own = st.mine_with(&c.fingerprint).map(|m| me.to(&me.username, m.id));
+            own.or_else(|| c.via.as_ref().and_then(|v| Some(me.to(&v.friend, v.find(&st.friends)?.id))))
+        });
+        Target { address: Some(c.address.clone()), fingerprint: Some(c.fingerprint.clone()), through }
+    }
+
+    /// The same for something shared through an account that isn't on the list.
+    pub fn shared_target(&self, friend: &str, machine: &Machine) -> Target {
+        let me = self.get().signed_in.clone().unwrap_or_default();
+        let own = me.username == friend;
+        let fingerprint = self.account.state().mine.iter().filter_map(|d| d.shared.as_ref()).find(|s| own && s.machine == machine.id).map(|s| s.fingerprint.clone());
+        Target { address: None, fingerprint, through: Some(me.to(friend, machine.id)) }
+    }
+
     /// Keep checking every computer, and what's learnt from them.
     pub fn keep_checking(&self) {
         let computers = self.get().computers.clone();
         for c in &computers {
-            self.fleet.keep_checking(&c.target());
+            self.fleet.keep_checking(&self.target(c));
             if let Some(Ok(status)) = self.fleet.get(&c.fingerprint).state {
                 learn(&mut self.get(), &c.fingerprint, &status, &self.path);
             }
@@ -266,16 +282,20 @@ impl Model {
         self.ctx.request_repaint_after(Duration::from_secs(1));
     }
 
-    pub fn pair(&self, address: String) {
+    /// Ask a device to trust this phone. If it's known, only that very one is asked.
+    pub fn pair(&self, to: Target) {
         self.cancel_pairing();
         let (attempt, name) = {
             let mut s = self.get();
             s.pairing = Some(Pairing::Connecting);
-            (s.attempt, s.device_name.clone())
+            let name = match (&to.through, &s.signed_in) {
+                (Some(t), Some(me)) => me.name_for(&t.friend, &s.device_name),
+                _ => s.device_name.clone(),
+            };
+            (s.attempt, name)
         };
-        // If it's known, only that very device is asked.
-        let pin = self.find(&address).map(|c| c.fingerprint);
         let (shared, id, path, ctx, fleet) = (self.shared.clone(), self.id.clone(), self.path.clone(), self.ctx.clone(), self.fleet.clone());
+        let way = self.fleet.shortcut(&to);
         let task = self.rt.spawn(async move {
             let set = |p: Pairing| {
                 let mut s = shared.lock().unwrap();
@@ -284,13 +304,16 @@ impl Model {
                     ctx.request_repaint();
                 }
             };
-            match om_remote::pair(&id, &address, pin.as_deref(), &name, |code| set(Pairing::Waiting(code))).await {
+            match om_remote::pair(&id, &way, &name, |code| set(Pairing::Waiting(code))).await {
                 Ok(p) => {
                     {
                         let mut s = shared.lock().unwrap();
-                        fleet.forget(&p.fingerprint);
-                        reached(&mut s, &om_remote::with_default_port(&address), &p.host_name, &p.fingerprint);
-                        save(&s, &path);
+                        fleet.trusted(&to.key());
+                        if let Some(address) = &to.address {
+                            reached(&mut s, address, &p.host_name, &p.fingerprint);
+                            fleet.trusted(&p.fingerprint);
+                            save(&s, &path);
+                        }
                     }
                     set(Pairing::Done(p.host_name));
                 }

@@ -42,7 +42,7 @@ pub struct View<'a> {
     pub view_only: bool,
     pub logo: Option<egui::TextureId>,
     /// What controlling the computer itself (power, displays) has to say.
-    /// None: it was reached through a friend's account.
+    /// None: not connected yet.
     pub computer: Option<&'a Live>,
 }
 
@@ -273,20 +273,17 @@ fn items(m: &mut Menu, v: &View, local: &mut Local, actions: &mut Vec<Action>) {
             m.note("Each frame the moment it arrives. Lowest latency; fast motion can show a seam.", MUTED);
         }
     });
-    match v.computer {
-        Some(live) => {
-            let about = About { name: v.host_name, known: true, can_wake: false, this: "this PC", phone: v.phone };
-            if let Some(Picked::Do(ask)) = power_and_displays(m, &about, Some(live), &mut local.force) {
-                local.asking = Some((question(v.host_name, &ask), ask));
-            }
-            match live.news() {
-                _ if live.busy => m.note("Sending...", MUTED),
-                Some(Ok(done)) => m.note(done, GOOD),
-                Some(Err(e)) => m.note(e, BAD),
-                None => {}
-            }
+    let about = About { name: v.host_name, known: true, can_wake: false, this: "this PC", phone: v.phone, can_ask: false };
+    if let Some(Picked::Do(ask)) = power_and_displays(m, &about, v.computer, &mut local.force) {
+        local.asking = Some((question(v.host_name, &ask), ask));
+    }
+    if let Some(live) = v.computer {
+        match live.news() {
+            _ if live.busy => m.note("Sending...", MUTED),
+            Some(Ok(done)) => m.note(done, GOOD),
+            Some(Err(e)) => m.note(e, BAD),
+            None => {}
         }
-        None => t::computer::not_through_a_friend(m, v.phone),
     }
     if v.ctrl_alt_del && m.item("Send Ctrl+Alt+Del (Ctrl+Alt+End)") {
         actions.push(Action::CtrlAltDel);

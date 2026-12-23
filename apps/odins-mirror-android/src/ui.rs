@@ -59,7 +59,8 @@ pub enum Sure {
 /// Picked on a row or in its menu.
 pub enum Act {
     Open(Place),
-    Pair(String),
+    /// Ask it to trust this phone.
+    Pair(Target),
     Wake(Computer),
     Rename(String, String),
     Ask(Question, Sure),
@@ -79,7 +80,7 @@ pub struct App {
     /// What's typed in the box on top of the list.
     address: String,
     /// Force programs to close (while the menu asking about it is open).
-    force: bool,
+    pub(crate) force: bool,
     /// Waiting for Yes or No.
     asking: Option<(Question, Sure)>,
     share: Share,
@@ -282,7 +283,8 @@ impl App {
                     done = true;
                 }
                 if m.item("Ask it to trust this phone") {
-                    acts.push(Act::Pair(typed.clone()));
+                    let address = Some(om_remote::with_default_port(&typed));
+                    acts.push(Act::Pair(known.as_ref().map_or_else(|| Target { address, ..Default::default() }, |c| self.model.target(c))));
                     done = true;
                 }
                 match &known {
@@ -310,6 +312,8 @@ impl App {
         let l = self.model.fleet.get(&c.fingerprint);
         // (Or its address is something else's by now.)
         let unreachable = match l.state {
+            // It was reached, but not at its address.
+            Some(Ok(_) | Err(Error::NotTrusted)) if l.through => true,
             None | Some(Err(Error::Unreachable)) => true,
             Some(Err(Error::WrongHost)) => shared.is_some(),
             _ => false,
@@ -335,7 +339,7 @@ impl App {
         });
         let changed = matches!(l.state, Some(Err(Error::WrongHost))) && shared.is_none();
         // If it doesn't trust this phone, someone there is asked.
-        let on = matches!(l.state, Some(Ok(_) | Err(Error::NotTrusted)));
+        let on = !l.through && matches!(l.state, Some(Ok(_) | Err(Error::NotTrusted)));
         // The way in that works.
         let through = shared.map(|(friend, m)| friends::through(friend, m, c.title()));
         let way = if on { Some(c.place()) } else { through.clone().filter(|_| !changed) };
@@ -348,7 +352,11 @@ impl App {
             }
         }
         menu::context(&row, |m| {
+            let to = self.model.target(c);
+            self.model.fleet.look(&to);
+            let l = self.model.fleet.get(&c.fingerprint);
             match &l.state {
+                Some(Err(_)) if l.finding => m.note("Checking...", MUTED),
                 Some(Ok(s)) => m.note(&describe(s), MUTED),
                 Some(Err(Error::NotTrusted)) => m.note("It doesn't trust this phone, so someone there is asked to let you in.", MUTED),
                 Some(Err(Error::Unreachable | Error::WrongHost)) if through.is_some() => m.note(&format!("Its address doesn't work from here, so it's reached through {} account.", if own { "your" } else { "your friend's" }), MUTED),
@@ -371,9 +379,9 @@ impl App {
                 acts.push(Act::Ask(q, Sure::TrustNew(c.clone())));
             }
             m.separator();
-            let about = About { name: c.title(), known: true, can_wake: !c.wake.is_empty(), this: "this phone", phone: c.phone };
+            let about = About { name: c.title(), known: true, can_wake: !c.wake.is_empty(), this: "this phone", phone: c.phone, can_ask: true };
             match power_and_displays(m, &about, Some(&l), &mut self.force) {
-                Some(Picked::Do(ask)) => acts.push(Act::Ask(t::computer::question(c.title(), &ask), Sure::Do(c.target(), ask))),
+                Some(Picked::Do(ask)) => acts.push(Act::Ask(t::computer::question(c.title(), &ask), Sure::Do(to.clone(), ask))),
                 Some(Picked::Wake) => acts.push(Act::Wake(c.clone())),
                 None => {}
             }
@@ -389,7 +397,7 @@ impl App {
             }
             let trusted = matches!(l.state, Some(Ok(_)));
             if m.item(Item::new(if trusted { "Trusts this phone" } else { "Ask it to trust this phone" }).enabled(!trusted).current(trusted)) {
-                acts.push(Act::Pair(c.address.clone()));
+                acts.push(Act::Pair(to.clone()));
             }
             m.separator();
             m.submenu(Item::new("Forget").bad(), |m| {
@@ -409,8 +417,8 @@ impl App {
                 (self.system.stay_on)(true);
                 self.watch = Some(Watch::new(self.model.watch(place), self.icon.as_ref().map(|i| i.id()), self.model.button()));
             }
-            Act::Pair(address) => self.model.pair(address),
-            Act::Wake(c) => self.model.fleet.wake(&c.target(), c.wake.clone()),
+            Act::Pair(to) => self.model.pair(to),
+            Act::Wake(c) => self.model.fleet.wake(&self.model.target(&c), c.wake.clone()),
             Act::Rename(fingerprint, label) => self.model.rename(&fingerprint, label),
             Act::Ask(q, sure) => self.asking = Some((q, sure)),
             Act::AddFriend(name) => self.model.account.send(Cmd::AddFriend(name)),
