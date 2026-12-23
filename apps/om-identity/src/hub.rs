@@ -27,7 +27,15 @@ const LOGIN_FAILS_PER_WINDOW: u32 = 10;
 const REGISTRATIONS_PER_WINDOW: u32 = 5;
 const LIMIT_WINDOW: Duration = Duration::from_secs(15 * 60);
 const MAX_MACHINE_NAME: usize = 64;
-const PING_EVERY: Duration = Duration::from_secs(30);
+/// All that an idle connection costs: proxies drop silent ones (Cloudflare
+/// after 100 s), and the answers tell who's still there.
+const PING_EVERY: Duration = Duration::from_secs(60);
+/// Not a word for this long: gone. A ping goes unanswered for half a minute.
+const GONE_AFTER: Duration = Duration::from_secs(90);
+/// The same for one that was asked just now, because someone wants to connect.
+const ANSWER_WITHIN: Duration = Duration::from_secs(5);
+/// Addresses taken from one viewer.
+const MAX_FROM: usize = 6;
 
 pub struct Hub {
     inner: Mutex<Inner>,
@@ -59,6 +67,29 @@ struct Session {
     hosting: Option<HostAd>,
     /// What the device is called, from apps that show the account's others.
     name: Option<String>,
+    probe: Arc<Probe>,
+    /// Who to tell if it turns out to be gone (weak: they may leave first).
+    asked_by: Vec<mpsc::WeakUnboundedSender<IdEvent>>,
+}
+
+/// Asks a connection whether it's still there.
+#[derive(Default)]
+struct Probe {
+    /// For its writer, to send a ping.
+    ping: Notify,
+    /// For its reader, to expect the answer soon.
+    expect: Notify,
+}
+
+impl Session {
+    fn new(user: String, token: TokenHash, tx: mpsc::UnboundedSender<IdEvent>) -> Self {
+        Self { user, token, tx, hosting: None, name: None, probe: Arc::default(), asked_by: Vec::new() }
+    }
+
+    fn check(&self) {
+        self.probe.ping.notify_one();
+        self.probe.expect.notify_one();
+    }
 }
 
 struct Limit {
@@ -187,10 +218,13 @@ impl Hub {
         let sid = self.next_session.fetch_add(1, Ordering::Relaxed);
         let (tx, mut rx) = mpsc::unbounded_channel::<IdEvent>();
         let _ = tx.send(IdEvent::SignedIn { username: user.clone(), token: new_token });
+        let probe = Arc::new(Probe::default());
         {
             let mut i = self.inner.lock().unwrap();
             let first_session = i.by_user.get(&user).is_none_or(|v| v.is_empty());
-            i.sessions.insert(sid, Session { user: user.clone(), token, tx: tx.clone(), hosting: None, name: None });
+            // Back so soon? What the device had before may be a dead connection.
+            i.check_others(&user, &token);
+            i.sessions.insert(sid, Session { probe: probe.clone(), ..Session::new(user.clone(), token, tx.clone()) });
             i.by_user.entry(user.clone()).or_default().push(sid);
             let _ = tx.send(IdEvent::Friends(i.friend_list(&user)));
             let _ = tx.send(i.account_info(&user));
@@ -200,8 +234,8 @@ impl Hub {
         }
         tracing::debug!("{user} signed in from {ip} (session {sid})");
 
-        // Writer: events, plus a ping every 30 s. Proxies drop idle WebSockets
-        // (Cloudflare after 100 s) and the pongs tell us the client is alive.
+        // Writer: events, and pings.
+        let ask = probe.clone();
         let writer = tokio::spawn(async move {
             let mut ping = tokio::time::interval(PING_EVERY);
             ping.tick().await;
@@ -219,6 +253,7 @@ impl Hub {
                         None => break,
                     },
                     _ = ping.tick() => Message::Ping(Vec::new().into()),
+                    _ = ask.ping.notified() => Message::Ping(Vec::new().into()),
                 };
                 if sink.send(msg).await.is_err() {
                     break;
@@ -228,14 +263,29 @@ impl Hub {
         });
 
         let result = async {
+            let mut until = tokio::time::Instant::now() + GONE_AFTER;
+            let mut asked = false;
             loop {
-                // Silence for three pings: the client (or the path to it) is gone.
                 let next = tokio::select! {
                     biased;
                     // Signed out from elsewhere.
                     _ = tx.closed() => break,
-                    m = tokio::time::timeout(PING_EVERY * 3, stream.next()) => m,
+                    m = tokio::time::timeout_at(until, stream.next()) => m,
+                    _ = probe.expect.notified() => {
+                        until = until.min(tokio::time::Instant::now() + ANSWER_WITHIN);
+                        asked = true;
+                        continue;
+                    }
                 };
+                // Anything at all is an answer.
+                if let Ok(Some(Ok(_))) = &next {
+                    until = tokio::time::Instant::now() + GONE_AFTER;
+                    if std::mem::take(&mut asked) {
+                        if let Some(s) = self.inner.lock().unwrap().sessions.get_mut(&sid) {
+                            s.asked_by.clear();
+                        }
+                    }
+                }
                 let msg = match next {
                     Err(_) => bail!("{user}: no response"),
                     Ok(None) | Ok(Some(Ok(Message::Close(_)))) => break,
@@ -264,6 +314,9 @@ impl Hub {
         {
             let mut i = self.inner.lock().unwrap();
             let gone = i.sessions.remove(&sid);
+            for viewer in gone.iter().flat_map(|s| &s.asked_by).filter_map(|v| v.upgrade()) {
+                let _ = viewer.send(IdEvent::Notice { message: offline(&user, gone.as_ref().and_then(|s| s.hosting.as_ref())) });
+            }
             let was_hosting = gone.as_ref().is_some_and(|s| s.hosting.is_some());
             let last = match i.by_user.get_mut(&user) {
                 Some(v) => {
@@ -287,13 +340,16 @@ impl Hub {
         let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
         result
     }
+
     async fn authenticate(&self, ip: IpAddr, req: IdRequest) -> Result<(String, TokenHash, Option<String>), String> {
         match req {
             IdRequest::Resume { token } => {
                 let mut i = self.inner.lock().unwrap();
-                let user = i.db.resume(&token).ok_or("Your sign-in has expired. Sign in again.")?;
+                let (user, save) = i.db.resume(&token).ok_or("Your sign-in has expired. Sign in again.")?;
                 drop(i);
-                self.mark_dirty();
+                if save {
+                    self.mark_dirty();
+                }
                 Ok((user, db::hash_token(&token), None))
             }
             IdRequest::Register { username, password } => {
@@ -542,22 +598,25 @@ impl Hub {
             }
             IdRequest::Hosting(ad) => {
                 let ad = ad.map(|mut a| {
-                    a.name.truncate(MAX_MACHINE_NAME);
-                    a.fingerprint.truncate(128);
+                    a.name = tidy(&a.name, MAX_MACHINE_NAME);
+                    a.fingerprint = tidy(&a.fingerprint, 128);
                     a.lan.truncate(8);
                     a.public = a.public.filter(|p| !p.ip().is_unspecified());
                     a
                 });
                 if let Some(s) = i.sessions.get_mut(&sid) {
-                    if s.hosting != ad {
-                        s.hosting = ad;
+                    // New addresses are nobody's business until they connect.
+                    let seen = |a: &Option<HostAd>| a.as_ref().map(|a| (a.name.clone(), a.fingerprint.clone(), a.accepts_friends));
+                    let news = seen(&s.hosting) != seen(&ad);
+                    s.hosting = ad;
+                    if news {
                         i.notify_friends_of(user);
                         i.push_devices(user);
                     }
                 }
             }
             IdRequest::Here { name } => {
-                let name: String = name.chars().filter(|c| !c.is_control()).take(MAX_MACHINE_NAME).collect();
+                let name = tidy(&name, MAX_MACHINE_NAME);
                 if let Some(s) = i.sessions.get_mut(&sid).filter(|s| s.name.as_ref() != Some(&name)) {
                     s.name = Some(name);
                     i.push_devices(user);
@@ -565,11 +624,14 @@ impl Hub {
             }
             IdRequest::Connect { username, machine, from } => {
                 let other = normalise_username(&username);
-                match i.introduce(user, &other, machine, from) {
-                    Ok(route) => {
-                        let _ = tx.send(route);
-                    }
-                    Err(m) => notice(m),
+                if let Err(m) = i.introduce(tx, user, &other, machine, None, from.as_slice()) {
+                    notice(m);
+                }
+            }
+            IdRequest::Reach { username, machine, name, from } => {
+                let other = normalise_username(&username);
+                if let Err(m) = i.introduce(tx, user, &other, machine, Some(&name), &from) {
+                    notice(m);
                 }
             }
             // `account` has these.
@@ -579,7 +641,41 @@ impl Hub {
     }
 }
 
+/// Names come from apps, and are passed on to others.
+fn tidy(s: &str, most: usize) -> String {
+    s.chars().filter(|c| !c.is_control()).take(most).collect()
+}
+
+fn offline(user: &str, ad: Option<&HostAd>) -> String {
+    match ad {
+        Some(ad) => format!("{user}'s {} just went offline.", ad.name),
+        None => "That computer just went offline.".into(),
+    }
+}
+
 impl Inner {
+    /// Make sure of the device's other connections.
+    fn check_others(&self, user: &str, token: &TokenHash) {
+        for s in self.by_user.get(user).into_iter().flatten().filter_map(|sid| self.sessions.get(sid)) {
+            if s.token == *token {
+                s.check();
+            }
+        }
+    }
+
+    /// What `user` shares, by connection. A device that reconnected counts once,
+    /// though its old connection may take a moment to be missed.
+    fn machines(&self, user: &str) -> Vec<(u64, &HostAd)> {
+        let mut found: Vec<(u64, &TokenHash, &HostAd)> = Vec::new();
+        for sid in self.by_user.get(user).into_iter().flatten() {
+            let Some(s) = self.sessions.get(sid) else { continue };
+            let Some(ad) = &s.hosting else { continue };
+            found.retain(|(_, token, old)| *token != &s.token || old.fingerprint != ad.fingerprint);
+            found.push((*sid, &s.token, ad));
+        }
+        found.into_iter().map(|(sid, _, ad)| (sid, ad)).collect()
+    }
+
     fn account_info(&self, user: &str) -> IdEvent {
         IdEvent::AccountInfo { has_recovery: self.db.users.get(user).is_some_and(|u| u.recovery.is_some()) }
     }
@@ -610,16 +706,8 @@ impl Inner {
             .friends
             .iter()
             .map(|f| {
-                let sessions = self.by_user.get(f).map(Vec::as_slice).unwrap_or_default();
-                let machines = sessions
-                    .iter()
-                    .filter_map(|sid| {
-                        let s = self.sessions.get(sid)?;
-                        let ad = s.hosting.as_ref()?;
-                        Some(Machine { id: *sid, name: ad.name.clone(), accepts_friends: ad.accepts_friends })
-                    })
-                    .collect();
-                Friend { username: f.clone(), online: !sessions.is_empty(), machines }
+                let machines = self.machines(f).into_iter().map(|(id, ad)| Machine { id, name: ad.name.clone(), accepts_friends: ad.accepts_friends }).collect();
+                Friend { username: f.clone(), online: self.by_user.get(f).is_some_and(|s| !s.is_empty()), machines }
             })
             .collect();
         FriendList { friends, incoming: u.incoming.iter().cloned().collect(), outgoing: u.outgoing.iter().cloned().collect() }
@@ -680,37 +768,63 @@ impl Inner {
         }
     }
 
-    fn introduce(&self, viewer: &str, host_user: &str, machine: u64, from: Option<SocketAddr>) -> Result<IdEvent, String> {
+    /// Tell both sides about each other, and make sure the host is really there.
+    fn introduce(&mut self, tx: &mpsc::UnboundedSender<IdEvent>, viewer: &str, host_user: &str, machine: u64, name: Option<&str>, from: &[SocketAddr]) -> Result<(), String> {
         if viewer != host_user && !self.db.are_friends(viewer, host_user) {
             return Err(format!("You and {host_user} aren't friends."));
         }
-        let gone = || format!("{host_user} isn't sharing that computer any more.");
-        let host = self.sessions.get(&machine).filter(|s| s.user == host_user).ok_or_else(gone)?;
+        let shared = self.machines(host_user);
+        let named = || {
+            let mut same = shared.iter().filter(|(_, ad)| Some(ad.name.as_str()) == name);
+            // Two with the same name can't be told apart.
+            same.next().filter(|_| same.next().is_none())
+        };
+        let gone = || match name {
+            Some(n) if !n.is_empty() => format!("{host_user} isn't sharing {n} right now."),
+            _ => format!("{host_user} isn't sharing that computer any more."),
+        };
+        let machine = shared.iter().find(|(id, _)| *id == machine).or_else(named).ok_or_else(gone)?.0;
+        let host = self.sessions.get_mut(&machine).ok_or_else(gone)?;
         let ad = host.hosting.as_ref().ok_or_else(gone)?;
         if !ad.accepts_friends {
             return Err(format!("{host_user} only accepts connections with their password on {}.", ad.name));
         }
+        let public = from.iter().copied().find(|a| a.is_ipv4() && is_public(a.ip()));
+        let same_network = matches!((public, ad.public), (Some(a), Some(b)) if a.ip() == b.ip());
         let ticket = db::random_hex(16);
-        host.tx
-            .send(IdEvent::Incoming { ticket: ticket.clone(), from: viewer.to_string(), addr: from })
-            .map_err(|_| "That computer just went offline.".to_string())?;
+        // Older apps only know the one address, which they look for as they send it.
+        let first = public.or(from.first().copied());
+        // Its own network's addresses mean something else on another.
+        let also: Vec<_> = from.iter().copied().take(MAX_FROM).filter(|a| Some(*a) != first && (same_network || is_public(a.ip()))).collect();
+        let mut told = host.tx.send(IdEvent::Incoming { ticket: ticket.clone(), from: viewer.to_string(), addr: first });
+        if !also.is_empty() {
+            told = told.and(host.tx.send(IdEvent::AlsoFrom { addrs: also }));
+        }
+        told.map_err(|_| offline(host_user, Some(ad)))?;
 
         // Behind the same router: the LAN addresses work and the public one may
         // not (many routers can't loop back). Otherwise public first.
-        let same_network = matches!((from, ad.public), (Some(a), Some(b)) if a.ip() == b.ip());
+        let (near, far): (Vec<_>, Vec<_>) = ad.lan.iter().copied().partition(|a| !is_public(a.ip()));
         let mut candidates = Vec::new();
         if same_network {
-            candidates.extend(ad.lan.iter().copied());
+            candidates.extend(near.iter().copied());
         }
         candidates.extend(ad.public);
         candidates.extend(ad.forwarded);
+        candidates.extend(far);
         if !same_network {
-            candidates.extend(ad.lan.iter().copied());
+            candidates.extend(near);
         }
         let mut seen = HashSet::new();
         candidates.retain(|a| seen.insert(*a));
         tracing::debug!("introducing {viewer} to {host_user}'s {}", ad.name);
-        Ok(IdEvent::Route { ticket, fingerprint: ad.fingerprint.clone(), host_name: ad.name.clone(), candidates })
+        let _ = tx.send(IdEvent::Route { ticket, fingerprint: ad.fingerprint.clone(), host_name: ad.name.clone(), candidates });
+        // It may have vanished without a word (asleep, unplugged). If it doesn't
+        // answer, whoever asks hears so, and so do its friends.
+        host.asked_by.retain(|v| v.strong_count() > 0);
+        host.asked_by.push(tx.downgrade());
+        host.check();
+        Ok(())
     }
 }
 
@@ -762,7 +876,7 @@ mod tests {
             let (tx, rx) = mpsc::unbounded_channel();
             let id = self.hub.next_session.fetch_add(1, Ordering::Relaxed);
             let mut i = self.hub.inner.lock().unwrap();
-            i.sessions.insert(id, Session { user: user.clone(), token, tx: tx.clone(), hosting: None, name: None });
+            i.sessions.insert(id, Session::new(user.clone(), token, tx.clone()));
             i.by_user.entry(user.clone()).or_default().push(id);
             drop(i);
             Ok((user, token, rx, tx))
@@ -895,6 +1009,142 @@ mod tests {
         say(thor_id, &thor, to("thor"));
         assert!(matches!(last(&mut thor), Some(IdEvent::Notice { .. })));
         assert_eq!(last(&mut hosting), None);
+    }
+
+    fn ad(name: &str, fingerprint: &str) -> HostAd {
+        HostAd { name: name.into(), fingerprint: fingerprint.into(), lan: vec!["192.168.1.2:47800".parse().unwrap(), "[2a00::2]:47800".parse().unwrap()], public: Some("81.2.69.160:47800".parse().unwrap()), forwarded: None, accepts_friends: true }
+    }
+
+    /// Two friends, and the connection each has.
+    async fn friends(t: &Test) -> ((u64, In), (u64, In)) {
+        let mut both = Vec::new();
+        for name in ["odin", "thor"] {
+            let who = t.enter(IdRequest::Register { username: name.into(), password: OLD.into() }).await.unwrap();
+            both.push((t.hub.next_session.load(Ordering::Relaxed) - 1, who));
+        }
+        let mut i = t.hub.inner.lock().unwrap();
+        i.db.add_friend("odin", "thor").unwrap();
+        i.db.add_friend("thor", "odin").unwrap();
+        drop(i);
+        let thor = both.pop().unwrap();
+        (both.pop().unwrap(), thor)
+    }
+
+    fn heard(who: &mut In) -> Vec<IdEvent> {
+        std::iter::from_fn(|| who.2.try_recv().ok()).collect()
+    }
+
+    #[tokio::test]
+    async fn friends_hear_only_what_they_can_see() {
+        let t = Test::new();
+        let ((pc, odin), (_, mut thor)) = friends(&t).await;
+        let host = |ad: HostAd| assert!(t.hub.handle(pc, "odin", IdRequest::Hosting(Some(ad)), &odin.3));
+        host(ad("PC", "FP"));
+        assert_eq!(heard(&mut thor).len(), 1);
+        host(HostAd { public: Some("81.2.69.161:1".parse().unwrap()), ..ad("PC", "FP") });
+        assert_eq!(heard(&mut thor), []);
+        // Cutting this one short in bytes would split a letter.
+        host(ad(&"\u{e9}".repeat(100), "FP"));
+        assert!(matches!(&heard(&mut thor)[..], [IdEvent::Friends(l)] if l.friends[0].machines[0].name.chars().count() == MAX_MACHINE_NAME));
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_reconnected_is_found_by_name() {
+        let t = Test::new();
+        let ((old, mut odin), (viewer, mut thor)) = friends(&t).await;
+        assert!(t.hub.handle(old, "odin", IdRequest::Hosting(Some(ad("PC", "FP"))), &odin.3));
+        // The same device again, while its old connection hasn't been missed yet.
+        let mut again = t.login(OLD).await.unwrap();
+        let new = t.hub.next_session.load(Ordering::Relaxed) - 1;
+        t.hub.inner.lock().unwrap().sessions.get_mut(&new).unwrap().token = odin.1;
+        assert!(t.hub.handle(new, "odin", IdRequest::Hosting(Some(ad("PC", "FP"))), &again.3));
+        let seen = heard(&mut thor);
+        assert!(matches!(seen.last(), Some(IdEvent::Friends(l)) if l.friends[0].machines.iter().map(|m| m.id).collect::<Vec<_>>() == [new]), "{seen:?}");
+        heard(&mut again);
+        heard(&mut odin);
+
+        let from: Vec<SocketAddr> = ["9.9.9.9:5", "[2a00::9]:5", "192.168.7.7:5"].map(|a| a.parse().unwrap()).into();
+        let reach = |name: &str| IdRequest::Reach { username: "Odin".into(), machine: old, name: name.into(), from: from.clone() };
+        assert!(t.hub.handle(viewer, "thor", reach("PC"), &thor.3));
+        let told = heard(&mut again);
+        assert!(matches!(&told[..], [IdEvent::Incoming { addr, .. }, IdEvent::AlsoFrom { addrs }] if *addr == Some(from[0]) && *addrs == [from[1]]), "{told:?}");
+        assert_eq!(heard(&mut odin), []);
+        // What works from anywhere comes before what only works at home.
+        let route = heard(&mut thor);
+        assert!(matches!(&route[..], [IdEvent::Route { candidates, .. }] if *candidates == ["81.2.69.160:47800", "[2a00::2]:47800", "192.168.1.2:47800"].map(|a| a.parse().unwrap())), "{route:?}");
+        assert!(t.hub.handle(viewer, "thor", reach("Laptop"), &thor.3));
+        assert!(matches!(&heard(&mut thor)[..], [IdEvent::Notice { .. }]));
+    }
+
+    type Client = WebSocketStream<TcpStream>;
+
+    /// Over a real connection.
+    async fn connect(t: &Test, listener: &tokio::net::TcpListener, req: IdRequest) -> Client {
+        let addr = listener.local_addr().unwrap();
+        let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (hub, server) = (t.hub.clone(), server.unwrap().0);
+        tokio::spawn(async move { hub.serve(tokio_tungstenite::accept_async(server).await.unwrap(), IP).await });
+        let (mut ws, _) = tokio_tungstenite::client_async(format!("ws://{addr}/v1"), client.unwrap()).await.unwrap();
+        ws.send(Message::Binary(om_proto::encode_hello_version(&our_id_client_version()).into())).await.unwrap();
+        next_binary(&mut ws).await.unwrap();
+        say(&mut ws, req).await;
+        ws
+    }
+
+    async fn say(ws: &mut Client, req: IdRequest) {
+        ws.send(Message::Binary(om_proto::encode(&req).unwrap().into())).await.unwrap();
+    }
+
+    /// Reads until something is it.
+    async fn until(ws: &mut Client, it: impl Fn(&IdEvent) -> bool) -> IdEvent {
+        loop {
+            let ev = om_proto::decode(&next_binary(ws).await.unwrap()).unwrap();
+            if it(&ev) {
+                return ev;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pc_that_vanished_is_missed_when_someone_connects() {
+        let t = Test::new();
+        drop(friends(&t).await);
+        {
+            let mut i = t.hub.inner.lock().unwrap();
+            i.sessions.clear();
+            i.by_user.clear();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let login = |name: &str| IdRequest::Login { username: name.into(), password: OLD.into() };
+        let mut pc = connect(&t, &listener, login("odin")).await;
+        say(&mut pc, IdRequest::Hosting(Some(ad("PC", "FP")))).await;
+        until(&mut pc, |e| matches!(e, IdEvent::AccountInfo { .. })).await;
+        let mut thor = connect(&t, &listener, login("thor")).await;
+        let online = |e: &IdEvent| matches!(e, IdEvent::Friends(l) if l.friends[0].online && !l.friends[0].machines.is_empty());
+        let IdEvent::Friends(list) = until(&mut thor, online).await else { unreachable!() };
+        let machine = list.friends[0].machines[0].id;
+        let connect_to = || IdRequest::Connect { username: "odin".into(), machine, from: None };
+
+        // There, and says so (reading is what answers).
+        say(&mut thor, connect_to()).await;
+        until(&mut thor, |e| matches!(e, IdEvent::Route { .. })).await;
+        assert!(tokio::time::timeout(ANSWER_WITHIN + Duration::from_secs(1), async {
+            tokio::select! {
+                _ = async { loop { let _ = pc.next().await; } } => {}
+                e = until(&mut thor, |_| true) => panic!("{e:?}"),
+            }
+        })
+        .await
+        .is_err());
+
+        // Still connected, as far as anyone can tell, but nobody's home.
+        let since = Instant::now();
+        say(&mut thor, connect_to()).await;
+        until(&mut thor, |e| matches!(e, IdEvent::Route { .. })).await;
+        let IdEvent::Notice { message } = until(&mut thor, |e| matches!(e, IdEvent::Notice { .. })).await else { unreachable!() };
+        assert_eq!(message, "odin's PC just went offline.");
+        until(&mut thor, |e| matches!(e, IdEvent::Friends(l) if !l.friends[0].online)).await;
+        assert!(since.elapsed() < ANSWER_WITHIN + Duration::from_secs(2));
     }
 
     #[tokio::test]

@@ -21,7 +21,7 @@ use om_host::door::{Commands, Door, Seat, Visitor};
 use om_host::feed::{spawn_video_forwarder, Packet, RateLimits};
 use om_host::input::{input_loop, Allowed, Arrival, InputCmd};
 use om_host::trust::TrustStore;
-use om_friends::account::SavedAccount;
+use om_friends::account::Line;
 use om_friends::presence::{self, PresenceStatus, Tickets};
 use om_friends::upnp::{PortForward, UpnpStatus};
 use om_input::{ArbiterConfig, HostActivity, Rect, ScreenMap};
@@ -139,7 +139,7 @@ pub struct Host {
     pub upnp: Arc<Mutex<UpnpStatus>>,
     /// Whether friends see it.
     pub presence: Arc<Mutex<PresenceStatus>>,
-    login: watch::Receiver<Option<SavedAccount>>,
+    line: Line,
     tickets: Arc<Tickets>,
     config: watch::Sender<Config>,
     path: PathBuf,
@@ -167,7 +167,7 @@ pub struct Host {
 }
 
 impl Host {
-    pub fn new(dir: &Path, name: String, rt: tokio::runtime::Handle, login: watch::Receiver<Option<SavedAccount>>, changed: impl Fn() + Send + Sync + 'static) -> Result<Arc<Self>> {
+    pub fn new(dir: &Path, name: String, rt: tokio::runtime::Handle, line: Line, changed: impl Fn() + Send + Sync + 'static) -> Result<Arc<Self>> {
         let identity = Identity::load_or_generate(dir, Identity::HOST).context("this phone's key for sharing")?;
         let path = dir.join("sharing.toml");
         let config = Config::load(&path);
@@ -187,7 +187,7 @@ impl Host {
             fingerprint: identity.fingerprint(),
             upnp: Arc::new(Mutex::new(UpnpStatus::Off)),
             presence: Arc::default(),
-            login,
+            line,
             tickets: Arc::default(),
             rate: Arc::new(RateLimits::new(config.bitrate_kbps)),
             config: watch::channel(config).0,
@@ -429,7 +429,7 @@ impl Host {
             lan: Box::new(om_host::local_ip),
             tickets: self.tickets.clone(),
         };
-        let presence = presence::spawn(&self.rt, nat, port, device, self.login.clone(), self.upnp.clone(), self.presence.clone());
+        let presence = presence::spawn(&self.rt, nat, port, device, self.line.clone(), self.upnp.clone(), self.presence.clone());
         let lan = om_host::local_ip().filter(|_| self.config().upnp);
         let forward = lan.map(|ip| PortForward::start(&self.rt, SocketAddr::new(ip, port), self.upnp.clone()));
         *self.server.lock().unwrap() = Some(Server { endpoint, task, presence, forward });

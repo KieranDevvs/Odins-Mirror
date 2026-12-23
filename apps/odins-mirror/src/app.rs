@@ -22,7 +22,7 @@ use egui::RichText;
 use om_audio::FilterMode;
 use tokio::sync::watch;
 
-use om_friends::account::{Account, Cmd as AccountCmd, Phase};
+use om_friends::account::{Account, Cmd as AccountCmd, Phase, Stay};
 use crate::host::config::NetworkConfig;
 use crate::host::{HostConfig, HostService, Overrides, Sharing};
 use crate::launcher::{ClientConfig, SessionStatus, Target, ViewerSession};
@@ -90,8 +90,9 @@ pub fn run(opts: Options) -> Result<()> {
         Box::new(move |cc| {
             t::apply(&cc.egui_ctx);
             let repaint = cc.egui_ctx.clone();
-            let account = Account::start(&handle, client.account.clone(), crate::host::hostname, move || repaint.request_repaint());
+            let account = Account::start(&handle, client.account.clone(), Stay::Always, crate::host::hostname, move || repaint.request_repaint());
             let auto_update = !client.no_update_check;
+            let power = account.commands();
             let mut app = App {
                 controls: crate::controls::Controls::new(handle.clone(), cc.egui_ctx.clone()),
                 rt: handle,
@@ -129,7 +130,7 @@ pub fn run(opts: Options) -> Result<()> {
                 popup: Default::default(),
                 automation: crate::automation::Automation::start_if_enabled(&cc.egui_ctx, &crate::config_dir()),
                 updater: crate::update::Updater::start(&cc.egui_ctx, auto_update),
-                tray: crate::tray::Tray::start(&cc.egui_ctx),
+                tray: crate::tray::Tray::start(&cc.egui_ctx, power),
                 in_tray: false,
                 quitting: false,
             };
@@ -234,6 +235,9 @@ impl eframe::App for App {
             self.save_client();
         }
         self.poll_account();
+        if ctx.input(|i| i.viewport().focused == Some(true)) {
+            self.account.on_screen();
+        }
         self.poll_approvals(ctx);
         self.apply_settings_when_idle(ctx);
         self.poll_tray(ctx);
@@ -341,7 +345,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let existing = self.service.clone();
         let restarting = existing.as_ref().is_some_and(|s| s.is_sharing());
-        let login = self.account.saved.clone();
+        let line = self.account.line();
         let key = SharingKey::of(&self.config.borrow());
         let hwnd = self.hwnd.clone();
         let (rt, config, path, overrides, ctx) =
@@ -349,7 +353,7 @@ impl App {
         std::thread::Builder::new()
             .name("om-start-sharing".into())
             .spawn(move || {
-                let done = match existing.map(Ok).unwrap_or_else(|| HostService::new(rt, config, path, overrides, login)) {
+                let done = match existing.map(Ok).unwrap_or_else(|| HostService::new(rt, config, path, overrides, line)) {
                     Ok(s) => {
                         if s.is_sharing() {
                             s.stop();
@@ -1167,7 +1171,7 @@ impl App {
                     ui.end_row();
                 }
             });
-            t::checkbox(ui, &mut cfg.network.upnp, "Forward the port on my router automatically (UPnP)")
+            t::checkbox(ui, &mut cfg.network.upnp, "Forward the port on my router automatically (UPnP or NAT-PMP)")
                 .on_hover_text("Lets viewers outside your home network connect by address. Friends can connect without it.");
             if settings_waiting {
                 ui.label(RichText::new("The new port applies as soon as nobody is watching.").small().color(WARN));

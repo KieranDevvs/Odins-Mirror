@@ -8,6 +8,7 @@ import android.media.projection.MediaProjectionConfig;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Process;
 import android.view.InputDevice;
 import java.util.ArrayList;
 
@@ -36,7 +37,11 @@ public class Main extends NativeActivity {
     @Override
     protected void onDestroy() {
         Phone.closed(this);
-        super.onDestroy();
+        // The Rust side isn't told that its window is gone for good, and
+        // super.onDestroy would wait for it to end: forever, with the app stuck
+        // on its logo when it's opened again. It can't start twice in a process
+        // either, so this one ends here, and Android starts another when needed.
+        Process.killProcess(Process.myPid());
     }
 
     /** Ask for what sharing needs, ending with Android's own "share your screen?". */

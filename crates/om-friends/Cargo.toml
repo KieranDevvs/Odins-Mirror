@@ -14,6 +14,7 @@ tokio = { workspace = true, features = ["io-util"] }
 tracing.workspace = true
 igd-next = { version = "0.18", default-features = false, features = ["aio_tokio"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+getrandom = "0.3"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1.0.12"
@@ -22,7 +23,10 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_Networking_WinSock",
     "Win32_System_Com",
     "Win32_System_Variant",
 ] }

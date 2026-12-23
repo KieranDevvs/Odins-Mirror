@@ -43,6 +43,11 @@ type Waiters = Mutex<HashMap<[u8; 12], oneshot::Sender<SocketAddr>>>;
 pub struct NatSocket {
     inner: Arc<dyn AsyncUdpSocket>,
     waiters: Waiters,
+    /// It's an IPv6 socket, which may carry IPv4 as well.
+    v6: bool,
+    /// Show IPv4 peers as such, not as the IPv6 addresses such a socket makes of
+    /// them. Only for hosts: when connecting, QUIC expects the latter.
+    plain: bool,
 }
 
 impl fmt::Debug for NatSocket {
@@ -56,9 +61,10 @@ impl fmt::Debug for NatSocket {
 pub struct Nat(Arc<NatSocket>);
 
 impl NatSocket {
-    pub fn wrap(socket: std::net::UdpSocket) -> io::Result<Arc<Self>> {
+    pub fn wrap(socket: std::net::UdpSocket, host: bool) -> io::Result<Arc<Self>> {
+        let v6 = socket.local_addr()?.is_ipv6();
         let inner = quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, socket)?;
-        Ok(Arc::new(Self { inner, waiters: Mutex::new(HashMap::new()) }))
+        Ok(Arc::new(Self { inner, waiters: Mutex::new(HashMap::new()), v6, plain: v6 && host }))
     }
 
     pub fn handle(self: &Arc<Self>) -> Nat {
@@ -83,7 +89,14 @@ impl AsyncUdpSocket for NatSocket {
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        self.inner.try_send(transmit)
+        match transmit.destination.ip() {
+            // An IPv6 socket needs IPv4 destinations in mapped form.
+            IpAddr::V4(v4) if self.v6 => {
+                let destination = SocketAddr::new(IpAddr::V6(v4.to_ipv6_mapped()), transmit.destination.port());
+                self.inner.try_send(&Transmit { destination, ecn: transmit.ecn, contents: transmit.contents, segment_size: transmit.segment_size, src_ip: transmit.src_ip })
+            }
+            _ => self.inner.try_send(transmit),
+        }
     }
 
     fn poll_recv(&self, cx: &mut Context, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> Poll<io::Result<usize>> {
@@ -92,6 +105,9 @@ impl AsyncUdpSocket for NatSocket {
             // Drop non-QUIC datagrams, keeping the rest packed at the front.
             let mut kept = 0;
             for i in 0..n {
+                if self.plain {
+                    meta[i].addr = canonical(meta[i].addr);
+                }
                 let m = meta[i];
                 let foreign = m.len == m.stride && is_ours(&bufs[i][..m.len]);
                 if foreign {
@@ -132,11 +148,6 @@ impl AsyncUdpSocket for NatSocket {
 impl Nat {
     /// Send one raw datagram from the QUIC socket.
     async fn send_raw(&self, to: SocketAddr, data: &[u8]) -> Result<()> {
-        // A dual-stack (IPv6) socket needs IPv4 destinations in mapped form.
-        let to = match (self.0.local_addr()?.ip(), to.ip()) {
-            (IpAddr::V6(_), IpAddr::V4(v4)) => SocketAddr::new(IpAddr::V6(v4.to_ipv6_mapped()), to.port()),
-            _ => to,
-        };
         let t = Transmit { destination: to, ecn: None, contents: data, segment_size: None, src_ip: None };
         for _ in 0..20 {
             match self.0.try_send(&t) {
@@ -146,6 +157,18 @@ impl Nat {
             }
         }
         bail!("socket busy")
+    }
+
+    /// This device's IPv6 address, if it has one that's good anywhere and the
+    /// socket can use it.
+    pub fn ipv6(&self) -> Option<IpAddr> {
+        if !self.0.v6 {
+            return None;
+        }
+        let s = std::net::UdpSocket::bind("[::]:0").ok()?;
+        // Set aside for documentation. Nothing is sent: this only picks a route.
+        s.connect("[2001:db8::1]:9").ok()?;
+        s.local_addr().ok().map(|a| a.ip()).filter(|ip| om_proto::identity::is_public(*ip))
     }
 
     /// This socket's public address as seen from the internet, from the
@@ -163,7 +186,7 @@ impl Nat {
 
     async fn query(&self, server: &str) -> Result<SocketAddr> {
         let addrs: Vec<SocketAddr> = tokio::net::lookup_host(server).await.with_context(|| format!("look up {server}"))?.collect();
-        // Hosts and the friends who reach them use IPv4.
+        // Only IPv4 is translated on the way.
         let to = addrs.iter().find(|a| a.is_ipv4()).copied().context("no IPv4 address")?;
         for attempt in 0..3u32 {
             let mut txid = [0u8; 12];
@@ -184,11 +207,11 @@ impl Nat {
 
     /// Open our router toward `peer`: send a few small packets so its replies
     /// are let in. Theirs may be dropped by their own router until they send
-    /// to us, so keep at it for a couple of seconds.
+    /// to us, so keep at it for a few seconds.
     pub fn punch(&self, peer: SocketAddr) {
         let nat = self.clone();
         tokio::spawn(async move {
-            for delay in [0u64, 100, 250, 500, 1000, 1500] {
+            for delay in [0u64, 50, 100, 200, 400, 800, 1500, 2500] {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
                 // A zero-length-ish non-QUIC datagram: receivers drop it.
                 if let Err(e) = nat.send_raw(peer, &PUNCH).await {

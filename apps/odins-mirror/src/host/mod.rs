@@ -36,7 +36,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 pub use config::HostConfig;
 use config::VideoConfig;
-use om_friends::account::SavedAccount;
+use om_friends::account::Line;
 use om_friends::presence::{self, PresenceStatus, Tickets};
 use om_friends::upnp::{PortForward, UpnpStatus};
 use video::{Pipeline, Pipelines};
@@ -210,7 +210,7 @@ pub struct HostService {
     pub upnp_status: Arc<Mutex<UpnpStatus>>,
     upnp: Mutex<Option<PortForward>>,
     /// Identity server sign-in; while sharing, friends are told this PC is available.
-    login: watch::Receiver<Option<SavedAccount>>,
+    line: Line,
     pub presence_status: Arc<Mutex<PresenceStatus>>,
     presence: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -229,7 +229,7 @@ impl HostService {
         config: watch::Sender<HostConfig>,
         config_path: PathBuf,
         overrides: Overrides,
-        login: watch::Receiver<Option<SavedAccount>>,
+        line: Line,
     ) -> Result<Arc<Self>> {
         let identity = om_net::Identity::load_or_generate(&crate::config_dir(), om_net::Identity::HOST)?;
         let cfg = config.borrow().clone();
@@ -316,7 +316,7 @@ impl HostService {
             sharing: Mutex::new(Sharing::Stopped),
             upnp_status: Arc::new(Mutex::new(UpnpStatus::Off)),
             upnp: Mutex::new(None),
-            login,
+            line,
             presence_status: Arc::default(),
             presence: Mutex::new(None),
         }))
@@ -382,7 +382,7 @@ impl HostService {
                 lan: Box::new(local_ip),
                 tickets: self.state.tickets.clone(),
             },
-            self.login.clone(),
+            self.line.clone(),
             self.upnp_status.clone(),
             self.presence_status.clone(),
         );

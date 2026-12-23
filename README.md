@@ -50,7 +50,8 @@
 - **Per-app audio.** Choose which apps are streamed, so voice chat stays private and callers don't hear
   themselves.
 - **Friends without IP addresses** (optional). Sign in to an identity server, add friends, and open their computers
-  and phones, from a computer or a phone; devices find each other through UDP hole punching and video never passes through the server.
+  and phones, from a computer or a phone. The list is live: friends' computers appear and go within a moment of being
+  turned on or off. Devices find each other through UDP hole punching and video never passes through the server.
   A recovery code gets you back in if you forget your password, with no email address needed.
 - **Full control when you allow it.** System shortcuts, admin windows, UAC prompts, the lock screen and
   Ctrl+Alt+Del, each of which the host can turn off. Each viewer's keyboard, mouse and controller can be switched off on
@@ -131,7 +132,8 @@ their own capture, input and audio backends, but haven't been run on real machin
     <td align="center" valign="middle"><img src="docs/screenshots/phone-password.png" width="300" alt="A password shown in plain text while the eye at the end of its box is held"><br><sub><b>Any password box</b>: hold the eye to see what's in it</sub></td>
   </tr>
   <tr>
-    <td align="center" valign="middle" colspan="2"><img src="docs/screenshots/phone-update.png" width="300" alt="A card saying that a new version is ready to install, with Update, What's new and Later"><br><sub><b>Android app</b>: updating itself</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-update.png" width="300" alt="A card saying that a new version is ready to install, with Update, What's new and Later"><br><sub><b>Android app</b>: updating itself</sub></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/phone-offline.png" width="300" alt="The phone's list with a note on top that there's no internet connection"><br><sub><b>Android app</b>: without a connection, it says so and carries on by itself</sub></td>
   </tr>
   <tr>
     <td align="center" valign="middle" colspan="2"><img src="docs/screenshots/phone-on-pc.png" alt="A phone's screen in a viewer window on a PC, with the menu open"><br><sub><b>A phone on a PC</b>: the same viewer window</sub></td>
@@ -246,7 +248,7 @@ the window quit instead, untick Settings › This app › **Keep running in the 
   watching.
 - **Known computers.** The first connection to a host remembers its fingerprint. From then on, a different
   machine answering at that address is refused until you choose **Trust new identity**.
-- **Over the internet.** The app asks your router to forward its UDP port (UPnP) while it runs, and shows the
+- **Over the internet.** The app asks your router to forward its UDP port (UPnP, or PCP and NAT-PMP) while it runs, and shows the
   public address to share. If your router is behind your ISP's own NAT, it warns you; friends can still connect
   through the identity server.
 
@@ -468,6 +470,10 @@ your phone while you [share it](#sharing-a-phone). Type a username in the box on
 **Send a friend request** from **Add**; requests to you appear in the list. Hold a finger on a friend's name to
 remove them.
 
+**Without a connection** the app opens as usual and says so on top of the list: that the phone has no internet
+connection, or that the identity server can't be reached. It connects again by itself. To save the battery it only stays
+connected to the identity server while it's on screen or the phone is shared.
+
 **Text boxes.** Hold a finger on one for **Cut**, **Copy**, **Paste** and **Select all**; tapping an empty one a second
 time opens the same menu. Passwords can be pasted, but not copied. On the desktop it's a right-click.
 
@@ -593,7 +599,7 @@ only change a field's text, without arrow keys or shortcuts.
 
 **From another network**, your friends can ask to connect while the phone is shared and you're
 [signed in](#friends-and-the-identity-server); the phone says which friend is asking. On Wi-Fi the app also asks the
-router to forward its port (UPnP). Hold a finger on This phone's name for its addresses, **Copy invite** and
+router to forward its port (UPnP, or PCP and NAT-PMP). Hold a finger on This phone's name for its addresses, **Copy invite** and
 **Sharing details**, which says whether friends can see it and how it's reached.
 
 **Settings › Sharing** has the frame rate, picture quality, H.264 or H.265 video (H.265 looks better in the same data, but
@@ -660,19 +666,29 @@ list says so if it isn't.
 put it to sleep, turn it off or switch its displays [from its menu](#power-and-displays).
 
 **Friends.** Add people by
-username, and once they accept, each of you sees which of the other's computers and phones are shared and can connect
+username (up to 100), and once they accept, each of you sees which of the other's computers and phones are shared and can connect
 from the Computers tab, in the desktop app and the [Android app](#android-app) alike. Sign in on Settings › Account. You still approve every request; the prompt marks them as a verified friend.
+
+**The list keeps itself up to date.** Computers appear when they're shared, and go when they're turned off, closed or put to
+sleep. One that disappears without a word (its power or network cut) can stay listed for up to about a minute and a half; if
+you open it before then, the app says within about 5 seconds that it went offline, and it goes from everyone's list. If the app
+can't reach the server, it says that the list may be out of date, and it checks its connection when you come back to
+it, when the PC wakes and when someone connects.
 
 The server only introduces computers to each other:
 
 1. Apps reach it over a WebSocket (`wss://<host>/v1`), so it can sit behind Cloudflare and never expose its own
    address. They try its IPv6 and IPv4 addresses side by side, so a network where one of the two is broken doesn't matter.
+   Each app keeps one connection open, silent but for a tiny check every minute: a computer behind a home router can't be
+   told that someone's connecting without one. News only goes to friends, and only when something they can see changes.
 2. While signed in, each computer learns its public UDP address by asking a STUN server from its streaming
    socket (Cloudflare's, with Google's as a fallback).
-3. When a friend or another device of yours connects, the server gives each side the other's address and a one-time
-   ticket. Addresses only ever go to friends who connect, and your own devices.
-4. Both sides send packets at once, which opens both routers (UDP hole punching). This works through most home
-   routers; if both are strict (symmetric NAT), router forwarding on either side fixes it.
+3. When a friend or another device of yours connects, the server gives each side the other's addresses (public, IPv6
+   and on the local network) and a one-time ticket. Addresses only ever go to friends who connect, and your own devices.
+4. Both sides send packets to all of them at once, which opens both routers (UDP hole punching), and the first that
+   answers is used. This works through most home routers, and IPv6 needs no address translation at all. If both are
+   strict (symmetric NAT), router forwarding on either side fixes it: the app asks for it by itself with UPnP, PCP or
+   NAT-PMP, whichever the router has turned on. There's no relay, so a few pairs of strict networks can't connect.
 
 ### Forgotten passwords
 
@@ -695,8 +711,8 @@ Both the server and the app need a version with this: older apps still work with
 ### Running a server
 
 `apps/om-identity` (binary `odins-mirror-identity`) is built for a tiny VM: one thread, everything in memory, one
-database file, a 2.4 MB static Linux binary. Idle it uses about 1 MB of memory; with 2,000 signed-in users,
-about 27 MB and 0.5% of a CPU core. Passwords are hashed with Argon2id, only hashes of sign-in tokens are stored,
+database file, a 2.4 MB static Linux binary. Idle it uses about 1 MB of memory; with 2,000 connections, one for each
+running app, about 29 MB and 0.4% of a CPU core. Passwords are hashed with Argon2id, only hashes of sign-in tokens are stored,
 and sign-ins and new accounts are rate-limited per IP address.
 
 ```powershell
@@ -715,7 +731,9 @@ server and give them the code. It works while the server runs:
 sudo odins-mirror-identity reset <username>      # add --data <folder> if it isn't /var/lib/odins-mirror-identity
 ```
 
-To update, replace the binary and restart the service. The first version with recovery codes changes the database's
+To update, replace the binary and restart the service; the apps come back by themselves within a minute, not all at once. Older apps
+work with a newer server and the other way round, but saying at once that a computer went offline, finding one that
+reconnected, and trying several addresses need the server to be newer than 1.8.0. The first version with recovery codes changes the database's
 format, and keeps the old one beside it as `identity.v1.db` in case you want to go back.
 
 | Flag | Default | Meaning |
@@ -903,7 +921,7 @@ safe: GitHub doesn't give secrets back, and with it lost, everyone has to uninst
 | `apps/odins-mirror-android` | The Android app (egui on `NativeActivity`; also runs in a desktop window). `java/` has what only Java can do: capturing the screen and sound, and touching for viewers |
 | `apps/om-identity` | Identity server: accounts, friends, presence, introductions |
 | `crates/om-proto` | Wire messages (postcard), input events with HID key codes |
-| `crates/om-net` | QUIC transport, device keys and pairing codes, NAT helpers (STUN, hole punching) |
+| `crates/om-net` | QUIC transport, device keys and pairing codes, NAT helpers (STUN, hole punching over IPv4 and IPv6) |
 | `crates/om-friends` | Accounts, friends, and reaching their devices through the identity server; router forwarding |
 | `crates/om-remote` | A connecting device's side: pairing, commands, Wake-on-LAN, and receiving video, sound and the pointer |
 | `crates/om-host` | The sharing side, for PCs and phones: letting people in, trust, sending video, input priority, congestion control |
@@ -970,6 +988,12 @@ Recovery codes, reset codes and changing the password are new: tested on both ap
 including older apps with the new server, the new app with an older server, and an older database. The steps for letting
 viewers control a phone were tried on an Android 15 emulator with the app installed as a downloaded one, which Android
 restricts; other makers' settings may name things differently.
+
+The live friend list is new: a friend's computer appearing, crashing, freezing while someone opens it and reconnecting, and
+the server going down and coming back, were tested between test copies on one PC with a local identity server, also
+with version 1.8.0 of the app and of the server. Sleeping and waking a real PC, and a server behind Cloudflare, still need
+trying. IPv6 was tested over loopback, and PCP and NAT-PMP against a made-up router; real routers still need trying.
+Opening the Android app offline, and again right after it was closed, were tested on an Android 15 emulator.
 
 The single list of computers, the menus, the Yes/No box and remembering how each viewer was left are new. They were tested with scripted clicks in
 test copies, with friends through a local identity server, and on an Android 15 emulator.

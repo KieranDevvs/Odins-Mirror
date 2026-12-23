@@ -287,8 +287,8 @@ fn spawn_viewer(target: &Target, name: &str, prefs: ViewerPrefs) -> Result<Child
                 cmd.args(["--fingerprint", fp]);
             }
         }
-        Target::Friend { account, friend, machine, .. } => {
-            cmd.args(["--friend", friend, "--machine", &machine.to_string(), "--identity", &account.server])
+        Target::Friend { account, friend, machine, machine_name } => {
+            cmd.args(["--friend", friend, "--machine", &machine.to_string(), "--machine-name", machine_name, "--identity", &account.server])
                 .env("ODINS_MIRROR_TOKEN", &account.token);
         }
     }

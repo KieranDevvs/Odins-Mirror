@@ -1,8 +1,8 @@
-//! UPnP (IGD) port forwarding: while sharing, ask the router to forward the
+//! Port forwarding: while sharing, ask the router to forward the
 //! sharing port (UDP, since QUIC runs over UDP) to this device, so viewers outside
 //! the LAN can reach it without manual router setup.
 //!
-//! Two ways to talk to the router:
+//! Ways to talk to the router:
 //! - **Windows:** the built-in UPnP NAT client (`HNetCfg.NATUPnP`). Discovery
 //!   goes through Windows' SSDP Discovery service, which has its own firewall
 //!   exception and picks the right adapter. Our own discovery can fail on PCs
@@ -11,6 +11,7 @@
 //! - **Everywhere else, and as the Windows fallback:** igd-next, with the
 //!   discovery socket bound to the LAN address so the multicast leaves on the
 //!   adapter that actually reaches the router.
+//! - **Routers without UPnP:** PCP and NAT-PMP (see `natpmp`).
 //!
 //! The mapping is removed when sharing stops. Everything runs off the UI thread.
 
@@ -20,7 +21,10 @@ use std::time::Duration;
 
 use igd_next::aio::tokio::{search_gateway, Tokio};
 use igd_next::aio::Gateway;
+use om_proto::identity::is_public;
 use igd_next::{AddPortError, PortMappingProtocol, SearchOptions};
+
+use crate::natpmp;
 
 const LEASE_SECS: u32 = 3600;
 const RENEW_EVERY: Duration = Duration::from_secs(30 * 60);
@@ -39,6 +43,7 @@ enum Mapped {
     #[cfg(windows)]
     Windows { port: u16 },
     Igd { gateway: Gateway<Tokio>, port: u16 },
+    Pmp(natpmp::Forward),
 }
 
 type Mapping = Arc<tokio::sync::Mutex<Option<Mapped>>>;
@@ -81,10 +86,8 @@ impl PortForward {
                 Ok(g) => g,
                 Err(e) => {
                     tracing::info!("UPnP: no router found: {e}");
-                    set(UpnpStatus::Unavailable(
-                        "No UPnP router found (it may be turned off in the router's settings).".into(),
-                    ));
-                    return;
+                    let why = "Your router offers neither UPnP nor NAT-PMP (they may be turned off in its settings).";
+                    return without_upnp(local, &m, &status, why.into()).await;
                 }
             };
             loop {
@@ -104,8 +107,7 @@ impl PortForward {
                     }
                     Err(e) => {
                         tracing::warn!("UPnP: mapping failed: {e}");
-                        set(UpnpStatus::Unavailable(format!("The router refused to forward the port: {e}")));
-                        return;
+                        return without_upnp(local, &m, &status, format!("The router refused to forward the port: {e}")).await;
                     }
                 }
                 tokio::time::sleep(RENEW_EVERY).await;
@@ -133,9 +135,49 @@ impl PortForward {
                     Ok(()) => tracing::info!("UPnP: removed forward for port {port}"),
                     Err(e) => tracing::debug!("UPnP: remove port {port}: {e}"),
                 },
+                Some(Mapped::Pmp(f)) => match f.remove().await {
+                    Ok(()) => tracing::info!("NAT-PMP: removed forward for port {}", f.public.port()),
+                    Err(e) => tracing::debug!("NAT-PMP: remove port {}: {e}", f.public.port()),
+                },
                 None => {}
             }
         })
+    }
+}
+
+/// UPnP won't do (`why`): try the others, and keep what they give for as long
+/// as this runs.
+async fn without_upnp(local: SocketAddr, mapping: &Mapping, status: &Mutex<UpnpStatus>, why: String) {
+    let set = |s: UpnpStatus| *status.lock().unwrap() = s;
+    let mut have = None::<natpmp::Forward>;
+    loop {
+        let r = match &have {
+            Some(f) => f.renew(LEASE_SECS).await,
+            None => natpmp::map(local, LEASE_SECS).await,
+        };
+        let wait = match r {
+            Ok(f) => {
+                if have.map(|h| h.public) != Some(f.public) {
+                    tracing::info!("NAT-PMP: forwarding {} -> {local}", f.public);
+                }
+                *mapping.lock().await = Some(Mapped::Pmp(f));
+                set(forwarded(f.public.ip(), f.public.port()));
+                have = Some(f);
+                (f.lease / 2).clamp(Duration::from_secs(30), RENEW_EVERY)
+            }
+            // It may be restarting: it forgets then, so ask as if new.
+            Err(e) if have.is_some() => {
+                tracing::info!("NAT-PMP: renewing failed: {e}");
+                have = None;
+                Duration::from_secs(30)
+            }
+            Err(e) => {
+                tracing::info!("NAT-PMP: {e}");
+                set(UpnpStatus::Unavailable(why.clone()));
+                return;
+            }
+        };
+        tokio::time::sleep(wait).await;
     }
 }
 
@@ -214,34 +256,5 @@ mod windows_nat {
     pub fn unmap(port: u16) -> Result<(), String> {
         let coll = collection()?;
         unsafe { coll.Remove(port as i32, &BSTR::from("UDP")).map_err(|e| e.to_string()) }
-    }
-}
-
-/// False for private, shared (carrier-grade NAT, 100.64/10) and other
-/// non-routable addresses: the router itself is behind another NAT and the
-/// forward won't be reachable from the internet.
-pub fn is_public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            let cgnat = o[0] == 100 && (64..128).contains(&o[1]);
-            !(v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || cgnat)
-        }
-        IpAddr::V6(v6) => !(v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xfe00) == 0xfc00),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn public_address_detection() {
-        assert!(is_public("81.2.69.160".parse().unwrap()));
-        assert!(!is_public("192.168.1.1".parse().unwrap()));
-        assert!(!is_public("10.0.0.1".parse().unwrap()));
-        assert!(!is_public("100.72.1.1".parse().unwrap())); // carrier-grade NAT
-        assert!(is_public("100.128.0.1".parse().unwrap()));
-        assert!(!is_public("fd00::1".parse().unwrap()));
     }
 }

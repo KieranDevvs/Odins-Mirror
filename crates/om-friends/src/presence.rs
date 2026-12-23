@@ -1,5 +1,6 @@
-//! While sharing and signed in: tell the identity server this device is
-//! available to friends, and open the router for each friend it introduces.
+//! While sharing and signed in: have the account's connection tell the identity
+//! server that this device is available to friends, and open the router for each
+//! friend it introduces.
 //!
 //! The server sits behind an HTTPS proxy and never sees our UDP traffic, so
 //! this device finds its own public address: every 20 s it asks a STUN server
@@ -9,14 +10,15 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use om_net::Nat;
-use om_proto::identity::{HostAd, IdEvent, IdRequest};
+use om_proto::identity::HostAd;
 use tokio::sync::watch;
 
-use crate::account::{IdLink, SavedAccount};
+use crate::account::{Line, Phase};
 use crate::upnp::UpnpStatus;
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -44,7 +46,8 @@ pub struct Tickets {
 }
 
 impl Tickets {
-    fn add(&self, ticket: String, from: String) {
+    pub(crate) fn add(&self, ticket: String, from: String, me: &str) {
+        *self.me.lock().unwrap() = me.into();
         let mut t = self.waiting.lock().unwrap();
         t.retain(|_, (_, at)| at.elapsed() < TICKET_TTL);
         t.insert(ticket, (from, Instant::now()));
@@ -80,18 +83,30 @@ pub struct Device {
     pub tickets: Arc<Tickets>,
 }
 
+/// What the account's connection tells the server, and does for who it introduces.
+pub(crate) struct Shared {
+    pub ad: HostAd,
+    pub nat: Nat,
+    pub tickets: Arc<Tickets>,
+    /// Which `spawn` it's from: sharing may have been restarted since.
+    from: u64,
+}
+
 pub fn spawn(
     rt: &tokio::runtime::Handle,
     nat: Nat,
     port: u16,
     device: Device,
-    mut login: watch::Receiver<Option<SavedAccount>>,
+    line: Line,
     upnp: Arc<Mutex<UpnpStatus>>,
     status: Arc<Mutex<PresenceStatus>>,
 ) -> tokio::task::JoinHandle<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let shown = Shown { shared: line.shared.clone(), from: NEXT.fetch_add(1, Ordering::Relaxed) };
+    let (mut login, mut phase) = (line.login, line.phase);
     rt.spawn(async move {
         // Public address of the sharing socket, kept fresh in the background.
-        let (public_tx, public) = watch::channel(None::<SocketAddr>);
+        let (public_tx, mut public) = watch::channel(None::<SocketAddr>);
         let stun = {
             let nat = nat.clone();
             let mut signed_in = login.clone();
@@ -117,30 +132,46 @@ pub fn spawn(
         let _stop_stun = AbortOnDrop(stun);
 
         let set = |s: PresenceStatus| *status.lock().unwrap() = s;
-        let mut backoff = Duration::from_secs(1);
+        let mut waited = false;
         loop {
             let Some(acc) = login.borrow_and_update().clone() else {
+                shown.set(None);
                 set(PresenceStatus::Off);
                 if login.changed().await.is_err() {
                     return;
                 }
                 continue;
             };
-            set(PresenceStatus::Connecting);
-            let why = match session(&nat, port, &device, &acc, &mut login, &upnp, public.clone(), &status).await {
-                Ok(()) => {
-                    backoff = Duration::from_secs(1);
-                    continue; // sign-in changed: start over with the new one
-                }
-                Err(e) => format!("{e:#}"),
-            };
-            tracing::info!("identity server: {why}");
-            set(PresenceStatus::Failed(why));
-            tokio::select! {
-                _ = tokio::time::sleep(backoff) => {}
-                r = login.changed() => if r.is_err() { return },
+            if !waited {
+                set(PresenceStatus::Connecting);
+                // Give the first STUN answer a moment, so friends get a usable address at once.
+                let _ = tokio::time::timeout(Duration::from_secs(3), public.wait_for(Option::is_some)).await;
+                waited = true;
             }
-            backoff = (backoff * 2).min(Duration::from_secs(30));
+            let ad = advert(&device, &nat, port, &upnp, *public.borrow_and_update());
+            shown.set(Some((ad, &nat, &device.tickets)));
+            let now = match &*phase.borrow_and_update() {
+                Phase::Online => PresenceStatus::Online { username: acc.username.clone() },
+                Phase::Reconnecting(why) => PresenceStatus::Failed(why.clone()),
+                Phase::SignedOut | Phase::SigningIn => PresenceStatus::Connecting,
+            };
+            let news = std::mem::replace(&mut *status.lock().unwrap(), now.clone()) != now;
+            if news && matches!(now, PresenceStatus::Online { .. }) {
+                match *public.borrow() {
+                    Some(p) => tracing::info!("friends of {} can see this device (public address {p})", acc.username),
+                    None => tracing::info!("friends of {} can see this device (public address unknown: friends may only reach it via a forwarded port, IPv6 or the LAN)", acc.username),
+                }
+            }
+            // The name, the network and the router's part have nobody to say so.
+            let gone = tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(5)) => false,
+                r = public.changed() => r.is_err(),
+                r = login.changed() => r.is_err(),
+                r = phase.changed() => r.is_err(),
+            };
+            if gone {
+                return;
+            }
         }
     })
 }
@@ -152,66 +183,35 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Runs until the connection drops (`Err`) or the sign-in changes (`Ok`).
-#[allow(clippy::too_many_arguments)]
-async fn session(
-    nat: &Nat,
-    port: u16,
-    device: &Device,
-    acc: &SavedAccount,
-    login: &mut watch::Receiver<Option<SavedAccount>>,
-    upnp: &Arc<Mutex<UpnpStatus>>,
-    mut public: watch::Receiver<Option<SocketAddr>>,
-    status: &Arc<Mutex<PresenceStatus>>,
-) -> anyhow::Result<()> {
-    let mut link = IdLink::open(&acc.server).await?;
-    if let Err(reason) = link.sign_in(IdRequest::Resume { token: acc.token.clone() }).await? {
-        anyhow::bail!("{reason}");
-    }
-    *device.tickets.me.lock().unwrap() = acc.username.clone();
-    // Give the first STUN answer a moment, so friends get a usable address at once.
-    let _ = tokio::time::timeout(Duration::from_secs(3), public.wait_for(Option::is_some)).await;
-    let mut ad = advert(device, port, upnp, *public.borrow());
-    link.send(&IdRequest::Hosting(Some(ad.clone()))).await?;
-    match ad.public {
-        Some(p) => tracing::info!("friends of {} can see this device (public address {p})", acc.username),
-        None => tracing::info!("friends of {} can see this device (public address unknown: friends may only reach it via UPnP or the LAN)", acc.username),
-    }
-    *status.lock().unwrap() = PresenceStatus::Online { username: acc.username.clone() };
+/// What friends are told, for as long as this is around.
+struct Shown {
+    shared: Arc<watch::Sender<Option<Shared>>>,
+    from: u64,
+}
 
-    let mut tick = tokio::time::interval(Duration::from_secs(5));
-    loop {
-        tokio::select! {
-            ev = link.recv() => match ev {
-                Some(IdEvent::Incoming { ticket, from, addr }) => {
-                    tracing::info!("identity server: {from} is connecting{}", addr.map(|a| format!(" from {a}")).unwrap_or_default());
-                    device.tickets.add(ticket, from);
-                    if let Some(a) = addr {
-                        nat.punch(a);
-                    }
+impl Shown {
+    fn set(&self, now: Option<(HostAd, &Nat, &Arc<Tickets>)>) {
+        self.shared.send_if_modified(|s| {
+            let mine = s.as_ref().is_some_and(|s| s.from == self.from);
+            match now {
+                None if mine => *s = None,
+                Some((ad, nat, tickets)) if !mine || s.as_ref().is_some_and(|s| s.ad != ad) => {
+                    *s = Some(Shared { ad, nat: nat.clone(), tickets: tickets.clone(), from: self.from });
                 }
-                Some(_) => {}
-                None => anyhow::bail!("lost the connection"),
-            },
-            _ = tick.tick() => {
-                let now = advert(device, port, upnp, *public.borrow());
-                if now != ad {
-                    link.send(&IdRequest::Hosting(Some(now.clone()))).await?;
-                    ad = now;
-                }
+                _ => return false,
             }
-            r = login.changed() => {
-                if r.is_err() || login.borrow().as_ref() != Some(acc) {
-                    let _ = link.send(&IdRequest::Hosting(None)).await;
-                    link.close().await;
-                    return Ok(());
-                }
-            }
-        }
+            true
+        });
     }
 }
 
-fn advert(device: &Device, port: u16, upnp: &Mutex<UpnpStatus>, public: Option<SocketAddr>) -> HostAd {
+impl Drop for Shown {
+    fn drop(&mut self) {
+        self.set(None);
+    }
+}
+
+fn advert(device: &Device, nat: &Nat, port: u16, upnp: &Mutex<UpnpStatus>, public: Option<SocketAddr>) -> HostAd {
     let forwarded = match &*upnp.lock().unwrap() {
         UpnpStatus::Forwarded { public, carrier_nat: false } => Some(*public),
         _ => None,
@@ -219,7 +219,8 @@ fn advert(device: &Device, port: u16, upnp: &Mutex<UpnpStatus>, public: Option<S
     HostAd {
         name: (device.name)(),
         fingerprint: device.fingerprint.clone(),
-        lan: (device.lan)().map(|ip| SocketAddr::new(ip, port)).into_iter().collect(),
+        // IPv6 has no translation: its address here is its address everywhere.
+        lan: (device.lan)().into_iter().chain(nat.ipv6()).map(|ip| SocketAddr::new(ip, port)).collect(),
         public,
         forwarded,
         // Every connection is approved by hand there; friends can always ask.
@@ -234,13 +235,14 @@ mod tests {
     #[tokio::test]
     async fn a_ticket_works_once_and_can_come_late() {
         let t = Arc::new(Tickets::default());
-        t.add("a".into(), "thor".into());
+        t.add("a".into(), "thor".into(), "odin");
+        assert!(t.is_me("odin") && !t.is_me("thor"));
         assert_eq!(t.take("a").await.as_deref(), Some("thor"));
         assert_eq!(t.remove("a"), None);
         let late = t.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
-            late.add("b".into(), "loki".into());
+            late.add("b".into(), "loki".into(), "odin");
         });
         assert_eq!(t.take("b").await.as_deref(), Some("loki"));
     }

@@ -13,23 +13,24 @@
 //! 1. A sharing host advertises its machine with [`IdRequest::Hosting`],
 //!    including that public address, and keeps it fresh.
 //! 2. A viewer finds its public address the same way and sends
-//!    [`IdRequest::Connect`] with it.
+//!    [`IdRequest::Reach`] with it and its other ones (IPv6, its own network).
 //! 3. The server sends the host [`IdEvent::Incoming`] (the viewer's public
-//!    address and a one-time ticket) and the viewer [`IdEvent::Route`] (the
-//!    host's candidate addresses, certificate fingerprint and the ticket).
-//!    Addresses only ever go to friends, and only when they connect.
+//!    address and a one-time ticket), [`IdEvent::AlsoFrom`] (the others) and the
+//!    viewer [`IdEvent::Route`] (the host's candidate addresses, certificate
+//!    fingerprint and the ticket). Addresses only ever go to friends, and only
+//!    when they connect. A host that turns out to be gone is a `Notice`.
 //! 4. Both sides send packets to each other at once, which opens both routers
 //!    (UDP hole punching). The viewer presents the ticket instead of a password.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
 /// Bump whenever identity messages change shape. 3 added recovering accounts
 /// and changing passwords, 4 an account's own devices, at the end of both
 /// lists: older apps skip what they don't know, so they still work with a newer
-/// server.
-pub const ID_PROTOCOL_VERSION: u32 = 4;
+/// server. 5 added connecting by name and from several addresses.
+pub const ID_PROTOCOL_VERSION: u32 = 5;
 pub const MIN_ID_PROTOCOL_VERSION: u32 = 2;
 /// WebSocket path on the server.
 pub const ID_PATH: &str = "/v1";
@@ -75,6 +76,10 @@ pub enum IdRequest {
     /// What this device is called, for the account's other devices. Whoever
     /// says so is told about those (`MyDevices`), now and when they change.
     Here { name: String },
+    /// `Connect`, for a machine that may have reconnected since it was listed:
+    /// if there's no `machine` any more, the one with this name is meant.
+    /// `from`: every address this viewer may send from, its public one first.
+    Reach { username: String, machine: u64, name: String, from: Vec<SocketAddr> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +123,8 @@ pub enum IdEvent {
     AccountRefused { reason: String },
     /// The account's other devices that are online.
     MyDevices(Vec<MyDevice>),
+    /// After `Incoming`: other addresses the friend may connect from.
+    AlsoFrom { addrs: Vec<SocketAddr> },
 }
 
 /// Another device signed in to the same account.
@@ -158,6 +165,20 @@ pub struct Machine {
     pub id: u64,
     pub name: String,
     pub accepts_friends: bool,
+}
+
+/// Reachable from anywhere, as far as the address itself says: not one that
+/// only means something on its own network (or behind a provider's shared NAT).
+pub fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let shared = o[0] == 100 && (64..128).contains(&o[1]);
+            !(v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || shared)
+        }
+        // Everything handed out so far is in 2000::/3.
+        IpAddr::V6(v6) => v6.segments()[0] & 0xe000 == 0x2000,
+    }
 }
 
 /// Usernames are case-insensitive: compare and store `normalise_username`.
@@ -239,6 +260,16 @@ mod tests {
     }
 
     #[test]
+    fn public_addresses() {
+        for yes in ["81.2.69.160", "100.128.0.1", "2a00:1450::1"] {
+            assert!(is_public(yes.parse().unwrap()), "{yes}");
+        }
+        for no in ["192.168.1.1", "10.0.0.1", "100.72.1.1", "127.0.0.1", "fd00::1", "fe80::1", "::1"] {
+            assert!(!is_public(no.parse().unwrap()), "{no}");
+        }
+    }
+
+    #[test]
     fn codes() {
         let code = "ABCDEFGH23456789JKLM";
         assert_eq!(show_code(code), "ABCD-EFGH-2345-6789-JKLM");
@@ -253,6 +284,8 @@ mod tests {
         assert_eq!(crate::encode(&IdEvent::SignedOut).unwrap(), [6]);
         assert_eq!(crate::encode(&IdRequest::Here { name: String::new() }).unwrap(), [12, 0]);
         assert_eq!(crate::encode(&IdEvent::MyDevices(vec![])).unwrap(), [11, 0]);
+        assert_eq!(crate::encode(&IdRequest::Reach { username: String::new(), machine: 0, name: String::new(), from: vec![] }).unwrap(), [13, 0, 0, 0, 0]);
+        assert_eq!(crate::encode(&IdEvent::AlsoFrom { addrs: vec![] }).unwrap(), [12, 0]);
         assert!(check_id_client_version(&crate::PeerVersion { protocol: 2, app_version: String::new() }).is_ok());
     }
 

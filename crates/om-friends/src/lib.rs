@@ -6,6 +6,7 @@
 //! between their devices.
 
 pub mod account;
+mod natpmp;
 pub mod presence;
 pub mod route;
 pub mod upnp;

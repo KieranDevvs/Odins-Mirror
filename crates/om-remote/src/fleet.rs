@@ -379,7 +379,7 @@ mod tests {
 
     #[test]
     fn the_server_is_only_asked_when_it_takes_that() {
-        let through = Some(route::To { server: String::new(), token: String::new(), friend: "alex".into(), machine: Some(7) });
+        let through = Some(route::To { server: String::new(), token: String::new(), friend: "alex".into(), machine: Some(7), name: "PC".into() });
         let friends = Target { through: through.clone(), ..Default::default() };
         let both = Target { address: Some("a:1".into()), fingerprint: Some("F".into()), through };
         let direct = Target { through: None, ..both.clone() };

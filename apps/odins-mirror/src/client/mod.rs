@@ -343,7 +343,7 @@ fn route_to(args: &ConnectArgs, friend: &str) -> Result<om_friends::route::To> {
             (a.server, a.token)
         }
     };
-    Ok(om_friends::route::To { server, token, friend: friend.into(), machine: args.machine })
+    Ok(om_friends::route::To { server, token, friend: friend.into(), machine: args.machine, name: args.machine_name.clone() })
 }
 
 /// The way there, for telling the computer itself things.

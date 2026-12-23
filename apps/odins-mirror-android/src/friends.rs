@@ -130,7 +130,7 @@ impl App {
             ui.add_space(4.0);
         }
         if list.friends.is_empty() {
-            card(ui, "Friends", |ui| note(ui, "No friends yet. Add someone by their username, above.", MUTED));
+            card(ui, "Friends", |ui| note(ui, self.model.account.state().no_friends(), MUTED));
             ui.add_space(4.0);
         }
     }

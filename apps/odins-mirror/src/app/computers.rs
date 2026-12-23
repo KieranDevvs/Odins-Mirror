@@ -72,7 +72,8 @@ impl App {
         let mut acts = Vec::new();
 
         self.add_box(ui, signed_in, &mut acts);
-        for (text, color) in [(self.connect_error.as_deref(), BAD), (st.notice.as_deref(), WARN)] {
+        let old = (signed_in && st.out_of_date()).then_some(om_friends::account::OUT_OF_DATE);
+        for (text, color) in [(self.connect_error.as_deref(), BAD), (st.notice.as_deref(), WARN), (old, WARN)] {
             if let Some(text) = text {
                 ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
             }
@@ -90,7 +91,7 @@ impl App {
         self.this_pc(ui, cfg, &mut acts);
         ui.add_space(8.0);
         self.my_computers(ui, &st, &mut acts);
-        self.friends(ui, &list, signed_in, &mut acts);
+        self.friends(ui, &list, signed_in.then(|| st.no_friends()), &mut acts);
 
         ui.vertical_centered(|ui| ui.label(RichText::new("Right-click anything here for more. Double-click a computer to open it.").color(MUTED)));
         for a in acts {
@@ -327,7 +328,7 @@ impl App {
         self.sessions.iter().rev().find(|s| match (whom, &s.target) {
             (Whom::Session(id), _) => s.id == *id,
             (Whom::Direct(a), Target::Direct { address, .. }) => a.eq_ignore_ascii_case(address),
-            (Whom::Friend(f, m), Target::Friend { friend, machine, .. }) => f == friend && m.id == *machine,
+            (Whom::Friend(f, m), Target::Friend { friend, machine, machine_name, .. }) => f == friend && same_machine(m, *machine, machine_name),
             _ => false,
         })
     }
@@ -347,7 +348,7 @@ impl App {
             to.fingerprint = self.client.find(address).and_then(|r| r.fingerprint.clone());
         }
         if let (Some(Whom::Friend(friend, m)), Some(me)) = (through.or(Some(whom)), &self.client.account) {
-            to.through = Some(me.to(friend, m.id));
+            to.through = Some(me.to(friend, m));
             if to.fingerprint.is_none() && self.is_me(friend) {
                 to.fingerprint = self.account.state().mine.iter().filter_map(|d| d.shared.as_ref()).find(|s| s.machine == m.id).map(|s| s.fingerprint.clone());
             }
@@ -382,8 +383,8 @@ impl App {
             .iter()
             .filter(|s| match &s.target {
                 Target::Direct { address, .. } => self.client.find(address).is_none(),
-                Target::Friend { friend, machine, .. } => {
-                    !list.friends.iter().any(|f| f.online && f.username == *friend && f.machines.iter().any(|m| m.id == *machine))
+                Target::Friend { friend, machine, machine_name, .. } => {
+                    !list.friends.iter().any(|f| f.online && f.username == *friend && f.machines.iter().any(|m| same_machine(m, *machine, machine_name)))
                 }
             })
             .map(|s| (s.id, s.address.clone()))
@@ -493,7 +494,7 @@ impl App {
                     }
                     if let Some(Whom::Friend(friend, machine)) = &through {
                         if self.client.account.is_some() && m.item(&*format!("Connect through {}", if self.is_me(friend) { "your account" } else { friend })) {
-                            acts.push(Act::Open(Whom::Friend(friend.clone(), Machine { name: title.to_string(), ..machine.clone() })));
+                            acts.push(Act::Open(Whom::Friend(friend.clone(), machine.clone())));
                         }
                     }
                     if let Some((id, _)) = &sess {
@@ -539,8 +540,8 @@ impl App {
 
     // ------------------------------------------------------------ friends
 
-    fn friends(&mut self, ui: &mut egui::Ui, list: &FriendList, signed_in: bool, acts: &mut Vec<Act>) {
-        if !signed_in {
+    fn friends(&mut self, ui: &mut egui::Ui, list: &FriendList, signed_in: Option<&str>, acts: &mut Vec<Act>) {
+        let Some(none) = signed_in else {
             card(ui, "Friends", |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Sign in to see your friends' computers here.").color(MUTED));
@@ -551,7 +552,7 @@ impl App {
             });
             ui.add_space(8.0);
             return;
-        }
+        };
         let mut online: Vec<_> = list.friends.iter().filter(|f| f.online).collect();
         online.sort_by_key(|f| (f.machines.is_empty(), f.username.clone()));
         for f in online {
@@ -590,7 +591,7 @@ impl App {
         }
         if list.friends.is_empty() {
             card(ui, "Friends", |ui| {
-                ui.label(RichText::new("No friends yet. Add someone by their username, above.").color(MUTED));
+                ui.label(RichText::new(none).color(MUTED));
             });
             ui.add_space(8.0);
         }
@@ -695,6 +696,12 @@ fn revoke(d: &crate::host::trust::TrustedDevice) -> Act {
         "It has to ask again to connect or to control this PC. This works at once, even while it's connected.",
     );
     Act::Ask(q, Sure::Revoke(d.fingerprint.clone()))
+}
+
+/// Whether `m` is the machine with this number or, as that changes when it
+/// reconnects, this name.
+fn same_machine(m: &Machine, id: u64, name: &str) -> bool {
+    m.id == id || m.name == name
 }
 
 /// Can't be a username (letters, digits, dots, dashes, underscores).

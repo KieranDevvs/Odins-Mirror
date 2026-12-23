@@ -19,7 +19,9 @@ const RESET_TTL_SECS: u64 = 3600;
 const TOKEN_TTL_SECS: u64 = 180 * 24 * 3600;
 /// Devices signed in per account.
 const MAX_TOKENS: usize = 20;
-pub const MAX_FRIENDS: usize = 500;
+/// Everyone's told when a friend comes and goes, so this bounds what one
+/// person's PC can set off.
+pub const MAX_FRIENDS: usize = 100;
 pub const MAX_PENDING: usize = 100;
 
 pub type TokenHash = [u8; 32];
@@ -147,12 +149,17 @@ impl Db {
     }
 
     /// The user a token belongs to (refreshing its expiry).
-    pub fn resume(&mut self, token: &str) -> Option<String> {
+    /// Whose it is, and whether that's worth saving: devices reconnect often, and
+    /// when they last did only matters roughly.
+    pub fn resume(&mut self, token: &str) -> Option<(String, bool)> {
         let hash = hash_token(token);
         let name = self.tokens.get(&hash)?.clone();
         let t = self.users.get_mut(&name)?.tokens.iter_mut().find(|t| t.hash == hash)?;
-        t.last_used = now();
-        Some(name)
+        let stale = now().saturating_sub(t.last_used) >= 24 * 60 * 60;
+        if stale {
+            t.last_used = now();
+        }
+        Some((name, stale))
     }
 
     pub fn revoke(&mut self, name: &str, hash: &TokenHash) {
@@ -199,6 +206,9 @@ impl Db {
             return Err("You've reached the friend limit.".into());
         }
         if me.incoming.contains(to) {
+            if self.users[to].friends.len() >= MAX_FRIENDS {
+                return Err(format!("{to} has reached the friend limit."));
+            }
             let (a, b) = (from.to_string(), to.to_string());
             let u = self.users.get_mut(&a).unwrap();
             u.incoming.remove(&b);
@@ -333,16 +343,26 @@ mod tests {
     }
 
     #[test]
+    fn nobody_gets_past_the_friend_limit() {
+        let mut d = db();
+        d.add_friend("thor", "odin").unwrap();
+        d.users.get_mut("thor").unwrap().friends = (0..MAX_FRIENDS).map(|n| format!("friend{n}")).collect();
+        assert!(d.add_friend("odin", "thor").is_err()); // accepting counts for both
+        assert!(d.add_friend("thor", "loki").is_err());
+        assert!(!d.are_friends("odin", "thor"));
+    }
+
+    #[test]
     fn tokens_survive_reload_and_revoke() {
         let mut d = db();
         let t = d.issue_token("odin");
-        assert_eq!(d.resume(&t).as_deref(), Some("odin"));
+        assert_eq!(d.resume(&t).map(|r| r.0).as_deref(), Some("odin"));
         let dir = std::env::temp_dir().join(format!("om-id-test-{}", random_hex(4)));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("db.bin");
         write_atomic(&path, &d.encode().unwrap()).unwrap();
         let mut d2 = Db::load(&path).unwrap();
-        assert_eq!(d2.resume(&t).as_deref(), Some("odin"));
+        assert_eq!(d2.resume(&t).map(|r| r.0).as_deref(), Some("odin"));
         d2.revoke("odin", &hash_token(&t));
         assert_eq!(d2.resume(&t), None);
         assert_eq!(d2.resume("not-a-token"), None);
@@ -377,7 +397,7 @@ mod tests {
         let u = &d.users["odin"];
         assert_eq!((u.hash.as_str(), u.created, u.recovery), ("argon", 5, None));
         assert!(u.friends.contains("thor") && u.incoming.contains("loki"));
-        assert_eq!(d.resume("t").as_deref(), Some("odin"));
+        assert_eq!(d.resume("t").map(|r| r.0).as_deref(), Some("odin"));
         // Saved in the new format, with the old one kept as it was.
         d.users.get_mut("odin").unwrap().recovery = Some(token);
         write_atomic(&path, &d.encode().unwrap()).unwrap();

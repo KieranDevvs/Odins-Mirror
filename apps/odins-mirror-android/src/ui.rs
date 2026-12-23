@@ -87,6 +87,8 @@ pub struct App {
     page: Page,
     pub(crate) account_form: t::account::Form,
     pub(crate) show_offline: bool,
+    /// Whether the phone has a network, as of the last frame.
+    connected: bool,
 }
 
 pub fn style(ctx: &egui::Context) {
@@ -180,7 +182,7 @@ fn state_of(l: &Live) -> (&'static str, Color32) {
 
 impl App {
     pub fn new(model: Model, system: System, icon: Option<egui::TextureHandle>) -> Self {
-        Self { model, system, watch: None, icon, tab: Tab::Computers, address: String::new(), force: false, asking: None, share: Share::default(), page: Page::Sharing, account_form: Default::default(), show_offline: false }
+        Self { model, system, watch: None, icon, tab: Tab::Computers, address: String::new(), force: false, asking: None, share: Share::default(), page: Page::Sharing, account_form: Default::default(), show_offline: false, connected: true }
     }
 
     fn list(&mut self, ui: &mut Ui) {
@@ -191,6 +193,11 @@ impl App {
         self.add_box(ui, signed_in, &mut acts);
         if let Some(n) = &st.notice {
             note(ui, n, WARN);
+        }
+        if !self.connected {
+            note(ui, "No internet connection. Computers and friends show here again once the phone is back online.", WARN);
+        } else if signed_in && st.out_of_date() {
+            note(ui, om_friends::account::OUT_OF_DATE, WARN);
         }
         ui.add_space(6.0);
         if signed_in && self.account_form.reminder(ui, &st) {
@@ -614,6 +621,8 @@ impl eframe::App for App {
         t::set_safe_area(&ctx, egui::Rect::from_min_max(whole.min + egui::vec2(covered[0], covered[1]), whole.max - egui::vec2(covered[2], covered[3])));
         // Whoever asks to be let in comes before everything else.
         self.model.host.on_screen();
+        self.model.account.on_screen();
+        ctx.request_repaint_after(om_friends::account::FRAME_EVERY);
         let asked = self.share.requests(&ctx, &self.model.host);
         if asked && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack)) {
             self.share.back();
@@ -644,6 +653,13 @@ impl eframe::App for App {
             return;
         }
         self.model.keep_checking();
+        let connected = om_host::connected();
+        if connected && !self.connected {
+            // Back online: don't wait for the next try.
+            self.model.account.send(om_friends::account::Cmd::Look);
+            self.model.fleet.refresh();
+        }
+        self.connected = connected;
         // Android's back button or gesture: out of whatever is on top.
         let back = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack));
         if back && self.asking.take().is_none() && !menu::back(&ctx) {

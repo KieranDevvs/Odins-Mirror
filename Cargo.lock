@@ -3712,6 +3712,7 @@ version = "1.8.0"
 dependencies = [
  "anyhow",
  "futures-util",
+ "getrandom 0.3.4",
  "igd-next",
  "om-net",
  "om-proto",

@@ -45,7 +45,7 @@ struct Args {
     /// Don't let new accounts be created.
     #[arg(long, env = "OM_ID_NO_REGISTER")]
     no_register: bool,
-    /// Most connections at once (each signed-in app holds one, plus one per shared PC).
+    /// Most connections at once (each running app holds one; older versions, one more per shared PC).
     #[arg(long, env = "OM_ID_MAX_CONNECTIONS", default_value_t = 5000)]
     max_connections: usize,
     /// Most connections from one IP address (a household's PCs share one).

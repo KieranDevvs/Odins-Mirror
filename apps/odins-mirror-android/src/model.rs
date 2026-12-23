@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use om_friends::account::{Account, SavedAccount};
-use om_friends::{route, Via};
+use om_friends::account::{Account, SavedAccount, Stay};
+use om_friends::Via;
 use om_net::Identity;
 use om_proto::identity::Machine;
 use om_proto::{HostKind, HostStatus};
@@ -169,9 +169,9 @@ impl Model {
         let (signed_in, device_name) = (shared.signed_in.clone(), shared.device_name.clone());
         let shared = Arc::new(Mutex::new(shared));
         let named = shared.clone();
-        let account = Account::start(rt.handle(), signed_in, move || named.lock().unwrap().device_name.clone(), move || repaint.request_repaint());
+        let account = Account::start(rt.handle(), signed_in, Stay::WhileUsed, move || named.lock().unwrap().device_name.clone(), move || repaint.request_repaint());
         let repaint = ctx.clone();
-        let host = Host::new(&dir, device_name, rt.handle().clone(), account.saved.clone(), move || repaint.request_repaint())?;
+        let host = Host::new(&dir, device_name, rt.handle().clone(), account.line(), move || repaint.request_repaint())?;
         let repaint = ctx.clone();
         let updates = Updates::start(rt.handle(), check, move || repaint.request_repaint());
         // Keep the sign-in when it changes (signed in, out, or expired).
@@ -256,8 +256,8 @@ impl Model {
         let me = self.get().signed_in.clone();
         let through = me.and_then(|me| {
             let st = self.account.state();
-            let own = st.mine_with(&c.fingerprint).map(|m| me.to(&me.username, m.id));
-            own.or_else(|| c.via.as_ref().and_then(|v| Some(me.to(&v.friend, v.find(&st.friends)?.id))))
+            let own = st.mine_with(&c.fingerprint).map(|m| me.to(&me.username, &m));
+            own.or_else(|| c.via.as_ref().and_then(|v| Some(me.to(&v.friend, &v.find(&st.friends)?))))
         });
         Target { address: Some(c.address.clone()), fingerprint: Some(c.fingerprint.clone()), through }
     }
@@ -267,7 +267,7 @@ impl Model {
         let me = self.get().signed_in.clone().unwrap_or_default();
         let own = me.username == friend;
         let fingerprint = self.account.state().mine.iter().filter_map(|d| d.shared.as_ref()).find(|s| own && s.machine == machine.id).map(|s| s.fingerprint.clone());
-        Target { address: None, fingerprint, through: Some(me.to(friend, machine.id)) }
+        Target { address: None, fingerprint, through: Some(me.to(friend, machine)) }
     }
 
     /// Keep checking every computer, and what's learnt from them.
@@ -350,8 +350,7 @@ impl Model {
             At::Friend { friend, machine } => {
                 // Its number may have changed since.
                 let now = Via { friend: friend.clone(), name: machine.name.clone() }.find(&self.account.state().everyone(&account.username));
-                let machine = Some(now.map_or(machine.id, |m| m.id));
-                To::Friend(route::To { server: account.server, token: account.token, friend: friend.clone(), machine })
+                To::Friend(account.to(friend, now.as_ref().unwrap_or(machine)))
             }
         };
         // What there is to learn once it lets us in: who it is.

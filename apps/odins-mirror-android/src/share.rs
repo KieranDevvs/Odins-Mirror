@@ -428,7 +428,7 @@ impl Share {
                 _ => ("A number from 1024 to 65535.", WARN),
             };
             note(ui, says, color);
-            t::checkbox(ui, &mut c.upnp, "Have the router let others in (UPnP)");
+            t::checkbox(ui, &mut c.upnp, "Have the router let others in (UPnP or NAT-PMP)");
             note(ui, "For connecting to this phone's address from the internet, while it's shared on Wi-Fi. Friends can usually do without.", MUTED);
         });
         if c != before {

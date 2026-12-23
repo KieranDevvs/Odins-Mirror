@@ -120,6 +120,10 @@ fn provider() -> Arc<CryptoProvider> {
 }
 
 fn transport() -> Arc<TransportConfig> {
+    Arc::new(transport_config())
+}
+
+fn transport_config() -> TransportConfig {
     let mut t = TransportConfig::default();
     t.max_concurrent_uni_streams(VarInt::from_u32(1024))
         .stream_receive_window(VarInt::from_u32(MAX_FRAME_BYTES as u32))
@@ -134,7 +138,7 @@ fn transport() -> Arc<TransportConfig> {
         // until real loss, and the host's own rate control keeps the queue short.
         // Losses without a rising round trip (random loss) don't count (see `cc`).
         .congestion_controller_factory(Arc::new(cc::LossTolerantConfig::default()));
-    Arc::new(t)
+    t
 }
 
 pub fn server_endpoint(addr: SocketAddr, id: &Identity) -> Result<(Endpoint, nat::Nat)> {
@@ -151,14 +155,20 @@ pub fn server_endpoint(addr: SocketAddr, id: &Identity) -> Result<(Endpoint, nat
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     cfg.transport_config(transport());
-    let socket = std::net::UdpSocket::bind(addr)?;
+    // "Any address" means IPv6 too, where there is such a thing: often the one way
+    // in that no router translates.
+    let socket = match addr.ip().is_unspecified().then(|| dual_stack_socket(addr.port())) {
+        Some(Ok(s)) => s,
+        Some(Err(e)) if e.kind() == std::io::ErrorKind::AddrInUse => return Err(e.into()),
+        _ => std::net::UdpSocket::bind(addr)?,
+    };
     endpoint_on(socket, Some(cfg))
 }
 
 /// Build an endpoint on `socket` through [`nat::NatSocket`], so the same
 /// socket can also do STUN and hole punching. Must run inside a tokio runtime.
 fn endpoint_on(socket: std::net::UdpSocket, server: Option<quinn::ServerConfig>) -> Result<(Endpoint, nat::Nat)> {
-    let s = nat::NatSocket::wrap(socket)?;
+    let s = nat::NatSocket::wrap(socket, server.is_some())?;
     let mut cfg = quinn::EndpointConfig::default();
     // QUIC may otherwise clear its "fixed bit" on random packets (RFC 9287
     // greasing); STUN and punch packets are told apart from QUIC by that bit.
@@ -172,17 +182,17 @@ fn endpoint_on(socket: std::net::UdpSocket, server: Option<quinn::ServerConfig>)
 pub fn client_endpoint(pin: Option<&str>, id: &Identity) -> Result<(Endpoint, nat::Nat)> {
     let cfg = client_config(pin, id)?;
     // Dual-stack where possible, so both IPv4 and IPv6 hosts are reachable.
-    let socket = dual_stack_socket().or_else(|_| std::net::UdpSocket::bind("0.0.0.0:0"))?;
+    let socket = dual_stack_socket(0).or_else(|_| std::net::UdpSocket::bind("0.0.0.0:0"))?;
     let (mut ep, nat) = endpoint_on(socket, None)?;
     ep.set_default_client_config(cfg);
     Ok((ep, nat))
 }
 
-fn dual_stack_socket() -> std::io::Result<std::net::UdpSocket> {
+fn dual_stack_socket(port: u16) -> std::io::Result<std::net::UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let s = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
     s.set_only_v6(false)?;
-    s.bind(&SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)).into())?;
+    s.bind(&SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)).into())?;
     Ok(s.into())
 }
 
@@ -199,6 +209,31 @@ pub fn client_config(pin: Option<&str>, id: &Identity) -> Result<quinn::ClientCo
     let mut cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     cfg.transport_config(transport());
     Ok(cfg)
+}
+
+/// [`client_config`] for a host whose router only opens once it has sent
+/// something to us, a moment from now. The first packets are lost then, so don't
+/// wait a whole second before the next.
+pub fn punching_config(pin: &str, id: &Identity) -> Result<quinn::ClientConfig> {
+    let mut cfg = client_config(Some(pin), id)?;
+    let mut t = transport_config();
+    t.initial_rtt(Duration::from_millis(100));
+    cfg.transport_config(Arc::new(t));
+    Ok(cfg)
+}
+
+/// This device's address on its own network (the one used for outbound
+/// traffic). No packets are sent: connecting a UDP socket only picks a route.
+pub fn local_ip() -> Option<std::net::IpAddr> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:9").ok()?;
+    s.local_addr().ok().map(|a| a.ip())
+}
+
+/// Whether there's any network to send things on. (Not whether it leads anywhere.)
+pub fn connected() -> bool {
+    let v6 = || std::net::UdpSocket::bind("[::]:0")?.connect("[2001:db8::1]:9");
+    local_ip().is_some() || v6().is_ok()
 }
 
 /// Fingerprint of the certificate the peer presented, and proved it has the
@@ -459,6 +494,28 @@ mod tests {
         let id = Identity::generate().unwrap();
         let (_ep, _c, theirs) = meet(&h, addr, client_config(None, &id).unwrap()).await;
         assert_eq!(peer_fingerprint(&theirs.unwrap()).unwrap(), id.fingerprint());
+    }
+
+    /// One port for both, and IPv4 viewers look like that to the host.
+    #[tokio::test]
+    #[cfg_attr(windows, ignore = "Windows would ask to let it through the firewall")]
+    async fn a_host_is_reached_over_ipv4_and_ipv6() {
+        let (h, _nat) = server_endpoint("0.0.0.0:0".parse().unwrap(), &Identity::generate().unwrap()).unwrap();
+        let port = h.local_addr().unwrap().port();
+        let id = Identity::generate().unwrap();
+        for ip in ["127.0.0.1", "::1"].map(|a| a.parse::<std::net::IpAddr>().unwrap()) {
+            if ip.is_ipv6() && h.local_addr().unwrap().is_ipv4() {
+                continue; // no IPv6 here
+            }
+            let (viewer, _) = client_endpoint(None, &id).unwrap();
+            let connect = async { viewer.connect(SocketAddr::new(ip, port), "odins-mirror").unwrap().await.unwrap() };
+            let (ours, theirs) = tokio::join!(connect, async { h.accept().await.unwrap().await.unwrap() });
+            assert_eq!(theirs.remote_address().ip(), ip);
+            theirs.send_datagram(bytes::Bytes::from_static(b"hello")).unwrap();
+            assert_eq!(&ours.read_datagram().await.unwrap()[..], b"hello");
+        }
+        // Taken is taken, also for whoever wants just one of the two.
+        assert!(server_endpoint(SocketAddr::from(([0, 0, 0, 0], port)), &id).is_err());
     }
 
     #[derive(Debug)]

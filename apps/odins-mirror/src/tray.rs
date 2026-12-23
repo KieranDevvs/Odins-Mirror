@@ -8,6 +8,9 @@
 
 use std::sync::mpsc;
 
+/// To the account's connection, which hears when this PC sleeps and wakes.
+pub type Commands = tokio::sync::mpsc::UnboundedSender<om_friends::account::Cmd>;
+
 /// What the person picked on the icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
@@ -24,12 +27,12 @@ pub struct Tray {
 impl Tray {
     /// Start the tray thread (the icon stays hidden until `set_visible`).
     /// `ctx` is woken for each event.
-    pub fn start(ctx: &egui::Context) -> Option<Tray> {
+    pub fn start(ctx: &egui::Context, account: Commands) -> Option<Tray> {
         #[cfg(windows)]
-        return imp::start(ctx);
+        return imp::start(ctx, account);
         #[cfg(not(windows))]
         {
-            let _ = ctx;
+            let _ = (ctx, account);
             None
         }
     }
@@ -72,7 +75,7 @@ mod imp {
     };
     use windows::Win32::UI::WindowsAndMessaging::*;
 
-    use super::{Event, Tray};
+    use super::{Commands, Event, Tray};
 
     const CLASS: PCWSTR = w!("OdinsMirrorTray");
     /// The icon's mouse messages.
@@ -89,6 +92,7 @@ mod imp {
     }
 
     struct State {
+        account: Commands,
         events: mpsc::Sender<Event>,
         ctx: egui::Context,
         shown: bool,
@@ -121,13 +125,13 @@ mod imp {
         }
     }
 
-    pub fn start(ctx: &egui::Context) -> Option<Tray> {
+    pub fn start(ctx: &egui::Context, account: Commands) -> Option<Tray> {
         let (events_tx, events) = mpsc::channel();
         let (hwnd_tx, hwnd_rx) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::Builder::new()
             .name("om-tray".into())
-            .spawn(move || unsafe { run(ctx, events_tx, hwnd_tx) })
+            .spawn(move || unsafe { run(ctx, account, events_tx, hwnd_tx) })
             .ok()?;
         let hwnd = hwnd_rx.recv().ok()??;
         Some(Tray { events, hwnd })
@@ -218,6 +222,22 @@ mod imp {
                 }
                 LRESULT(0)
             }
+            // Windows waits for a moment before it sleeps: enough to say goodbye.
+            WM_POWERBROADCAST => {
+                let account = STATE.with_borrow(|s| s.as_ref().map(|s| s.account.clone()));
+                match (wparam.0 as u32, account) {
+                    (PBT_APMSUSPEND, Some(a)) => {
+                        tracing::info!("going to sleep");
+                        om_friends::account::going_to_sleep(&a);
+                    }
+                    (PBT_APMRESUMEAUTOMATIC, Some(a)) => {
+                        tracing::info!("awake again");
+                        let _ = a.send(om_friends::account::Cmd::Look);
+                    }
+                    _ => {}
+                }
+                LRESULT(1)
+            }
             WM_DESTROY => {
                 remove_icon(hwnd);
                 PostQuitMessage(0);
@@ -234,12 +254,12 @@ mod imp {
         }
     }
 
-    unsafe fn run(ctx: egui::Context, events: mpsc::Sender<Event>, hwnd_tx: mpsc::Sender<Option<isize>>) {
+    unsafe fn run(ctx: egui::Context, account: Commands, events: mpsc::Sender<Event>, hwnd_tx: mpsc::Sender<Option<isize>>) {
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance.into(), lpszClassName: CLASS, ..Default::default() };
         RegisterClassW(&wc);
         STATE.with_borrow_mut(|s| {
-            *s = Some(State { events, ctx, shown: false, taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")) })
+            *s = Some(State { account, events, ctx, shown: false, taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")) })
         });
         // A hidden top-level window (not message-only, so it hears
         // TaskbarCreated and can own the menu).

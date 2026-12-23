@@ -143,6 +143,9 @@ pub struct ConnectArgs {
     /// The friend's machine id, if they share more than one (see `odins-mirror account friends`).
     #[arg(long)]
     pub machine: Option<u64>,
+    /// What that machine is called, in case its id has changed since (they do when it reconnects).
+    #[arg(long, default_value = "")]
+    pub machine_name: String,
     /// Identity server address (default: the one you're signed in to).
     #[arg(long)]
     pub identity: Option<String>,
@@ -382,8 +385,8 @@ fn host_command(args: HostArgs) -> anyhow::Result<()> {
     // Signed in with `odins-mirror account login`: friends can find this host.
     let account = launcher::ClientConfig::load(&config_dir().join("client.toml")).account;
     let signed_in = account.as_ref().map(|a| format!("{} on {}", a.username, a.server));
-    let (_login_tx, login) = tokio::sync::watch::channel(account);
-    let service = host::HostService::new(rt.handle().clone(), config_tx, config_path, overrides, login)?;
+    let account = om_friends::account::Account::start(rt.handle(), account, om_friends::account::Stay::Always, host::hostname, || {});
+    let service = host::HostService::new(rt.handle().clone(), config_tx, config_path, overrides, account.line())?;
     let addr = service.start()?;
     println!("Odin's Mirror host listening on {addr}");
     println!("  fingerprint: {}", service.state.fingerprint);

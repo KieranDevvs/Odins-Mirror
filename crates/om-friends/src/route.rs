@@ -1,6 +1,7 @@
 //! Reaching a friend's device: the identity server introduces us, then both
 //! sides send to each other at once, which opens both routers.
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -19,6 +20,9 @@ pub struct To {
     pub friend: String,
     /// None: the only one they're sharing.
     pub machine: Option<u64>,
+    /// What it's called, for finding it when it has reconnected since (its
+    /// number changes then). Empty: not known.
+    pub name: String,
 }
 
 /// A connection to a friend's device, proven to be the one the server meant.
@@ -45,6 +49,9 @@ pub async fn dial(id: &Identity, to: &To) -> Result<Reached> {
     // Find this socket's public address (STUN) while signing in: the host
     // sends to exactly that address to open its router for us.
     let (endpoint, nat) = om_net::client_endpoint(None, id)?;
+    // The other ways to this socket: IPv6, and from the same network.
+    let port = endpoint.local_addr()?.port();
+    let others: Vec<_> = nat.ipv6().into_iter().chain(om_net::local_ip()).map(|ip| SocketAddr::new(ip, port)).collect();
     let stun = tokio::spawn(async move { tokio::time::timeout(Duration::from_secs(5), nat.public_addr()).await.ok().and_then(|r| r.ok()) });
     let mut link = IdLink::open(&to.server).await?;
     if let Err(reason) = link.sign_in(IdRequest::Resume { token: to.token.clone() }).await? {
@@ -56,9 +63,14 @@ pub async fn dial(id: &Identity, to: &To) -> Result<Reached> {
     };
     let from = stun.await.ok().flatten();
     if from.is_none() {
-        tracing::warn!("couldn't find this device's public address (STUN); only UPnP or LAN routes will work");
+        tracing::warn!("couldn't find this device's public address (STUN); only a forwarded port, IPv6 or the LAN will work");
     }
-    link.send(&IdRequest::Connect { username: friend.clone(), machine, from }).await?;
+    link.send(&if link.can_reach() {
+        IdRequest::Reach { username: friend.clone(), machine, name: to.name.clone(), from: from.into_iter().chain(others).collect() }
+    } else {
+        IdRequest::Connect { username: friend.clone(), machine, from }
+    })
+    .await?;
     let (ticket, fingerprint, host_name, candidates) = loop {
         match tokio::time::timeout(Duration::from_secs(15), link.recv()).await.context("the identity server didn't answer")? {
             Some(IdEvent::Route { ticket, fingerprint, host_name, candidates }) => break (ticket, fingerprint, host_name, candidates),
@@ -70,7 +82,7 @@ pub async fn dial(id: &Identity, to: &To) -> Result<Reached> {
     tracing::info!("introduced to {friend}'s {host_name}; trying {candidates:?}");
 
     // Race every candidate; the first to complete the handshake wins.
-    let cfg = om_net::client_config(Some(&fingerprint), id)?;
+    let cfg = om_net::punching_config(&fingerprint, id)?;
     let mut tries = tokio::task::JoinSet::new();
     for (i, addr) in candidates.iter().copied().enumerate() {
         let connecting = endpoint.connect_with(cfg.clone(), addr, "odins-mirror");
@@ -88,6 +100,7 @@ pub async fn dial(id: &Identity, to: &To) -> Result<Reached> {
     let deadline = tokio::time::sleep(Duration::from_secs(12));
     tokio::pin!(deadline);
     let mut last_err = None;
+    let mut listening = true;
     let conn: Option<Connection> = loop {
         tokio::select! {
             r = tries.join_next() => match r {
@@ -104,6 +117,12 @@ pub async fn dial(id: &Identity, to: &To) -> Result<Reached> {
                 Some(Err(_)) => {}
                 None => break None,
             },
+            // The server makes sure the host is there, and says so if it isn't.
+            ev = link.recv(), if listening => match ev {
+                Some(IdEvent::Notice { message }) => bail!("{message}"),
+                Some(_) => {}
+                None => listening = false,
+            },
             _ = &mut deadline => break None,
         }
     };
@@ -114,7 +133,7 @@ pub async fn dial(id: &Identity, to: &To) -> Result<Reached> {
             return Err(incompatible_or(e));
         }
         bail!(
-            "Couldn't reach {host_name}. Both networks block incoming connections (strict NAT). Turning on UPnP on either router, or forwarding UDP {} on its router, usually fixes this.",
+            "Couldn't reach {host_name}. The two networks don't let each other in (strict NAT). Turning on UPnP or NAT-PMP on its router, or forwarding UDP {} there, usually fixes this.",
             candidates.first().map_or(47800, |a| a.port())
         );
     };

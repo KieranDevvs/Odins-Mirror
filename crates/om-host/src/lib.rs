@@ -25,13 +25,7 @@ pub fn clock_us() -> u64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
 }
 
-/// This machine's LAN address (the one used for outbound traffic). No packets
-/// are sent: connecting a UDP socket only picks a route.
-pub fn local_ip() -> Option<std::net::IpAddr> {
-    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    s.connect("192.0.2.1:9").ok()?;
-    s.local_addr().ok().map(|a| a.ip())
-}
+pub use om_net::{connected, local_ip};
 
 /// The usual arrow, for hosts that have no pointer of their own to show.
 pub fn arrow(id: u64) -> Arc<CursorShape> {
