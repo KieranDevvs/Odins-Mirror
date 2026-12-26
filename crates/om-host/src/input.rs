@@ -15,10 +15,13 @@
 //! (the Sharing tab): that viewer's input of that kind is dropped here, and
 //! anything they held down is let go.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
+use om_input::owed::Owed;
 use om_input::{ArbiterConfig, Decision, HostActivity, InputArbiter, ScreenMap};
 use om_proto::{HostMsg, InputEvent, Pointer};
 use tokio::sync::watch;
@@ -171,6 +174,8 @@ struct Inputs<'a> {
     remotes: HashMap<u64, Remote>,
     smooth: bool,
     inject: InjectFn<'a>,
+    /// Keys let go of, until it's sure they came up.
+    owed: Rc<RefCell<Owed>>,
 }
 
 impl Inputs<'_> {
@@ -255,17 +260,30 @@ impl Inputs<'_> {
     fn next_due(&self) -> Option<Instant> {
         self.remotes.values().filter_map(|r| r.playout.next_due()).min()
     }
+
+    /// Repeat releases that never arrived (see [`om_input::owed`]).
+    fn settle(&mut self, map: Option<&ScreenMap>, now: Instant) {
+        let again = self.owed.borrow_mut().due(now, om_input::key_down);
+        for ev in &again {
+            tracing::info!("{ev:?} didn't arrive: letting go again");
+            (self.inject)(ev, map);
+        }
+        self.owed.borrow_mut().repeated(&again);
+    }
 }
 
 /// Runs until `rx` closes. `inject` presses keys and moves the mouse for real
 /// (the map: which screen the event is about).
 pub fn input_loop(cfg: ArbiterConfig, smooth: bool, rx: std_mpsc::Receiver<InputCmd>, lock_tx: watch::Sender<bool>, mut inject: impl FnMut(&InputEvent, &ScreenMap)) {
+    let owed = Rc::new(RefCell::new(Owed::default()));
+    let watched = owed.clone();
     let inject = move |ev: &InputEvent, map: Option<&ScreenMap>| {
         if let Some(map) = map {
             inject(ev, map);
+            watched.borrow_mut().injected(ev, Instant::now());
         }
     };
-    let mut s = Inputs { arbiter: InputArbiter::new(cfg), remotes: HashMap::new(), smooth, inject: Box::new(inject) };
+    let mut s = Inputs { arbiter: InputArbiter::new(cfg), remotes: HashMap::new(), smooth, inject: Box::new(inject), owed };
     // Releases are sent to the monitor the last remote event targeted.
     let mut last_map: Option<ScreenMap> = None;
     loop {
@@ -351,6 +369,7 @@ pub fn input_loop(cfg: ArbiterConfig, smooth: bool, rx: std_mpsc::Receiver<Input
             );
             let _ = lock_tx.send(ch.locked);
         }
+        s.settle(last_map.as_ref(), Instant::now());
     }
 }
 
@@ -499,6 +518,7 @@ mod tests {
             remotes: HashMap::new(),
             smooth: false,
             inject: Box::new(move |ev: &InputEvent, _: Option<&ScreenMap>| log.borrow_mut().push(*ev)),
+            owed: Rc::default(),
         };
         let (map, now) = (dummy_map(), Instant::now());
         let key = |pressed| InputEvent::Key { key: HidKey(0x04), pressed };

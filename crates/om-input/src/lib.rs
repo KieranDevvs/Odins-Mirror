@@ -8,6 +8,7 @@
 
 pub mod arbiter;
 pub mod keymap;
+pub mod owed;
 pub mod pads;
 // Phones press keys through Android itself, in their own app.
 #[cfg(not(target_os = "android"))]
@@ -15,6 +16,7 @@ pub mod platform;
 pub mod shortcuts;
 
 pub use arbiter::{ArbiterConfig, Decision, HostActivity, InputArbiter, LockChange};
+pub use owed::{desktop_showing, key_down};
 #[cfg(windows)]
 pub use platform::raw_input;
 #[cfg(not(target_os = "android"))]

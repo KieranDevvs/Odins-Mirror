@@ -387,6 +387,8 @@ default; untick it to choose:
 - **System shortcuts**: the Windows key, Alt+Tab, Alt+Esc, Ctrl+Esc, Ctrl+Shift+Esc, Alt+F4 and Windows-key
   combinations pressed in a viewer go to the host. The viewer takes them with a keyboard hook while it's in
   front; the host drops them when this is off. Viewers can keep them local in Settings › This app.
+  No key stays held by mistake: when the viewer stops being in front (or a UAC prompt or the lock screen takes
+  the keyboard), everything it had down is let go, and the host lets go again if Windows ignored a release.
 - **Programs running as administrator** (Task Manager, installers).
 - **UAC prompts and the lock screen.**
 - **Ctrl+Alt+Del**, which no program can catch, so viewers press Ctrl+Alt+End or use the overlay's menu.

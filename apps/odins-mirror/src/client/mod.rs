@@ -1,6 +1,7 @@
 //! Viewer: network task (tokio thread), decoder thread, audio thread, and the
 //! window (main thread: winit + wgpu, egui overlay on Ctrl+Alt+O).
 
+mod held;
 mod syskeys;
 mod overlay;
 
@@ -140,8 +141,9 @@ pub fn run(args: ConnectArgs) -> Result<()> {
             let _ = proxy.send_event(UiEvent::Transfers);
         })
     };
+    let keys = held::Keys::new(net_tx.clone());
     if send_system_keys {
-        syskeys::start(net_tx.clone());
+        syskeys::start(keys.clone());
     }
     // Mouse updates are stamped with the host's clock (once the pings have
     // lined the clocks up), so the host can tell how long they took.
@@ -192,6 +194,7 @@ pub fn run(args: ConnectArgs) -> Result<()> {
         audio_ctl,
         audio_enabled: false,
         net: net_tx,
+        keys,
         host_name: String::new(),
         waiting: None,
         monitors: Vec::new(),
@@ -727,6 +730,8 @@ struct App {
     audio_ctl: Arc<Mutex<Option<PlayerControls>>>,
     audio_enabled: bool,
     net: mpsc::UnboundedSender<ClientMsg>,
+    /// Keys go out through this: it knows which the host has down.
+    keys: Arc<held::Keys>,
     host_name: String,
     /// The host's user is being asked to allow this connection.
     waiting: Option<String>,
@@ -801,6 +806,9 @@ impl App {
     /// A key, click or wheel turn. In desktop mode clicks and wheel turns
     /// carry where the mouse is, so they land exactly there.
     fn send(&self, ev: InputEvent) {
+        if let InputEvent::Key { key, pressed } = ev {
+            return self.keys.send(key, pressed);
+        }
         let pointer = (ev.is_mouse() && !self.game_mode).then(|| self.pointer.ordered());
         let _ = self.net.send(ClientMsg::Input { ev, pointer });
     }
@@ -1409,6 +1417,10 @@ impl ApplicationHandler<UiEvent> for App {
             }
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
+                // Whatever is let go of from here on, this window won't hear.
+                if !focused {
+                    self.keys.let_go();
+                }
                 if !focused && self.game_mode {
                     self.set_game_mode(false);
                 }

@@ -23,6 +23,8 @@ use self::windows as imp;
 /// Windows Raw Input on its own thread (see [`windows::raw`]).
 #[cfg(windows)]
 pub use self::windows::raw as raw_input;
+#[cfg(windows)]
+pub(crate) use self::windows::{desktop_showing, key_down};
 
 #[cfg(target_os = "macos")]
 mod macos;

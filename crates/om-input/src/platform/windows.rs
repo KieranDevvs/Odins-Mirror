@@ -305,6 +305,68 @@ pub mod raw {
 
 struct WinInjector;
 
+pub fn desktop_showing() -> bool {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::StationsAndDesktops::*;
+    unsafe {
+        let Ok(desk) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) else { return false };
+        let mut name = [0u16; 64];
+        let size = std::mem::size_of_val(&name) as u32;
+        let got = GetUserObjectInformationW(HANDLE(desk.0), UOI_NAME, Some(name.as_mut_ptr() as *mut _), size, None);
+        let _ = CloseDesktop(desk);
+        let len = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+        got.is_ok() && String::from_utf16_lossy(&name[..len]).eq_ignore_ascii_case("Default")
+    }
+}
+
+/// How privileged a process is (its integrity level); None if it won't say.
+fn integrity(process: windows::Win32::Foundation::HANDLE) -> Option<u32> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::*;
+    use windows::Win32::System::Threading::OpenProcessToken;
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+        // u64s, for the alignment TOKEN_MANDATORY_LABEL needs.
+        let mut buf = [0u64; 16];
+        let mut len = 0;
+        let got = GetTokenInformation(token, TokenIntegrityLevel, Some(buf.as_mut_ptr() as *mut _), std::mem::size_of_val(&buf) as u32, &mut len);
+        let _ = CloseHandle(token);
+        got.ok()?;
+        let sid = (*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL)).Label.Sid;
+        let last = (*GetSidSubAuthorityCount(sid)).checked_sub(1)?;
+        Some(*GetSidSubAuthority(sid, last as u32))
+    }
+}
+
+/// The window in front takes input from this process.
+fn front_in_reach() -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+        if pid == 0 {
+            return true; // nothing in front
+        }
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let theirs = integrity(p);
+        let _ = CloseHandle(p);
+        theirs.is_some_and(|t| integrity(GetCurrentProcess()).is_some_and(|ours| t <= ours))
+    }
+}
+
+pub fn key_down(key: om_proto::HidKey) -> Option<bool> {
+    if !desktop_showing() || !front_in_reach() {
+        return None;
+    }
+    let sc = keymap::hid_to_windows_scancode(key.0)?;
+    unsafe {
+        let vk = MapVirtualKeyW(sc as u32, MAPVK_VSC_TO_VK_EX);
+        Some(vk != 0 && GetAsyncKeyState(vk as i32) < 0)
+    }
+}
+
 pub fn create_injector() -> Result<Box<dyn Injector>> {
     ensure_dpi_aware();
     Ok(Box::new(WinInjector))
