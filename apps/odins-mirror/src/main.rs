@@ -15,6 +15,7 @@ mod branding;
 mod client;
 mod clipboard;
 mod controls;
+mod crash;
 mod host;
 mod keys;
 mod launcher;
@@ -288,9 +289,29 @@ fn main() -> anyhow::Result<()> {
         _ => "app",
     };
     init_logging(has_console, log_name);
+    let part = match &cli.cmd {
+        Some(Cmd::Connect(_)) => "viewer",
+        Some(Cmd::Service { .. }) => "helper service",
+        Some(Cmd::Agent) => "helper",
+        None => "app",
+        _ => "command line",
+    };
+    crash::record_panics(part);
     om_input::init_process();
 
-    match cli.cmd {
+    let result = run(cli.cmd);
+    if let Err(e) = &result {
+        // On a terminal it's printed there instead. A viewer that couldn't
+        // connect hasn't crashed, and tells the app why itself.
+        if !has_console && part != "viewer" {
+            crash::record_fatal(part, e);
+        }
+    }
+    result
+}
+
+fn run(cmd: Option<Cmd>) -> anyhow::Result<()> {
+    match cmd {
         // The downloaded setup file: install.
         None if setup::is_setup_exe() => setup::run_window(false),
         // Double-clicked (or no subcommand): the app window, host and viewers both available.

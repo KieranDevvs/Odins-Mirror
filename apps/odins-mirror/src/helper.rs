@@ -585,6 +585,7 @@ mod imp {
         let s = m.create_service(&info, ServiceAccess::START | ServiceAccess::CHANGE_CONFIG).context("create the service")?;
         let _ = s.set_description("Lets people you allow into Odin's Mirror use admin windows, UAC prompts, the lock screen and Ctrl+Alt+Del.");
         allow_software_sas();
+        crate::crash::register();
         s.start::<&str>(&[]).context("start the service")?;
         tracing::info!("system helper installed and started");
         Ok(())
@@ -610,6 +611,7 @@ mod imp {
         let _ = std::fs::remove_file(install_dir().join("odins-mirror.exe"));
         let _ = std::fs::remove_file(install_dir().join("protocol.txt"));
         let _ = std::fs::remove_dir(install_dir());
+        crate::crash::unregister();
         tracing::info!("system helper removed");
         Ok(())
     }

@@ -255,6 +255,11 @@ the window quit instead, untick Settings › This app › **Keep running in the 
 Settings live in the config folder (`%APPDATA%\odins-mirror` on Windows): `host.toml` for sharing, `client.toml`
 for viewing and recent computers. Logs are in `logs\` there when the app runs without a terminal.
 
+If the app ever crashes, the reason is in that log and in the Windows event log: Event Viewer, **Windows Logs ›
+Application**, source **Odin's Mirror** (or **Application Error**, for crashes Windows catches itself). Installing the
+[system helper](#access-shortcuts-admin-windows-uac-prompts-lock-screen) registers that source; without it, Event
+Viewer says it can't find a description and shows the reason below that.
+
 If the graphics driver restarts, the app's window closes and opens again, and viewer windows stay open and connected,
 with the picture back a moment later.
 
@@ -785,7 +790,7 @@ odins-mirror ui click "Office laptop" --right   # its menu; --double opens it
 odins-mirror ui hover Power                    # opens a submenu
 odins-mirror ui click Settings --kind tab
 odins-mirror ui wait-for Allow --in popup      # the connection-request notification
-odins-mirror ui lose-gpu 2                     # in 2 s, as if the graphics driver restarted
+odins-mirror ui lose-gpu 2                     # in 2 s, as if the graphics driver restarted (`crash`: panic)
 odins-mirror ui click Allow --in popup
 odins-mirror ui type 192.168.1.20
 odins-mirror ui key Enter
@@ -948,7 +953,7 @@ cargo test --workspace
 Working and tested on Windows (over loopback and a throttled link): streaming with the GPU path, adaptive
 bitrate, host mouse priority, game mode, per-app audio, monitor switching, live settings, approvals and the
 corner notification, the app's and viewers' windows recovering
-from a lost graphics device (simulated; not yet with a real driver restart), the Android app updating itself (on an emulator), friends and your own devices through the identity server, the access settings, the sharing border, the
+from a lost graphics device (simulated; not yet with a real driver restart), crashes in the event log, the Android app updating itself (on an emulator), friends and your own devices through the identity server, the access settings, the sharing border, the
 tray icon, the shared clipboard (text, images, files pasted in Explorer or saved from the app), and switching
 each viewer's keyboard and mouse off and on (tested over loopback, and with unit tests). The system helper's SYSTEM
 paths (UAC prompts, lock screen, Ctrl+Alt+Del) need a real install to test. Mouse movement over datagrams, with

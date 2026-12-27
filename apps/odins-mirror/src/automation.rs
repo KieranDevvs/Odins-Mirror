@@ -244,6 +244,7 @@ commands (labels match exactly, else as a substring; case doesn't matter):
   screenshot FILE.png [--in WINDOW]
   windows                                 window names for --in
   lose-gpu [SECS]                         take away the window's graphics device after a while, as a driver restart does
+  crash                                   panic, to test that it's recorded
 kinds: button tab checkbox radio slider dropdown option text number row status card window-button scroll
        menuitem menucheck submenu (what's in an open menu)
 windows: main, popup (the connection-request notification)";
@@ -332,6 +333,7 @@ fn plan(ctx: &egui::Context, line: &str, reply: &mpsc::Sender<String>) -> Result
             let steps = vec![Step::Input(vp, vec![Event::PointerMoved(at)]), Step::Input(vp, vec![wheel]), Step::Input(vp, vec![]), Step::Input(vp, vec![])];
             Ok(Plan::Steps(steps, format!("scrolled {amount}")))
         }
+        "crash" => panic!("asked to crash by a test"),
         "lose-gpu" => {
             let secs: f32 = opts.positional.first().map_or(Ok(0.0), |s| s.parse()).context("usage: lose-gpu [SECS]")?;
             crate::gpu::remove_after(Duration::from_secs_f32(secs)).map_err(|e| anyhow::anyhow!(e))?;
