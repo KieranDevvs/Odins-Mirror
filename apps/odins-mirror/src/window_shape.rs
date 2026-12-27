@@ -10,7 +10,7 @@
 
 use egui::Context;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWM_WINDOW_CORNER_PREFERENCE,
 };
@@ -47,10 +47,11 @@ pub fn flash(hwnd: isize) {
 #[derive(Default)]
 pub struct WindowShape {
     applied: Option<(i32, i32, bool, i32, i32)>,
-    /// Client rows hanging off the bottom of the window, in points: the client
-    /// area starts 1 px below the window's top (the strip above), but is as tall
-    /// as the window, so its last row is cut off. The frame is drawn that much
-    /// shorter so its bottom edge lands on the last visible row.
+    /// The window `fill_window` has been done for.
+    filled: Option<isize>,
+    /// Client rows hanging off the bottom of the window, in points. None once
+    /// `fill_window` has worked; otherwise the frame is drawn that much shorter
+    /// so its bottom edge lands on the last visible row.
     pub bottom_clip: f32,
 }
 
@@ -65,16 +66,19 @@ impl WindowShape {
     /// `update` for a window known by its handle (extra viewports, whose
     /// handle egui doesn't expose). `ctx` must be in that window's pass.
     pub fn update_window(&mut self, hwnd: isize, ctx: &Context) {
+        if self.filled != Some(hwnd) {
+            self.filled = Some(hwnd);
+            fill_window(HWND(hwnd as *mut _));
+        }
         let ppp = ctx.pixels_per_point();
         let r = ctx.content_rect();
         let (w, h) = ((r.width() * ppp).round() as i32, (r.height() * ppp).round() as i32);
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let hwnd = HWND(hwnd as *mut _);
         // Regions are in window coordinates, but we draw in client coordinates.
-        // A borderless resizable window keeps a 1 px non-client strip at the top
-        // (drawn light by the system); offset the shape by the client origin so
-        // that strip falls outside it. Measured every frame: on the first frames
-        // the window isn't laid out yet.
+        // They're the same after `fill_window`; if that didn't work, offset the
+        // shape by the client origin so the strip at the top falls outside it.
+        // Measured every frame: on the first frames the window isn't laid out yet.
         let mut wr = RECT::default();
         let mut origin = POINT::default();
         let (ox, oy) = unsafe {
@@ -133,10 +137,45 @@ impl WindowShape {
     }
 }
 
+/// Make the client area exactly the window.
+///
+/// winit moves a borderless window's client area down 1 px without making it
+/// shorter (for a drop shadow, which our region removes anyway), so its last
+/// row hangs off the bottom. Direct3D 12 then squeezes the whole picture into
+/// what's left, which blurs the text. Call on the window's own thread.
+fn fill_window(hwnd: HWND) {
+    use windows::Win32::UI::Shell::SetWindowSubclass;
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER};
+    unsafe {
+        if !SetWindowSubclass(hwnd, Some(unshifted), 1, 0).as_bool() {
+            tracing::warn!("couldn't make the drawing area fill the window; text may be blurry");
+            return;
+        }
+        // Have the client area worked out again now.
+        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+/// Takes back winit's 1 px shift of the client area, and nothing else (a
+/// maximised window's client area is the monitor's work area, say).
+unsafe extern "system" fn unshifted(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    use windows::Win32::UI::Shell::DefSubclassProc;
+    use windows::Win32::UI::WindowsAndMessaging::{NCCALCSIZE_PARAMS, WM_NCCALCSIZE};
+    if msg != WM_NCCALCSIZE || w.0 == 0 {
+        return DefSubclassProc(hwnd, msg, w, l);
+    }
+    let area = &raw mut (*(l.0 as *mut NCCALCSIZE_PARAMS)).rgrc[0];
+    let window = *area;
+    let result = DefSubclassProc(hwnd, msg, w, l);
+    if *area == (RECT { top: window.top + 1, bottom: window.bottom + 1, ..window }) {
+        *area = window;
+    }
+    result
+}
+
 /// Bring the main window of process `pid` (a viewer) to the front.
 pub fn bring_to_front(pid: u32) {
     use windows::core::BOOL;
-    use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE,
     };
