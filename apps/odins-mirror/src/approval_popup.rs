@@ -3,7 +3,11 @@
 //! opening the app (it may be minimised or behind a game).
 //!
 //! It's a separate borderless, always-on-top window in the Deumos frame, with
-//! no taskbar button, that never takes keyboard focus by itself. Each waiting
+//! no taskbar button, that never takes keyboard focus by itself. If another
+//! always-on-top window covers it, it goes back above that one, and it shows
+//! on whichever virtual desktop is in use. (Only what Windows keeps above every
+//! app still covers it: the lock screen, UAC prompts, the Start menu, and
+//! games that take over the screen instead of drawing in a window.) Each waiting
 //! viewer gets Allow and Deny buttons; the close button hides the
 //! notification for the requests it shows (they stay waiting in the app until
 //! answered or timed out). New requests bring it back. While the app itself is
@@ -143,6 +147,11 @@ impl ApprovalPopup {
             let in_app = app_in_front(main.load(Ordering::Relaxed));
             let show = (fits || w.visible) && !in_app;
             w.set_visible(&ctx, show);
+            // Checked at least every 250 ms, as this runs again by then.
+            #[cfg(windows)]
+            if let Some(hwnd) = w.hwnd.filter(|_| w.visible) {
+                win::keep_on_top(hwnd);
+            }
         });
     }
 }
@@ -240,10 +249,11 @@ mod win {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetForegroundWindow, GetWindowRect, IsIconic, SetWindowPos, ShowWindow, SystemParametersInfoW,
-        HWND_TOPMOST, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
-        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        FindWindowW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOPMOST, SPI_GETWORKAREA, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     };
+    use windows::Win32::Graphics::Gdi::IntersectRect;
 
     fn h(v: isize) -> HWND {
         HWND(v as *mut _)
@@ -275,6 +285,47 @@ mod win {
     pub fn move_to(hwnd: isize, x: i32, y: i32) {
         unsafe {
             let _ = SetWindowPos(h(hwnd), Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+
+    /// Go back above any window that covers it: those can be always-on-top
+    /// too, and the last one to say so wins. Does nothing when none does, so
+    /// it isn't fighting over the top for no reason.
+    pub fn keep_on_top(hwnd: isize) {
+        unsafe {
+            let topmost = GetWindowLongPtrW(h(hwnd), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+            if !topmost || covered(h(hwnd)) {
+                let _ = SetWindowPos(h(hwnd), Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+    }
+
+    unsafe fn covered(hwnd: HWND) -> bool {
+        let mut ours = RECT::default();
+        if GetWindowRect(hwnd, &mut ours).is_err() {
+            return false;
+        }
+        let mut above = hwnd;
+        // Windows can be reordered while we look, so don't look forever.
+        for _ in 0..1000 {
+            let Ok(next) = GetWindow(above, GW_HWNDPREV) else { return false };
+            above = next;
+            let (mut r, mut both) = (RECT::default(), RECT::default());
+            if IsWindowVisible(above).as_bool() && GetWindowRect(above, &mut r).is_ok() && IntersectRect(&mut both, &ours, &r).as_bool() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Be on every virtual desktop, not only the one the app was opened on:
+    /// Windows shows tool windows on all of them. Call while it's hidden.
+    pub fn on_every_desktop(hwnd: isize) {
+        unsafe {
+            let style = GetWindowLongPtrW(h(hwnd), GWL_EXSTYLE);
+            if style as u32 & WS_EX_TOOLWINDOW.0 == 0 {
+                SetWindowLongPtrW(h(hwnd), GWL_EXSTYLE, style | WS_EX_TOOLWINDOW.0 as isize);
+            }
         }
     }
 
@@ -317,6 +368,9 @@ impl PopupWindow {
         #[cfg(windows)]
         {
             let Some(hwnd) = self.hwnd else { return };
+            if visible {
+                win::on_every_desktop(hwnd);
+            }
             win::set_visible(hwnd, visible);
             let _ = ctx;
         }

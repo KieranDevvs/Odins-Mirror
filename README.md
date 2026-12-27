@@ -241,7 +241,9 @@ the window quit instead, untick Settings › This app › **Keep running in the 
   were holding down is let go, and their overlay says what you've turned off. Ctrl+Alt+Del goes with the
   keyboard. Mouse movement made while it's off is ignored, so the pointer doesn't jump when you give it back.
 - **Connection requests** appear at the top of the app and, when it isn't in front, as a notification in the
-  bottom-right corner of the screen, above games and other windows, without taking focus. Requests that aren't
+  bottom-right corner of the screen, above games and other windows, without taking focus. It stays on top of other
+  always-on-top windows too, on whichever virtual desktop you're using. Only what Windows itself keeps above every
+  app covers it: the lock screen, UAC prompts, the Start menu, and games in exclusive fullscreen (borderless is fine). Requests that aren't
   answered are declined after 60 seconds.
 - **Settings apply straight away**, even while people watch. A bitrate change is instant; frame rate, encoder
   and codec changes restart the stream, which shows as a brief pause. Only a new port waits until nobody is
@@ -952,7 +954,7 @@ cargo test --workspace
 
 Working and tested on Windows (over loopback and a throttled link): streaming with the GPU path, adaptive
 bitrate, host mouse priority, game mode, per-app audio, monitor switching, live settings, approvals and the
-corner notification, the app's and viewers' windows recovering
+corner notification (also staying above other always-on-top windows), the app's and viewers' windows recovering
 from a lost graphics device (simulated; not yet with a real driver restart), crashes in the event log, the Android app updating itself (on an emulator), friends and your own devices through the identity server, the access settings, the sharing border, the
 tray icon, the shared clipboard (text, images, files pasted in Explorer or saved from the app), and switching
 each viewer's keyboard and mouse off and on (tested over loopback, and with unit tests). The system helper's SYSTEM
