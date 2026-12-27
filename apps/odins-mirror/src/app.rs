@@ -10,10 +10,12 @@
 
 mod computers;
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -65,29 +67,11 @@ pub fn run(opts: Options) -> Result<()> {
     let client_path = crate::config_dir().join("client.toml");
     let client = ClientConfig::load(&client_path);
 
-    let mut viewport = egui::ViewportBuilder::default();
-    if let Some(icon) = crate::branding::egui_icon() {
-        viewport = viewport.with_icon(Arc::new(icon));
-    }
-    let options = eframe::NativeOptions {
-        viewport: crate::automation::place_for_test(viewport)
-            .with_title("Odin's Mirror")
-            .with_inner_size([580.0, 800.0])
-            .with_min_inner_size([460.0, 500.0])
-            // Drawn by ui_theme::window_frame (Deumos title bar and border).
-            .with_decorations(false)
-            // Windows cuts the shape with a window region instead (window_shape.rs).
-            .with_transparent(!cfg!(windows)),
-        renderer: eframe::Renderer::Wgpu,
-        ..Default::default()
-    };
     let handle = rt.handle().clone();
     let save_path = config_path.clone();
     let client_save_path = client_path.clone();
-    let result = eframe::run_native(
-        "Odin's Mirror",
-        options,
-        Box::new(move |cc| {
+    let result = open_window(
+        move |cc| {
             t::apply(&cc.egui_ctx);
             let repaint = cc.egui_ctx.clone();
             let account = Account::start(&handle, client.account.clone(), Stay::Always, crate::host::hostname, move || repaint.request_repaint());
@@ -133,15 +117,194 @@ pub fn run(opts: Options) -> Result<()> {
                 tray: crate::tray::Tray::start(&cc.egui_ctx, power),
                 in_tray: false,
                 quitting: false,
+                place: None,
+                reopening: false,
             };
             // Always shared: nobody gets in without being approved in this window.
             app.start_sharing(&cc.egui_ctx);
-            Ok(Box::new(app))
-        }),
+            app
+        },
     )
     .map_err(|e| anyhow!("app window: {e}"));
     rt.shutdown_timeout(Duration::from_secs(1));
     result
+}
+
+/// How the window is set up, the first time or again where it was.
+fn window_options(place: Option<&Place>, backends: Option<wgpu::Backends>) -> eframe::NativeOptions {
+    let mut viewport = egui::ViewportBuilder::default();
+    if let Some(icon) = crate::branding::egui_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+    viewport = viewport
+        .with_title("Odin's Mirror")
+        .with_inner_size([580.0, 800.0])
+        .with_min_inner_size([460.0, 500.0])
+        // Drawn by ui_theme::window_frame (Deumos title bar and border).
+        .with_decorations(false)
+        // Windows cuts the shape with a window region instead (window_shape.rs).
+        .with_transparent(!cfg!(windows));
+    if let Some(p) = place {
+        viewport = viewport.with_active(p.focused);
+        if let Some(at) = p.at {
+            viewport = viewport.with_position(at.min).with_inner_size(at.size());
+        }
+    }
+    let mut options = eframe::NativeOptions {
+        viewport: crate::automation::place_for_test(viewport),
+        renderer: eframe::Renderer::Wgpu,
+        ..Default::default()
+    };
+    if let (Some(b), egui_wgpu::WgpuSetup::CreateNew(setup)) = (backends, &mut options.wgpu_options.wgpu_setup) {
+        setup.instance_descriptor.backends = b;
+    }
+    options
+}
+
+/// Open the window and run it until it closes. When its graphics device is
+/// lost, the window closes and opens again on a new one, and the app itself
+/// (what it shares, who's watching, the viewers) carries on throughout.
+fn open_window(create: impl FnOnce(&eframe::CreationContext) -> App) -> eframe::Result {
+    // The app, while it has no window.
+    let parked: Rc<RefCell<Option<App>>> = Default::default();
+    let ctx: Rc<RefCell<Option<egui::Context>>> = Default::default();
+    let mut create = Some(create);
+    // Direct3D 12 on Windows, as the viewer does: it says when the device is
+    // gone (gpu.rs). Whatever else there is if that doesn't work here.
+    let mut backends = (cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none()).then_some(wgpu::Backends::DX12);
+    let mut failures = 0;
+    loop {
+        let options = window_options(parked.borrow().as_ref().and_then(|a| a.place.as_ref()), backends);
+        let known = ctx.borrow().clone();
+        let opened = std::time::Instant::now();
+        let run = || eframe::run_native_ext(
+            "Odin's Mirror",
+            options,
+            known,
+            Box::new(|cc| {
+                if let Some(state) = &cc.wgpu_render_state {
+                    crate::gpu::watch(&state.adapter, &state.device);
+                }
+                *ctx.borrow_mut() = Some(cc.egui_ctx.clone());
+                let again = parked.borrow_mut().take();
+                let app = match again {
+                    Some(mut app) => {
+                        app.reopened(&cc.egui_ctx);
+                        app
+                    }
+                    None => create.take().ok_or("the app is gone")?(cc),
+                };
+                Ok(Box::new(Window { app: Some(app), parked: parked.clone() }))
+            }),
+        );
+        // The device can also go halfway through a frame, which egui's renderer
+        // panics on. That's outside our code, so the app itself is fine.
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+            Ok(r) => r,
+            Err(_) if parked.borrow().is_some() => Ok(()),
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
+        crate::gpu::forget();
+        // Nothing to go on with: closed for good, or never opened.
+        if parked.borrow().is_none() {
+            match &result {
+                Err(e) if create.is_some() && backends.take().is_some() => {
+                    tracing::warn!("no window with Direct3D 12 ({e}); trying other graphics");
+                    continue;
+                }
+                _ => return result,
+            }
+        }
+        match result {
+            Ok(()) => {
+                failures = 0;
+                tracing::info!("opening the window again on a new graphics device");
+                // Lost again already: the driver isn't settled, so don't flicker.
+                if opened.elapsed() < Duration::from_secs(5) {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+            // The driver may still be starting again.
+            Err(e) => {
+                failures += 1;
+                tracing::warn!("the window didn't open again (try {failures}): {e}");
+                if failures >= 30 {
+                    if let Some(mut app) = parked.borrow_mut().take() {
+                        app.shut_down();
+                    }
+                    return Err(e);
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+    }
+}
+
+/// The app in its window. Hands the app back to `open_window` when the window
+/// closes only to open again.
+struct Window {
+    app: Option<App>,
+    parked: Rc<RefCell<Option<App>>>,
+}
+
+impl eframe::App for Window {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(a) = &mut self.app {
+            a.raw_input_hook(ctx, raw_input);
+        }
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if cfg!(windows) {
+            // The window region does the cutting on Windows (see window_shape.rs).
+            egui::Rgba::from(t::BACK).to_array()
+        } else {
+            [0.0; 4]
+        }
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(a) = &mut self.app {
+            a.logic(ctx);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // Drawing anything on a lost device can panic. An empty frame can't.
+        if crate::gpu::lost() {
+            return;
+        }
+        if let Some(a) = &mut self.app {
+            a.ui(ui, frame);
+        }
+    }
+
+    fn on_exit(&mut self) {
+        let Some(mut app) = self.app.take() else { return };
+        if app.reopening && !app.quitting {
+            *self.parked.borrow_mut() = Some(app);
+        } else {
+            app.shut_down();
+        }
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        if std::thread::panicking() && crate::gpu::recovering() {
+            *self.parked.borrow_mut() = self.app.take();
+        }
+    }
+}
+
+/// Where the window was, to open it there again.
+#[derive(Clone, Copy)]
+struct Place {
+    /// While neither maximised nor minimised.
+    at: Option<egui::Rect>,
+    maximized: bool,
+    minimized: bool,
+    focused: bool,
 }
 
 struct App {
@@ -207,28 +370,24 @@ struct App {
     in_tray: bool,
     /// Closing for good (Quit, or restarting after an update).
     quitting: bool,
+    /// Where the window is.
+    place: Option<Place>,
+    /// Closing only to open again on a new graphics device.
+    reopening: bool,
 }
 
-impl eframe::App for App {
+impl App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         if let Some(a) = &mut self.automation {
             a.on_input(ctx, raw_input);
         }
     }
 
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        if cfg!(windows) {
-            // The window region does the cutting on Windows (see window_shape.rs).
-            egui::Rgba::from(t::BACK).to_array()
-        } else {
-            [0.0; 4]
-        }
-    }
-
     /// Runs every frame, also while the window is closed to the tray (when
     /// `ui` doesn't): sharing, viewers and the tray keep working.
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context) {
         ctx.request_repaint_after(Duration::from_millis(500));
+        self.reopen_if_lost(ctx);
         self.poll_busy();
         self.poll_sessions();
         if self.controls.poll(&mut self.client) {
@@ -284,7 +443,7 @@ impl eframe::App for App {
         }
     }
 
-    fn on_exit(&mut self) {
+    fn shut_down(&mut self) {
         for s in &self.sessions {
             s.close();
         }
@@ -293,9 +452,59 @@ impl eframe::App for App {
             s.stop_and_wait(Duration::from_secs(8));
         }
     }
-}
 
-impl App {
+    /// Without its graphics device the window can't draw: close it, and
+    /// `open_window` opens it again. Not while there's nothing to see, so it
+    /// doesn't flash up by itself, unless someone is waiting for an answer.
+    fn reopen_if_lost(&mut self, ctx: &egui::Context) {
+        let (rect, maximized, minimized, focused) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.outer_rect.zip(v.inner_rect), v.maximized == Some(true), v.minimized == Some(true), v.focused == Some(true))
+        });
+        if !self.reopening {
+            let before = self.place.and_then(|p| p.at);
+            let now = rect.filter(|(_, inner)| inner.width() > 0.0 && inner.height() > 0.0);
+            let at = if maximized || minimized || self.in_tray { before } else { now.map(|(o, i)| egui::Rect::from_min_size(o.min, i.size())).or(before) };
+            self.place = Some(Place { at, maximized, minimized, focused });
+        }
+        if self.reopening || self.quitting || !crate::gpu::lost() {
+            return;
+        }
+        let waiting = self.service.as_ref().is_some_and(|s| !s.state.pending_approvals().is_empty());
+        if (minimized || self.in_tray) && !waiting {
+            return;
+        }
+        tracing::info!("the window lost its graphics device; closing it to open it again");
+        self.reopening = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        ctx.request_repaint();
+    }
+
+    /// In a new window, on a new graphics device that has none of our pictures.
+    fn reopened(&mut self, ctx: &egui::Context) {
+        self.reopening = false;
+        // Makes egui draw its letters again, and send all of them. (We have no
+        // rasterizers of our own; this is the setter that always reloads.)
+        ctx.set_glyph_rasterizers(Vec::new());
+        self.logo = crate::branding::logo_texture(ctx);
+        self.popup.reopened();
+        #[cfg(windows)]
+        {
+            self.shape = Default::default();
+        }
+        self.hwnd.store(0, Ordering::Relaxed);
+        if self.in_tray {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        } else if let Some(p) = self.place {
+            if p.maximized {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
+            if p.minimized {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+        }
+    }
+
     /// Closing the window: carry on in the tray when that's turned on (and
     /// there is a tray), else quit. The tray's Open and Quit.
     fn poll_tray(&mut self, ctx: &egui::Context) {
@@ -310,7 +519,7 @@ impl App {
                 }
             }
         }
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && !self.client.no_tray {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && !self.reopening && !self.client.no_tray {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             tray.set_visible(true);

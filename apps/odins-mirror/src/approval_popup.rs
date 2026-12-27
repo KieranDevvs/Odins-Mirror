@@ -57,6 +57,11 @@ fn window_title() -> String {
 }
 
 impl ApprovalPopup {
+    /// The app's windows were opened again: this one is new and hidden too.
+    pub fn reopened(&mut self) {
+        self.window = Default::default();
+    }
+
     /// Call on every frame of the main window (`main` is its native handle,
     /// 0 until known).
     pub fn show(
@@ -83,6 +88,10 @@ impl ApprovalPopup {
         let (dismissed, window, main) = (self.dismissed.clone(), self.window.clone(), main.clone());
         ctx.show_viewport_deferred(viewport_id(), builder, move |ui, _class| {
             let ctx = ui.ctx().clone();
+            // Nothing can be drawn until the app window has a new device.
+            if crate::gpu::lost() {
+                return;
+            }
             // Watch for requests (eframe slows this to 10 Hz while hidden).
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
             let state = &service.state;

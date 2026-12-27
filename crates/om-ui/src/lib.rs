@@ -1645,8 +1645,10 @@ pub fn form_inset<R>(
         if fill {
             // Exactly the space given: content that takes all it can (a scroll
             // area) mustn't push the frame past `bottom_inset`.
-            ui.set_min_height(full.height() - HEADER - 26.0);
-            ui.set_max_height(full.height() - HEADER - 26.0);
+            // A window being minimised has no height at all for a frame.
+            let height = (full.height() - HEADER - 26.0).max(0.0);
+            ui.set_min_height(height);
+            ui.set_max_height(height);
         }
         add(ui)
     });

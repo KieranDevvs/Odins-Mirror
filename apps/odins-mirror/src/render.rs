@@ -80,6 +80,8 @@ pub struct Renderer {
     /// Shared textures opened so far: id -> (texture, bind group).
     shared: std::collections::HashMap<u64, (wgpu::Texture, wgpu::BindGroup)>,
     present_modes: Vec<wgpu::PresentMode>,
+    /// Drawn by the processor, for want of a graphics card.
+    software: bool,
 }
 
 /// Immediate when tearing is allowed: a new frame replaces the old one on
@@ -126,6 +128,7 @@ impl Renderer {
             ..Default::default()
         }))
         .context("request device")?;
+        crate::gpu::watch(&adapter, &device);
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
@@ -207,7 +210,12 @@ impl Renderer {
             gpu_frames,
             shared: std::collections::HashMap::new(),
             present_modes,
+            software: info.device_type == wgpu::DeviceType::Cpu,
         })
+    }
+
+    pub fn software(&self) -> bool {
+        self.software
     }
 
     /// Whether this display path can tear at all (Immediate presentation).
@@ -464,7 +472,7 @@ struct Overlay {
 
 impl Renderer {
     /// Replace the cached overlay with freshly built egui output.
-    pub fn set_overlay(&mut self, ctx: &egui::Context, out: egui::FullOutput) {
+    pub fn set_overlay(&mut self, ctx: &egui::Context, mut out: egui::FullOutput) {
         let o = &mut self.overlay;
         for (id, deltas) in &out.textures_delta.set {
             for delta in deltas {
@@ -472,6 +480,8 @@ impl Renderer {
             }
         }
         o.free.extend(out.textures_delta.free.iter().copied());
+        // All applied (egui checks, in debug builds).
+        out.textures_delta.clear();
         o.prims = ctx.tessellate(out.shapes, out.pixels_per_point);
         o.screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [self.config.width, self.config.height],

@@ -96,6 +96,36 @@ impl FrameQueue {
     }
 }
 
+/// Times a lost graphics device was replaced. The window gets a new one first,
+/// then the decoder starts afresh too. Until the decoder has caught up, its
+/// pictures are in the old one's textures, which the window can't show.
+#[derive(Default)]
+struct Revivals {
+    window: AtomicU64,
+    decoder: AtomicU64,
+}
+
+impl Revivals {
+    fn window_did(&self) {
+        self.window.fetch_add(1, Ordering::Release);
+    }
+
+    /// For the decoder: the window's count, if it's ahead.
+    fn behind(&self) -> Option<u64> {
+        let now = self.window.load(Ordering::Acquire);
+        (now != self.decoder.load(Ordering::Relaxed)).then_some(now)
+    }
+
+    /// The decoder is new as of `count`, and nothing from before is waiting.
+    fn decoder_did(&self, count: u64) {
+        self.decoder.store(count, Ordering::Release);
+    }
+
+    fn caught_up(&self) -> bool {
+        self.decoder.load(Ordering::Acquire) == self.window.load(Ordering::Relaxed)
+    }
+}
+
 /// Displayed frames going back to the decoder for their buffers to be reused.
 type Recycled = Arc<Mutex<Vec<DecodedFrame>>>;
 
@@ -132,6 +162,7 @@ pub fn run(args: ConnectArgs) -> Result<()> {
     // Set once the renderer can show frames straight from the decoder's GPU
     // textures; cleared if that ever fails.
     let gpu_frames = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let revived = Arc::new(Revivals::default());
     let stats = Arc::new(Stats::default());
     let audio_ctl: Arc<Mutex<Option<PlayerControls>>> = Arc::default();
     let (net_tx, net_rx) = mpsc::unbounded_channel::<ClientMsg>();
@@ -160,9 +191,9 @@ pub fn run(args: ConnectArgs) -> Result<()> {
 
     {
         let (slot, stats, audio_ctl, net_tx, recycled) = (slot.clone(), stats.clone(), audio_ctl.clone(), net_tx.clone(), recycled.clone());
-        let (gpu_frames, transfers, pointer) = (gpu_frames.clone(), transfers.clone(), pointer.clone());
+        let (gpu_frames, revived, transfers, pointer) = (gpu_frames.clone(), revived.clone(), transfers.clone(), pointer.clone());
         std::thread::Builder::new().name("om-net".into()).spawn(move || {
-            let net = Net { proxy: proxy.clone(), slot, stats, audio_ctl, tx: net_tx, recycled, gpu_frames, transfers, pointer: pointer.clone() };
+            let net = Net { proxy: proxy.clone(), slot, stats, audio_ctl, tx: net_tx, recycled, gpu_frames, revived, transfers, pointer: pointer.clone() };
             let reason = match rt.block_on(network(args, net, net_rx)) {
                 Ok(()) => "host closed the connection".to_string(),
                 Err(e) => format!("{e:#}"),
@@ -189,6 +220,8 @@ pub fn run(args: ConnectArgs) -> Result<()> {
         slot,
         recycled,
         gpu_frames,
+        revived,
+        reviving: None,
         stats,
         rates: Rates::default(),
         audio_ctl,
@@ -293,6 +326,7 @@ struct Net {
     slot: FrameSlot,
     recycled: Recycled,
     gpu_frames: Arc<std::sync::atomic::AtomicBool>,
+    revived: Arc<Revivals>,
     stats: Arc<Stats>,
     audio_ctl: Arc<Mutex<Option<PlayerControls>>>,
     tx: mpsc::UnboundedSender<ClientMsg>,
@@ -445,7 +479,7 @@ async fn network(args: ConnectArgs, net: Net, mut net_rx: mpsc::UnboundedReceive
         });
     }
 
-    let dec_tx = spawn_decoder(net.proxy.clone(), net.slot.clone(), net.recycled.clone(), net.gpu_frames.clone(), net.stats.clone(), net.tx.clone())?;
+    let dec_tx = spawn_decoder(net.proxy.clone(), net.slot.clone(), net.recycled.clone(), net.gpu_frames.clone(), net.revived.clone(), net.stats.clone(), net.tx.clone())?;
     // As this computer was left last time, from the first sound on.
     let memory = Memory::open(&crate::config_dir(), &fp, !args.no_remember);
     let audio_tx = om_audio::playback::spawn(net.audio_ctl.clone(), memory.get().volume(), memory.get().muted)?;
@@ -595,12 +629,14 @@ fn spawn_decoder(
     slot: FrameSlot,
     recycled: Recycled,
     gpu_frames: Arc<std::sync::atomic::AtomicBool>,
+    revived: Arc<Revivals>,
     stats: Arc<Stats>,
     net_tx: mpsc::UnboundedSender<ClientMsg>,
 ) -> Result<std_mpsc::Sender<DecodeMsg>> {
     let (tx, rx) = std_mpsc::channel::<DecodeMsg>();
     std::thread::Builder::new().name("om-decode".into()).spawn(move || {
         let mut current: Option<(u32, ColorInfo, Box<dyn om_video::VideoDecoder>)> = None;
+        let mut current_codec = None;
         // What the current decoder was last told about GPU frames.
         let mut gpu_on = false;
         while let Ok(msg) = rx.recv() {
@@ -610,6 +646,7 @@ fn spawn_decoder(
                     Ok(mut d) => {
                         gpu_on = d.set_gpu_output(gpu_frames.load(Ordering::Relaxed));
                         current = Some((stream_id, color, d));
+                        current_codec = Some(codec);
                     }
                     Err(e) => {
                         let _ = proxy.send_event(UiEvent::Closed(format!("{e:#}")));
@@ -620,6 +657,23 @@ fn spawn_decoder(
                     let Some((id, color, dec)) = current.as_mut() else { continue };
                     if *id != stream_id {
                         continue; // stale frame from the monitor we switched away from
+                    }
+                    if let Some((codec, now)) = current_codec.zip(revived.behind()) {
+                        // Our device went when the window's did, so start afresh. The
+                        // waiting pictures go first: they're in the old decoder's textures.
+                        slot.lock().unwrap().frames.clear();
+                        recycled.lock().unwrap().clear();
+                        match om_video::open_decoder(codec) {
+                            Ok(d) => *dec = d,
+                            Err(e) => {
+                                let _ = proxy.send_event(UiEvent::Closed(format!("{e:#}")));
+                                return;
+                            }
+                        }
+                        gpu_on = dec.set_gpu_output(gpu_frames.load(Ordering::Relaxed));
+                        revived.decoder_did(now);
+                        // It can't make anything of the stream until the next whole picture.
+                        let _ = net_tx.send(ClientMsg::RequestKeyframe);
                     }
                     for f in recycled.lock().unwrap().drain(..) {
                         dec.recycle(f);
@@ -705,6 +759,25 @@ impl Remote {
     }
 }
 
+/// The window's graphics device was lost.
+struct Reviving {
+    /// Tearing was on.
+    tearing: bool,
+    /// There was no graphics card to begin with.
+    software: bool,
+    tries: u32,
+    next: Instant,
+}
+
+/// How often to look whether the graphics device is still there.
+const DEVICE_CHECK: Duration = Duration::from_secs(1);
+/// How many times to try for a new one, a second apart: a driver that's being
+/// updated can be away for a while.
+const REVIVE_TRIES: u32 = 60;
+/// Tries before drawing with the processor will do. Windows offers that while
+/// the driver is away, and it's far too slow to settle for straight away.
+const REVIVE_TRIES_GPU: u32 = 15;
+
 struct OverlayUi {
     ctx: egui::Context,
     state: egui_winit::State,
@@ -725,6 +798,8 @@ struct App {
     slot: FrameSlot,
     recycled: Recycled,
     gpu_frames: Arc<std::sync::atomic::AtomicBool>,
+    revived: Arc<Revivals>,
+    reviving: Option<Reviving>,
     stats: Arc<Stats>,
     rates: Rates,
     audio_ctl: Arc<Mutex<Option<PlayerControls>>>,
@@ -1136,14 +1211,71 @@ impl App {
         }
     }
 
+    /// If the graphics device is lost (the driver restarted, say), set up
+    /// drawing again on a new one. The window, the connection and whatever was
+    /// going on in the overlay stay.
+    fn revive(&mut self, el: &ActiveEventLoop) {
+        let Some(window) = self.window.clone() else { return };
+        if self.reviving.is_none() {
+            if self.renderer.is_none() || !crate::gpu::lost() {
+                return;
+            }
+            // The old one has to go first: a window has one swapchain at a time.
+            let (tearing, software) = self.renderer.take().map(|r| (r.tearing(), r.software())).unwrap_or_default();
+            crate::gpu::forget();
+            self.reviving = Some(Reviving { tearing, software, tries: 0, next: Instant::now() });
+        }
+        let Some(r) = self.reviving.as_mut().filter(|r| Instant::now() >= r.next) else { return };
+        let new = crate::render::Renderer::new(window.clone(), r.tearing).and_then(|new| {
+            anyhow::ensure!(r.software || !new.software() || r.tries >= REVIVE_TRIES_GPU, "only software drawing so far");
+            Ok(new)
+        });
+        match new {
+            Ok(new) => {
+                tracing::info!("drawing again on a new graphics device");
+                self.gpu_frames.store(new.supports_gpu_frames(), Ordering::Relaxed);
+                self.renderer = Some(new);
+                self.reviving = None;
+                self.revived.window_did();
+                // The new device has none of the overlay's pictures. egui sends
+                // its letters again when they're reloaded, which this setter
+                // always does (we have no rasterizers of our own).
+                if let Some(ov) = &mut self.overlay {
+                    ov.ctx.set_glyph_rasterizers(Vec::new());
+                    ov.logo = crate::branding::logo_texture(&ov.ctx);
+                }
+                self.overlay_dirty = true;
+                // A still screen sends nothing by itself.
+                let _ = self.net.send(ClientMsg::RequestKeyframe);
+                window.request_redraw();
+            }
+            Err(e) => {
+                crate::gpu::forget();
+                r.tries += 1;
+                r.next = Instant::now() + DEVICE_CHECK;
+                tracing::warn!("no new graphics device yet (try {}): {e:#}", r.tries);
+                if r.tries >= REVIVE_TRIES {
+                    self.exit_reason = Some(format!("the graphics device was lost: {e:#}"));
+                    el.exit();
+                }
+            }
+        }
+    }
+
     fn redraw(&mut self, el: &ActiveEventLoop) -> Result<()> {
+        self.revive(el);
+        if self.renderer.is_none() {
+            return Ok(());
+        }
         if self.egui_on() && (self.overlay_dirty || self.overlay_built.elapsed() >= OVERLAY_TICK) {
             self.build_overlay(el);
         }
         let Some(r) = self.renderer.as_mut() else { return Ok(()) };
         let new = {
             let mut q = self.slot.lock().unwrap();
-            if !q.pacing {
+            if !self.revived.caught_up() {
+                None
+            } else if !q.pacing {
                 q.frames.pop_back()
             } else if self.pacer.due(Instant::now(), q.frames.len(), self.frame_interval) {
                 q.frames.pop_front()
@@ -1154,14 +1286,20 @@ impl App {
         let captured = new.as_ref().map(|(_, c)| *c);
         if let Some((f, _)) = new {
             self.stream_size = (f.width, f.height);
-            if let Err(e) = r.upload(&f) {
+            if let Err(e) = r.upload(&f).or_else(|e| if crate::gpu::lost() { Ok(()) } else { Err(e) }) {
                 // Couldn't show it from the GPU: ask the decoder for CPU frames.
                 tracing::warn!("showing decoded frames from the GPU failed ({e:#}); copying through memory instead");
                 self.gpu_frames.store(false, Ordering::Relaxed);
             }
             self.recycled.lock().unwrap().push(f);
         }
-        let result = r.render();
+        // The device can go halfway through, and egui's renderer panics on
+        // that. The next `revive` replaces all it was working on.
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.render())) {
+            Ok(result) => result,
+            Err(_) if crate::gpu::recovering() => Ok(()),
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
         // Capture-to-display: from the host grabbing the screen to this frame
         // being handed to the display (on the host's clock).
         if let Some((captured, shown)) = captured.zip(self.stats.clock.now_us()) {
@@ -1348,24 +1486,27 @@ impl ApplicationHandler<UiEvent> for App {
         if self.cursor.dirty {
             self.apply_cursor(el);
         }
+        // Not left to `redraw`: a minimised window or a still screen has none.
+        self.revive(el);
         // Keep overlay stats (and a save's progress) ticking even when the
         // host screen is static; and with smooth pacing, wake when the next
         // waiting frame is due.
         let ticking = (self.overlay_visible || self.transfers.busy()).then(|| self.overlay_built + OVERLAY_TICK);
         let paced = {
             let q = self.slot.lock().unwrap();
-            (q.pacing && !q.frames.is_empty()).then(|| self.pacer.next.unwrap_or_else(Instant::now))
+            (q.pacing && !q.frames.is_empty() && self.revived.caught_up()).then(|| self.pacer.next.unwrap_or_else(Instant::now))
         };
+        let check = Instant::now() + DEVICE_CHECK;
         match ticking.into_iter().chain(paced).min() {
             Some(at) => {
-                el.set_control_flow(ControlFlow::WaitUntil(at));
+                el.set_control_flow(ControlFlow::WaitUntil(at.min(check)));
                 if Instant::now() >= at {
                     if let Some(w) = &self.window {
                         w.request_redraw();
                     }
                 }
             }
-            None => el.set_control_flow(ControlFlow::Wait),
+            None => el.set_control_flow(ControlFlow::WaitUntil(check)),
         }
     }
 
@@ -1494,5 +1635,25 @@ impl ApplicationHandler<UiEvent> for App {
         if let (true, false, DeviceEvent::MouseMotion { delta: (dx, dy) }) = (self.game_mode, self.raw_mouse, event) {
             self.pointer.add_rel(dx, dy);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_wait_for_the_decoder_after_a_new_device() {
+        let r = Revivals::default();
+        assert!(r.caught_up() && r.behind().is_none());
+        r.window_did();
+        assert!(!r.caught_up());
+        let first = r.behind().unwrap();
+        // Lost again while the decoder was starting: it has to do it once more.
+        r.window_did();
+        r.decoder_did(first);
+        assert!(!r.caught_up());
+        r.decoder_did(r.behind().unwrap());
+        assert!(r.caught_up() && r.behind().is_none());
     }
 }

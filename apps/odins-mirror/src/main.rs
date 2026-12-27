@@ -6,6 +6,7 @@
 mod app;
 mod approval_popup;
 mod automation;
+mod gpu;
 mod helper;
 mod setup;
 mod tray;
