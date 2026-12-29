@@ -149,7 +149,9 @@ mod imp {
     pub fn run(rx: Receiver<Frames>) {
         let mut frames: Vec<Frame> = Vec::new();
         loop {
-            match rx.recv_timeout(Duration::from_millis(50)) {
+            // Without windows there are no messages to look after.
+            let next = if frames.is_empty() { rx.recv().map_err(RecvTimeoutError::from) } else { rx.recv_timeout(Duration::from_millis(50)) };
+            match next {
                 Ok(want) => unsafe {
                     // Reuse windows in order; make more or close the rest.
                     for (i, (a, s)) in want.iter().enumerate() {

@@ -14,12 +14,13 @@
 //! in front, the requests show there instead.
 //!
 //! eframe skips the main window's UI while it's minimised, so the window is
-//! created once, hidden, and from then on runs by itself: it checks for
-//! requests and shows or hides itself.
+//! created once, hidden, and from then on runs by itself: it's woken when the
+//! requests change, and shows or hides itself.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use egui::{RichText, Ui, ViewportBuilder, ViewportId};
 
@@ -60,6 +61,11 @@ fn window_title() -> String {
     format!("Odin's Mirror connection request {}", std::process::id())
 }
 
+/// The list of requests changed: look at it now.
+pub fn wake(ctx: &egui::Context) {
+    ctx.request_repaint_of(viewport_id());
+}
+
 impl ApprovalPopup {
     /// The app's windows were opened again: this one is new and hidden too.
     pub fn reopened(&mut self) {
@@ -96,8 +102,6 @@ impl ApprovalPopup {
             if crate::gpu::lost() {
                 return;
             }
-            // Watch for requests (eframe slows this to 10 Hz while hidden).
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
             let state = &service.state;
             let pending = state.pending_approvals();
             let shown: Vec<ApprovalRequest> = {
@@ -108,8 +112,12 @@ impl ApprovalPopup {
             let mut w = window.lock().unwrap();
             if shown.is_empty() {
                 w.set_visible(&ctx, false);
+                // `wake` says when there's something. This is just in case.
+                ctx.request_repaint_after(Duration::from_secs(5));
                 return;
             }
+            // Keep the countdown moving, and see where the app window is.
+            ctx.request_repaint_after(Duration::from_millis(250));
 
             let title = match shown.len() {
                 1 => "Connection request".to_string(),

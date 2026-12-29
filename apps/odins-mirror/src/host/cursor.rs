@@ -11,7 +11,8 @@
 //! to relative mouse (game mode) on their own.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::Thread;
 
 use om_proto::CursorShape;
 use tokio::sync::watch;
@@ -27,11 +28,27 @@ pub struct CursorNow {
 }
 
 pub struct CursorWatch {
-    pub now: watch::Receiver<CursorNow>,
+    now: watch::Receiver<CursorNow>,
     shapes: Mutex<HashMap<u64, Arc<CursorShape>>>,
+    /// Looks at the pointer, and rests while nobody follows it.
+    watcher: OnceLock<Thread>,
 }
 
 impl CursorWatch {
+    fn new(now: watch::Receiver<CursorNow>, shapes: HashMap<u64, Arc<CursorShape>>) -> Self {
+        Self { now, shapes: Mutex::new(shapes), watcher: OnceLock::new() }
+    }
+
+    /// The pointer from now on, for as long as this is kept.
+    pub fn follow(&self) -> watch::Receiver<CursorNow> {
+        let now = self.now.clone();
+        // After the clone, so the watcher finds someone here.
+        if let Some(t) = self.watcher.get() {
+            t.unpark();
+        }
+        now
+    }
+
     pub fn shape(&self, id: u64) -> Option<Arc<CursorShape>> {
         self.shapes.lock().unwrap().get(&id).cloned()
     }
@@ -41,8 +58,8 @@ impl CursorWatch {
 /// then keeps the pointer, as before).
 pub fn spawn() -> Option<Arc<CursorWatch>> {
     if om_video::test_screen::enabled() {
-        let shapes = Mutex::new(HashMap::from([(super::test_input::SHAPE, om_host::arrow(super::test_input::SHAPE))]));
-        return Some(Arc::new(CursorWatch { now: super::test_input::watch_pointer(), shapes }));
+        let shapes = HashMap::from([(super::test_input::SHAPE, om_host::arrow(super::test_input::SHAPE))]);
+        return Some(Arc::new(CursorWatch::new(super::test_input::watch_pointer(), shapes)));
     }
     #[cfg(windows)]
     {
@@ -125,7 +142,7 @@ pub fn to_rgba(w: usize, h: usize, color: Option<&[u8]>, mask: &[u8]) -> Vec<u8>
 #[cfg(windows)]
 mod imp {
     use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::Duration;
 
     use om_proto::CursorShape;
@@ -146,14 +163,23 @@ mod imp {
 
     pub fn spawn() -> Option<Arc<CursorWatch>> {
         let (tx, rx) = watch::channel(CursorNow::default());
-        let watch = Arc::new(CursorWatch { now: rx, shapes: Mutex::new(HashMap::new()) });
+        let watch = Arc::new(CursorWatch::new(rx, HashMap::new()));
         let me = watch.clone();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("om-cursor".into())
             .spawn(move || {
                 let mut last_handle = HCURSOR::default();
                 let mut shape = 0u64;
                 loop {
+                    // The one receiver is `me`.
+                    if tx.receiver_count() <= 1 {
+                        // The next viewer starts from this, until the first look:
+                        // an old "hidden" would grab its mouse.
+                        tx.send_modify(|c| c.visible = true);
+                        while tx.receiver_count() <= 1 {
+                            std::thread::park();
+                        }
+                    }
                     std::thread::sleep(POLL);
                     let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
                     // Fails on the secure desktop (UAC, lock screen): keep
@@ -192,6 +218,9 @@ mod imp {
                 }
             })
             .ok()?;
+        let _ = watch.watcher.set(thread.thread().clone());
+        // In case someone followed before it could be woken.
+        thread.thread().unpark();
         Some(watch)
     }
 
@@ -314,7 +343,7 @@ mod tests {
     #[test]
     fn unused_watch_is_fine() {
         let (_tx, rx) = watch::channel(CursorNow::default());
-        let w = CursorWatch { now: rx, shapes: Mutex::new(HashMap::new()) };
+        let w = CursorWatch::new(rx, HashMap::new());
         assert!(w.shape(5).is_none());
         let _ = Arc::new(w);
     }

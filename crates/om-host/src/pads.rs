@@ -162,7 +162,8 @@ pub fn start(plug: impl FnMut(Rumble) -> Result<Box<dyn VirtualPad>, ControllerS
     let run = move || {
         let mut p = Pads { viewers: HashMap::new(), plug: Box::new(plug) };
         loop {
-            let cmd = rx.recv_timeout(Duration::from_millis(250));
+            // Nobody's controllers to look after: wait for somebody.
+            let cmd = if p.viewers.is_empty() { rx.recv().map_err(Into::into) } else { rx.recv_timeout(Duration::from_millis(250)) };
             let now = Instant::now();
             match cmd {
                 Ok(PadCmd::Joined { client, say, status }) => {

@@ -155,7 +155,9 @@ pub fn spawn(ctl: Arc<CaptureControl>, mut sink: FrameSink) -> Result<()> {
                 } else if now - next > tick * 10 {
                     next = now;
                 }
-                if !ctl.active.load(Ordering::Relaxed) {
+                if !ctl.is_active() {
+                    ctl.wait_until_active();
+                    next = Instant::now();
                     continue;
                 }
                 mix.fill(0.0);
@@ -178,12 +180,13 @@ pub fn spawn(ctl: Arc<CaptureControl>, mut sink: FrameSink) -> Result<()> {
     std::thread::Builder::new().name("om-audio-engine".into()).spawn(move || {
         let self_pid = std::process::id();
         let self_name = proc_info(self_pid).map(|p| normalise(&p.name));
+        let mut seen = 0;
         loop {
             if let Err(e) = refresh(&ctl, &sources, self_pid, self_name.as_deref()) {
                 *ctl.status.lock().unwrap() = format!("audio error: {e:#}");
                 tracing::warn!("audio refresh: {e:#}");
             }
-            std::thread::sleep(Duration::from_secs(1));
+            ctl.rest(Duration::from_secs(1), &mut seen);
         }
     })?;
     Ok(())
@@ -201,7 +204,7 @@ fn refresh(
     }
     let streams = parse_streams(&String::from_utf8_lossy(&out.stdout))?;
     let filter = ctl.filter.read().unwrap().clone();
-    let active = ctl.active.load(Ordering::Relaxed);
+    let active = ctl.is_active();
     let mut cache = HashMap::new();
 
     let mut apps = Vec::new();

@@ -3,7 +3,6 @@
 //!
 //!   cargo run -p om-audio --example audio_probe -- [exclude|include] [app ...]
 
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,7 +18,7 @@ fn main() -> anyhow::Result<()> {
     };
     println!("filter: {filter:?}");
     let ctl = CaptureControl::new(filter);
-    ctl.active.store(true, Ordering::Relaxed);
+    ctl.set_active(true);
     let peak = Arc::new(Mutex::new((0.0f32, 0u32)));
     let p = peak.clone();
     om_audio::spawn_capture(

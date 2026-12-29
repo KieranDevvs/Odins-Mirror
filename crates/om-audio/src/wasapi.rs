@@ -60,7 +60,9 @@ pub fn spawn(ctl: Arc<CaptureControl>, mut sink: FrameSink) -> Result<()> {
                 } else if now - next > tick * 10 {
                     next = now; // stalled (e.g. debugger); don't burst to catch up
                 }
-                if !ctl.active.load(Ordering::Relaxed) {
+                if !ctl.is_active() {
+                    ctl.wait_until_active();
+                    next = Instant::now();
                     continue;
                 }
                 mix.fill(0.0);
@@ -85,12 +87,13 @@ pub fn spawn(ctl: Arc<CaptureControl>, mut sink: FrameSink) -> Result<()> {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
         let self_pid = std::process::id();
+        let mut seen = 0;
         loop {
             if let Err(e) = refresh(&ctl, &sources, self_pid) {
                 *ctl.status.lock().unwrap() = format!("audio error: {e:#}");
                 tracing::warn!("audio refresh: {e:#}");
             }
-            std::thread::sleep(Duration::from_secs(1));
+            ctl.rest(Duration::from_secs(1), &mut seen);
         }
     })?;
     Ok(())
@@ -100,7 +103,7 @@ fn refresh(ctl: &CaptureControl, sources: &Mutex<Vec<Arc<Source>>>, self_pid: u3
     let sessions = enumerate_sessions()?;
     let procs = snapshot_processes()?;
     let filter = ctl.filter.read().unwrap().clone();
-    let active = ctl.active.load(Ordering::Relaxed);
+    let active = ctl.is_active();
     let pids: Vec<u32> = sessions.keys().copied().collect();
     let sel = if active { select_targets(&filter, &pids, &procs, self_pid) } else { Default::default() };
 

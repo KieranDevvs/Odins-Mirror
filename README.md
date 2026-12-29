@@ -220,7 +220,8 @@ gets in unless you let them.
 
 Closing the window leaves the app running in the notification area (tray), still shared, with viewers still
 connected and connection requests still popping up in the corner. Click the tray icon to open the window again,
-or right-click it and choose **Quit** to stop. Starting the app again also opens the running one. To have closing
+or right-click it and choose **Quit** to stop. Starting the app again also opens the running one. With nobody
+connected, it does next to nothing there: it only checks on your other computers while the window is open. To have closing
 the window quit instead, untick Settings › This app › **Keep running in the notification area**.
 
 | Tab | What it's for |

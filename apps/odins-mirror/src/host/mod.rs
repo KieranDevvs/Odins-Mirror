@@ -176,7 +176,7 @@ impl HostState {
     }
 
     fn update_audio_active(&self) {
-        self.audio.active.store(self.audio_unavailable.is_none() && self.audio_should_run(), Ordering::Relaxed);
+        self.audio.set_active(self.audio_unavailable.is_none() && self.audio_should_run());
     }
 }
 
@@ -1012,7 +1012,7 @@ fn spawn_cursor_forwarder(
 ) -> tokio::task::JoinHandle<()> {
     let ctl = ctl.clone();
     tokio::spawn(async move {
-        let mut now = cursor.now.clone();
+        let mut now = cursor.follow();
         let mut sent_shapes = std::collections::HashSet::new();
         let mut last: Option<(cursor::CursorNow, Instant)> = None;
         loop {

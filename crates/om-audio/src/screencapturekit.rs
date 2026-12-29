@@ -9,7 +9,6 @@
 
 use std::collections::VecDeque;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -235,7 +234,9 @@ pub fn spawn(ctl: Arc<CaptureControl>, mut sink: FrameSink) -> Result<()> {
                 } else if now - next > tick * 10 {
                     next = now;
                 }
-                if !ctl.active.load(Ordering::Relaxed) {
+                if !ctl.is_active() {
+                    ctl.wait_until_active();
+                    next = Instant::now();
                     continue;
                 }
                 frame.fill(0.0);
@@ -255,13 +256,14 @@ pub fn spawn(ctl: Arc<CaptureControl>, mut sink: FrameSink) -> Result<()> {
     std::thread::Builder::new().name("om-audio-engine".into()).spawn(move || {
         let self_pid = std::process::id() as i32;
         let mut capture: Option<Capture> = None;
+        let mut seen = 0;
         loop {
             if let Err(e) = refresh(&ctl, &shared, &mut capture, self_pid) {
                 *ctl.status.lock().unwrap() = format!("audio error: {e:#}");
                 tracing::warn!("audio refresh: {e:#}");
                 capture = None;
             }
-            std::thread::sleep(Duration::from_secs(2));
+            ctl.rest(Duration::from_secs(2), &mut seen);
         }
     })?;
     Ok(())
@@ -271,7 +273,7 @@ fn refresh(ctl: &CaptureControl, shared: &Arc<Shared>, capture: &mut Option<Capt
     let content = shareable_content()?;
     let apps = unsafe { content.applications() };
     let filter = ctl.filter.read().unwrap().clone();
-    let active = ctl.active.load(Ordering::Relaxed);
+    let active = ctl.is_active();
 
     let self_name = apps
         .iter()

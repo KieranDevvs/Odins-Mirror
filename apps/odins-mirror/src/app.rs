@@ -383,10 +383,17 @@ impl App {
         }
     }
 
+    /// Nobody can see the window: it's closed to the tray, or minimised.
+    fn out_of_sight(&self, ctx: &egui::Context) -> bool {
+        self.in_tray || ctx.input(|i| i.viewport().minimized == Some(true))
+    }
+
     /// Runs every frame, also while the window is closed to the tray (when
     /// `ui` doesn't): sharing, viewers and the tray keep working.
     fn logic(&mut self, ctx: &egui::Context) {
-        ctx.request_repaint_after(Duration::from_millis(500));
+        // What can't wait asks for a frame itself: requests, the tray, the account.
+        let resting = self.out_of_sight(ctx) && self.sessions.is_empty() && self.busy.is_none();
+        ctx.request_repaint_after(Duration::from_millis(if resting { 2000 } else { 500 }));
         self.reopen_if_lost(ctx);
         self.poll_busy();
         self.poll_sessions();
@@ -412,6 +419,11 @@ impl App {
         #[cfg(not(windows))]
         let _ = frame;
         self.popup.show(ui.ctx(), self.service.as_ref(), self.logo.as_ref().map(|t| t.id()), &self.hwnd);
+        // eframe still calls this then, for the notification's sake. Drawing
+        // the lists also keeps checking on the computers in them.
+        if self.out_of_sight(ui.ctx()) {
+            return;
+        }
 
         let mut cfg = self.config.borrow().clone();
         let before = cfg.clone();
@@ -572,6 +584,7 @@ impl App {
                         let wake = ctx.clone();
                         *s.state.on_approvals_changed.lock().unwrap() = Some(Box::new(move |new: bool| {
                             wake.request_repaint();
+                            crate::approval_popup::wake(&wake);
                             #[cfg(windows)]
                             if new {
                                 let h = hwnd.load(Ordering::Relaxed);
@@ -1163,6 +1176,9 @@ impl App {
                 t::subheading(ui, "Apps");
 
                 // Apps making sound now, then listed apps that aren't running.
+                if let Some(s) = &service {
+                    s.state.audio.look();
+                }
                 let running: Vec<om_audio::AudioApp> = service.as_ref().map(|s| s.state.audio.apps.lock().unwrap().clone()).unwrap_or_default();
                 let mut seen = HashSet::new();
                 let mut rows: Vec<(String, &str)> = Vec::new();

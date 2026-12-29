@@ -299,7 +299,8 @@ pub fn input_loop(cfg: ArbiterConfig, smooth: bool, rx: std_mpsc::Receiver<Input
                 }
                 Err(std_mpsc::TryRecvError::Disconnected) => Err(std_mpsc::RecvTimeoutError::Disconnected),
             },
-            None => rx.recv_timeout(Duration::from_millis(20)),
+            // With no remote input, only the host's own idle time runs out.
+            None => rx.recv_timeout(Duration::from_millis(if s.remotes.is_empty() { 250 } else { 20 })),
         };
         let now = Instant::now();
         let mut changes = vec![s.arbiter.tick(now)];
