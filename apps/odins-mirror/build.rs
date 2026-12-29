@@ -12,7 +12,10 @@ fn main() {
     let mut res = winresource::WindowsResource::new();
     res.set_icon("assets/odins_mirror.ico")
         .set("ProductName", "Odins Mirror")
-        .set("FileDescription", "Odins Mirror remote desktop and game streaming");
+        // Windows shows FileDescription as the app's name (Task Manager, the
+        // volume mixer, permission prompts), so it holds just the name.
+        .set("FileDescription", "Odins Mirror")
+        .set("Comments", "Odins Mirror remote desktop and game streaming");
     if let Err(e) = res.compile() {
         println!("cargo:warning=could not embed the Windows icon (needs rc.exe from the Windows SDK): {e}");
     }
