@@ -1,6 +1,7 @@
 //! Fingers on the picture, read as a trackpad: one finger moves the pointer,
-//! a tap clicks, tap-then-drag holds the left button, two fingers scroll or
-//! pinch, a two-finger tap right-clicks and a three-finger tap middle-clicks.
+//! a tap clicks, holding still right-clicks (as a two-finger tap does),
+//! tap-then-drag holds the left button, two fingers scroll or pinch, and a
+//! three-finger tap middle-clicks.
 //!
 //! On a picture of another phone, one finger touches what's under it instead.
 
@@ -14,6 +15,8 @@ pub enum Act {
     /// Put the pointer under the finger (when touching directly).
     At(Pos2),
     Button(MouseButton, bool),
+    /// A finger was held long enough: a right-click follows.
+    Held,
     /// Two fingers moved this far together.
     Scroll(Vec2),
     /// Pinched around `at` by `factor`, and moved by `by`.
@@ -31,6 +34,8 @@ const AGAIN: f64 = 0.3;
 /// Touching directly, a finger still for this long presses: until then it may
 /// be the first of two.
 const PRESS: f64 = 0.12;
+/// Moving a pointer, a finger still for this long right-clicks.
+const HOLD: f64 = 0.5;
 
 struct Finger {
     id: u64,
@@ -55,6 +60,8 @@ enum Mode {
 pub struct Fingers {
     /// One finger touches what's under it, rather than moving a pointer.
     pub direct: bool,
+    /// Holding a finger still does nothing: in games it rests between moves.
+    pub rests: bool,
     down: Vec<Finger>,
     mode: Mode,
     /// The most fingers down at once since the first, and when that came down.
@@ -75,17 +82,27 @@ impl Fingers {
         self.down.iter().any(|f| f.id == id)
     }
 
-    /// A finger that may turn out to be pressing: `resting` has the answer
-    /// this many seconds after `now`.
+    /// A finger that may turn out to be pressing, or held for a right-click:
+    /// `resting` has the answer this many seconds after `now`.
     pub fn undecided(&self, now: f64) -> Option<f64> {
-        let waiting = self.direct && self.mode == Mode::Still && self.most == 1 && !self.down.is_empty();
-        waiting.then(|| (self.since + PRESS - now).max(0.0))
+        if self.mode != Mode::Still || self.most != 1 || self.down.is_empty() {
+            return None;
+        }
+        // Just after a tap, it's about to drag.
+        let holds = !self.rests && self.tapped.is_none_or(|t| self.since - t >= AGAIN);
+        let after = if self.direct { PRESS } else { holds.then_some(HOLD)? };
+        Some((self.since + after - now).max(0.0))
     }
 
-    /// Press where a finger has rested for long enough.
+    /// Press, or right-click, once a finger has rested for long enough.
     pub fn resting(&mut self, now: f64) -> Vec<Act> {
         match self.undecided(now) {
-            Some(left) if left <= 0.0 => self.press(),
+            Some(left) if left <= 0.0 && self.direct => self.press(),
+            Some(left) if left <= 0.0 => {
+                // From here it moves the pointer, and lifting it clicks nothing.
+                self.mode = Mode::Moving;
+                vec![Act::Held, Act::Button(MouseButton::Right, true), Act::Button(MouseButton::Right, false)]
+            }
             _ => Vec::new(),
         }
     }
@@ -282,9 +299,44 @@ mod tests {
             assert!(f.touch(1, Move, pos2(12.0, 10.0), t + 0.02).is_empty(), "a wobble isn't a move");
             assert_eq!(f.touch(1, End, pos2(12.0, 10.0), t + 0.05), [Act::Button(L, true), Act::Button(L, false)]);
         }
-        // Resting a finger does nothing.
-        f.touch(1, Start, pos2(10.0, 10.0), 5.0);
-        assert!(f.touch(1, End, pos2(10.0, 10.0), 6.0).is_empty());
+    }
+
+    #[test]
+    fn holding_right_clicks() {
+        let (a, r) = (pos2(10.0, 10.0), MouseButton::Right);
+        let mut f = Fingers::default();
+        f.touch(1, Start, a, 1.0);
+        f.touch(1, Move, pos2(13.0, 10.0), 1.2);
+        assert!(f.undecided(1.2).is_some() && f.resting(1.4).is_empty());
+        assert_eq!(f.resting(1.51), [Act::Held, Act::Button(r, true), Act::Button(r, false)]);
+        // Once only, then the finger can move to the menu, and lifting doesn't click.
+        assert_eq!((f.undecided(1.6), f.resting(3.0)), (None, vec![]));
+        assert!(matches!(f.touch(1, Move, pos2(40.0, 10.0), 3.1)[..], [Act::Move(_)]));
+        assert!(f.touch(1, End, pos2(40.0, 10.0), 3.2).is_empty());
+
+        // Not once it has moved, nor with a second finger.
+        f.touch(1, Start, a, 5.0);
+        f.touch(1, Move, pos2(40.0, 10.0), 5.1);
+        assert!(f.resting(6.0).is_empty());
+        f.touch(1, End, a, 6.0);
+        f.touch(1, Start, a, 7.0);
+        f.touch(2, Start, pos2(90.0, 10.0), 7.1);
+        assert!(f.resting(8.0).is_empty());
+        f.touch(2, End, a, 8.0);
+        assert!(f.resting(9.0).is_empty() && f.touch(1, End, a, 9.0).is_empty());
+
+        // After a tap it still drags, however long that takes to start.
+        f.touch(1, Start, a, 10.0);
+        f.touch(1, End, a, 10.1);
+        f.touch(1, Start, a, 10.2);
+        assert!(f.resting(11.5).is_empty());
+        assert!(matches!(f.touch(1, Move, pos2(40.0, 10.0), 11.6)[..], [Act::Button(L, true), Act::Move(_)]));
+        f.touch(1, End, a, 12.0);
+
+        // In a game, a resting finger does nothing.
+        f.rests = true;
+        f.touch(1, Start, a, 15.0);
+        assert!(f.resting(16.0).is_empty() && f.touch(1, End, a, 16.0).is_empty());
     }
 
     #[test]

@@ -38,9 +38,9 @@
   or in a notification in the corner of the screen.
 - **Except devices you trust.** Trust your own devices once and they connect without asking, until you revoke them.
   Only the host decides, and a device is known by a key it has to prove it holds, not by a name or address.
-- **An Android app.** See and control a computer from your phone: the screen is a trackpad you can pinch to zoom,
-  with a floating button for the keyboard, sound and every monitor, and a text box for pasting into fields that
-  don't allow it. Or just put it to sleep, turn it off, wake it or switch its displays, without
+- **An Android app.** See and control a computer from your phone: the screen is a trackpad you can pinch to zoom
+  and hold to right-click, with a floating button for the keyboard, sound and every monitor, and a text box for
+  pasting into fields that don't allow it. Or just put it to sleep, turn it off, wake it or switch its displays, without
   connecting to its screen. The desktop app can do the same to computers that trust it, on your network or anywhere
   through your account or a friend's.
 - **Your phone's controller plays the PC's games.** Connect a controller to your phone, and games on the computer you're
@@ -501,7 +501,7 @@ phone's own hardware:
 | Drag a finger | Moves the pointer, as on a trackpad |
 | Tap | Clicks |
 | Tap, then drag | Drags |
-| Tap with two fingers | Right-clicks |
+| Hold a finger still, or tap with two | Right-clicks; the phone buzzes when a hold does. In games only the two-finger tap does, as a finger rests there between moves |
 | Drag two fingers | Scrolls |
 | Pinch | Zooms the picture, up to 8 times; it follows the pointer. Works from the middle of a scroll too |
 
@@ -989,6 +989,7 @@ Controllers are new: one made up on an Android 15 emulator was played through to
 the PC's end logged; and a virtual one is plugged into a real Windows 11 and a real Linux on every push, and read back the
 way games do. A real controller on a real phone, and real games, still need trying.
 
+Holding a finger to right-click, and its buzz, were tried on the emulator with a test host, not yet on a real phone.
 The phone viewer's volume, game mode, smooth video and readings were tried on the emulator; smooth video still needs
 trying over an uneven connection. H.265 from a phone was only tried on the emulator, in a small size, as was falling back to H.264.
 

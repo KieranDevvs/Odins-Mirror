@@ -30,6 +30,8 @@ pub enum Do<'a> {
     Controllers,
     /// Shake one until told otherwise: its strong motor and its weak one.
     Shake { id: i32, strong: u8, weak: u8 },
+    /// A finger was held: say so to it.
+    Buzz,
     /// `apps`: separated by commas, the `only` ones to hear or the ones not to.
     Sound { on: bool, only: bool, apps: &'a str },
     /// Places on the screen are 0..1.
@@ -165,6 +167,7 @@ impl Do<'_> {
             Do::Notify { ask } => (28, [yes(ask), 0.0, 0.0, 0.0], ""),
             Do::Controllers => (29, [0.0; 4], ""),
             Do::Shake { id, strong, weak } => (30, [id as f32, strong as f32, weak as f32, 0.0], ""),
+            Do::Buzz => (31, [0.0; 4], ""),
             Do::Apps => (14, [0.0; 4], ""),
             Do::ControlSettings => (15, [0.0; 4], ""),
             Do::AppSettings => (15, [1.0, 0.0, 0.0, 0.0], ""),

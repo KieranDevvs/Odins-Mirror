@@ -957,6 +957,7 @@ impl Watch {
             }
         }
         let game = !phone && (self.game || pointer.is_some_and(|p| !p.visible));
+        self.fingers.rests = game;
 
         for act in self.read_fingers(ui, area, now) {
             let size = base * self.zoom;
@@ -975,6 +976,9 @@ impl Watch {
                     self.moved = now;
                     self.viewer.move_to(self.at.x, self.at.y);
                     follow(area, size, self.at, &mut self.centre);
+                }
+                Act::Held => {
+                    crate::phone::call(crate::phone::Do::Buzz);
                 }
                 Act::Button(button, pressed) => {
                     // Click where the pointer shows, wherever it last was for us.

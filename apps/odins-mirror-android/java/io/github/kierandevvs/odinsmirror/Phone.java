@@ -9,6 +9,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.util.Log;
+import android.view.HapticFeedbackConstants;
 import java.nio.ByteBuffer;
 
 /** Where the Rust side (src/phone.rs, with the same numbers) and Android meet. */
@@ -49,6 +50,7 @@ final class Phone {
     private static final int NOTIFY = 28;
     private static final int CONTROLLERS = 29;
     private static final int SHAKE = 30;
+    private static final int BUZZ = 31;
 
     /** The running app, for calls that need one. */
     static Context app;
@@ -196,6 +198,12 @@ final class Phone {
             case SHAKE:
                 Controllers.shake((int) a, (int) b, (int) c);
                 break;
+            case BUZZ: {
+                // As Android does when a finger is held, unless its user turned that off.
+                Main m = main;
+                if (m != null) m.runOnUiThread(() -> m.getWindow().getDecorView().performHapticFeedback(HapticFeedbackConstants.LONG_PRESS));
+                break;
+            }
             case FILES:
                 Notices.files(app, s);
                 break;
